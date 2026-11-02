@@ -420,11 +420,9 @@ def structured_valid_configs(problem, target, spec, count, rng, engine):
         partitions = rng.choice(most_active(total_groups, partitions_all))
         target_rounds = rng.choice(spec.initial_round_patterns)
 
-        tiles = tuple(max(
-            1,
-            total_groups[axis]
-            // (partitions[axis] * target_rounds[axis]),
-        ) for axis in range(3))
+        # heuristic_seeds와 같이 올림으로 정해 round 수가 target_rounds를 넘지 않게 한다
+        tiles = tuple(ceil_div(total_groups[axis], partitions[axis] * target_rounds[axis])
+                      for axis in range(3))
         config = make_config(blocks, groups, tiles, partitions)
         if config.key() in seen or not engine.valid(config):
             continue

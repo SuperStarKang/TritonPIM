@@ -380,7 +380,10 @@ def tune_stage_class(stage_class, spec, *, cache_path, search_budget, warmup, re
     with StageMeasurer(stage_class, spec, warmup=warmup, repeat=repeat) as measurer:
         tune(problem, spec, lambda problem, target, config: measurer.measure(config),
              space=stage_config_space(key, spec), cache=cache, budget=search_budget, seed=seed,
-             verbose=True, constraint=constraint, initial=initial)
+             verbose=True, constraint=constraint, initial=initial,
+             # weight class는 select_configs가 E와 함께 보는 slot bytes(weight + state)의 Pareto front도 탐색한다
+             secondary=(lambda record: sum(record.result.physical_allocations[0][:2]))
+             if key.has_weights else None)
         # cache에는 다른 제약으로 잰 기록도 있을 수 있으므로 지금 제약으로 다시 거른다.
         engine = ConstraintEngine(problem, spec, constraint=constraint)
         # cache hit이면 tune은 탐색하지 않는다. 아직 재지 않은 initial 후보는 여기서 재서 기록에 더한다.

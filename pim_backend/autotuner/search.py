@@ -18,7 +18,7 @@ from .model import target_model
 from .space import axis_values, build_config_space, heuristic_seeds, make_config
 from .space import ladder_neighbors, legal_partitions, regroup
 from .space import structured_valid_configs
-from .types import PIMBenchmarkResult, pim_hierarchy
+from .types import PIMBenchmarkResult, ceil_div, pim_hierarchy
 
 
 @dataclass
@@ -134,12 +134,16 @@ def semantic_mutate(problem, target, config, fragment_kinds, spec, legal):
     A Block or Group change moves to the new Block Group's ladder point with
     the closest Execution Tile count, so the frontier position is kept.
     A Tile or partition change also adds the adjacent frontier points.
+    A Group or partition change also keeps the M/N/K rounds with a Tile
+    recomputed for the new values, and a partition change also trades a factor
+    of two with another axis, keeping the active units and the rounds.
     ``legal`` is ``legal_partitions(...)``.
     """
     blocks = (config.block_m, config.block_n, config.block_k)
     groups = (config.group_m, config.group_n, config.group_k)
     tiles = (config.tile_m, config.tile_n, config.tile_k)
     partitions = (config.p_m, config.p_n, config.p_k)
+    rounds = pim_hierarchy(problem, config).rounds
 
     def rebuild(new_blocks=blocks, new_groups=groups, new_tiles=tiles,
                 new_partitions=partitions):
@@ -151,6 +155,14 @@ def semantic_mutate(problem, target, config, fragment_kinds, spec, legal):
             problem, target, config, new_blocks, new_groups, spec, legal)
         if moved is not None:
             neighbors.append(moved)
+
+    def rescheduled(new_groups=groups, new_partitions=partitions):
+        # 새 Group·partition에서도 M/N/K round 수가 그대로 남도록 Tile을 다시 정한다
+        total_groups = pim_hierarchy(
+            problem, make_config(blocks, new_groups, (1, 1, 1), (1, 1, 1))).total_groups
+        return make_config(blocks, new_groups, tuple(
+            ceil_div(total_groups[axis], new_partitions[axis] * rounds[axis])
+            for axis in range(3)), new_partitions)
 
     neighbors = []
     for kind in fragment_kinds:
@@ -167,6 +179,7 @@ def semantic_mutate(problem, target, config, fragment_kinds, spec, legal):
                 new = list(groups)
                 new[axis] = value
                 regrouped(blocks, tuple(new))
+                neighbors.append(rescheduled(new_groups=tuple(new)))
         elif kind.startswith("tile_"):
             for value in _step_values(
                     axis_values(problem, spec, "tile", axis), tiles[axis]):
@@ -180,6 +193,14 @@ def semantic_mutate(problem, target, config, fragment_kinds, spec, legal):
                 new = list(partitions)
                 new[axis] = value
                 neighbors.append(rebuild(new_partitions=tuple(new)))
+                neighbors.append(rescheduled(new_partitions=tuple(new)))
+            # 활성 unit 수를 유지한 채 다른 축과 partition을 2배씩 주고받는다
+            for other in range(3):
+                if other != axis and partitions[other] % 2 == 0:
+                    new = list(partitions)
+                    new[axis] *= 2
+                    new[other] //= 2
+                    neighbors.append(rescheduled(new_partitions=tuple(new)))
         else:
             raise ValueError(f"알 수 없는 fragment 종류: {kind}")
     if any(kind.startswith(("tile_", "p_")) for kind in fragment_kinds):
@@ -199,6 +220,15 @@ def make_quantile_labels(records, good_quantile):
             ok, key=lambda record: record.result.total_ms)[:n_good]
     )
     return [1 if id(record) in good else 0 for record in records]
+
+
+def pareto_records(records, secondary):
+    """Measured records that no other one beats in both time and ``secondary(record)``."""
+    ok = [(record, (record.result.total_ms, secondary(record)))
+          for record in records if record.result.ok]
+    return [record for record, cost in ok
+            if not any(other != cost and other[0] <= cost[0] and other[1] <= cost[1]
+                       for _, other in ok)]
 
 
 def _similarity(a, b):
@@ -230,12 +260,15 @@ def tune(problem, target, benchmark_fn, *, space=None, cache=None,
          budget=None, seed=0, search_copies=5,
          select_per_generation=8, good_quantile=0.1,
          diversity_weight=0.2, retune=False, verbose=False,
-         constraint=None, initial=()):
+         constraint=None, initial=(), secondary=None):
     """Measure initial candidates, then search with LFBO until the budget ends.
 
     The initial candidates are ``initial``, the parallelism-level seeds (up to
     half of the benchmark budget), similar cached configs, and structured
     random configs (a quarter of the budget). LFBO uses the rest.
+    ``secondary(record)`` is a second cost the caller weighs against time;
+    when given, LFBO also labels the records on the (time, secondary) Pareto
+    front good and mutates them besides the fastest ones.
     """
     spec = space if space is not None else build_config_space(problem, target)
     budget = budget if budget is not None else SearchBudget()
@@ -362,6 +395,10 @@ def tune(problem, target, benchmark_fn, *, space=None, cache=None,
     while generation < budget.max_generations and not out_of_budget():
         generation += 1
         labels = make_quantile_labels(records, good_quantile)
+        front = [] if secondary is None else pareto_records(records, secondary)
+        front_ids = {id(record) for record in front}
+        labels = [1 if id(record) in front_ids else label
+                  for record, label in zip(records, labels)]
         if len(set(labels)) < 2:
             break
         X = np.asarray([
@@ -375,6 +412,8 @@ def tune(problem, target, benchmark_fn, *, space=None, cache=None,
             (record for record in records if record.result.ok),
             key=lambda record: record.result.total_ms,
         )[:search_copies]
+        copies += [record for record in front
+                   if all(record is not copy for copy in copies)]
         candidates = []
         for record in copies:
             vector = np.asarray(
