@@ -172,7 +172,7 @@ class ModelCompileInvocation:
             else:
                 kernel.scalar_arguments.append(ctypes.c_int32(int(argument)))
         kernel.scalar_arguments.extend(ctypes.c_int32(size) for size in grid)
-        # weight와 cache operand는 실행(upload 0) 호출에서 kernel하지 않는다.
+        # weight와 cache operand는 실행(upload 0) 호출에서 stage하지 않는다.
         resident = tuple(weight or (kernel.kv is not None and kernel.kv[0] == operand)
                          for operand, weight in enumerate(kernel.weight_mask))
         kernel.argument_weights = tuple(

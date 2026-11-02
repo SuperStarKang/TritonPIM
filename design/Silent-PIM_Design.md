@@ -512,7 +512,7 @@ host cache는 layer마다 `[kv_heads, positions, head_dim]`이다. cache kernel�
 | 항목 | 내용 |
 | --- | --- |
 | 실행 | cache kernel은 `devices = 1`, batch round 1회여야 한다(`_create_kernel`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
-| 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 kernel하지 않는다 |
+| 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 stage하지 않는다 |
 | 배치 | B 행 r, 열 c는 panel `(r // ur, c // uc)`(row-major), panel 안 `(r % ur, c % uc)`(`_kv_offsets`, `pim_model_slot_layout`) |
 | 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. 위치를 대기열에 넣고, 다음 cache kernel 실행 직전(`_push_kv`)에 region host shadow에 bf16으로 조립한 뒤 (항목, FPGA)마다 바뀐 byte 구간 `[최소 offset, 최대 offset]` 하나를 `aimx_model_push_ranges`로 보낸다 |
 | 대조 | kernel의 첫 push에서 cache 전체를 stub pack(upload 2)으로 조립한 결과와 계산한 배치를 비교한다(`_check_kv_layout`) |
