@@ -11,16 +11,17 @@ returned session allocates, binds and runs at runtime.
 """
 
 from collections import Counter
+import ctypes
 from itertools import product
 from dataclasses import asdict, dataclass, replace
 import math
 import multiprocessing
 from multiprocessing.connection import wait
-import statistics
 import time
 
 import torch
 
+import triton.backends.pim.driver as pim_driver
 from triton.backends.pim.residency import KEY
 from triton.backends.pim.runtime import PIMSession
 
@@ -130,21 +131,33 @@ def measure_stage(key, weights, session, config, *, warmup, repeat):
             raise ValueError(f"{key.label()}: the measured module became stage "
                              f"{tuple(stage.shape)} x{stage.instance_count}")
         requirement, = session.backend.requirements([plan])
+        # stage library의 native 단계 시간. host 함수에 들어갈 때 0으로 되돌리므로 마지막 호출의 값이다.
+        stage_names = pim_driver._STAGE_NAMES[session.spec.common_profile.target]
+        native = (ctypes.c_double * len(stage_names)).in_dll(stage.library, "pim_timing_ms")
         start = time.perf_counter_ns()
         session.backend.model.enter_layer(plan)
         upload_ms = (time.perf_counter_ns() - start) / 1e6
         for _ in range(warmup):
             session.run_model("stage", *inputs)
+        # UPMEM model runtime은 stage마다 host 함수 호출 시간(pool 준비, 인자 채우기, 호출; program 적재 제외)을
+        # 쌓는다. torch/Python 호출을 뺀 이 구간을 total과 따로 남긴다 (ATiM time evaluator가 재는 함수 호출 구간).
+        stage_times = (session.backend.model.stage_times[stage.name, tuple(stage.shape)]
+                       if session.spec.common_profile.target == "upmem" else None)
         samples = []
         for _ in range(repeat):
+            invoked = 0.0 if stage_times is None else stage_times["invoke_ms"]
             start = time.perf_counter_ns()
             session.run_model("stage", *inputs)
-            samples.append((time.perf_counter_ns() - start) / 1e6)
+            wall_ms = (time.perf_counter_ns() - start) / 1e6
+            invoke = () if stage_times is None else (("invoke", stage_times["invoke_ms"] - invoked),)
+            samples.append((wall_ms, tuple(zip(stage_names, native)) + invoke))
     session.release()
+    # wall time이 중앙값인 반복의 native 시간을 함께 기록한다 (단계 시간과 total이 같은 호출이 되도록).
+    total_ms, stage_ms = sorted(samples)[len(samples) // 2]
     return PIMBenchmarkResult(
-        total_ms=statistics.median(samples),
+        total_ms=total_ms,
         correctness=None,
-        timings=(("weight_upload", upload_ms),),
+        timings=(("weight_upload", upload_ms),) + stage_ms,
         # cache class는 cache 영역 bytes를 다섯째로 더한다 (Footprint.kv).
         physical_allocations=((requirement.weight_bytes, requirement.state_bytes,
                                requirement.input_bytes, requirement.output_bytes)
