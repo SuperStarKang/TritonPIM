@@ -14,6 +14,9 @@ two CSV files in <report-dir>, laid out like PIM-LLM's export_run_llm_breakdown.
                          d2h, pim (kernel) and cpu (the rest), their shares, then every
                          breakdown item as detail_* (they add up to ttft_ms)
   gemm.csv               one row per PIM partition, the mean of the warm requests
+--variant turns weight residency (S) and FX packing (P) on or off (VARIANTS); all keeps
+both, as without it. --config-source analytical gives every stage class the config of
+analytical_configs.py, measured once instead of tuned.
 """
 
 import argparse
@@ -42,12 +45,15 @@ from torch_backend._autotuner import DEFAULT_CACHE_PATH
 from torch_backend.model import _LayerGemm
 from e2e.benchmark_model_llama_ttft import ModelPrefillLayer
 from e2e.llama_workloads import KV_MODES
+from analytical_configs import ANALYTICAL_CONFIGS
 
 
 NATIVE_STAGES = pim_driver._STAGE_NAMES["upmem"]
 # 전송·launch·split-K 합산을 뺀 native 구간: host pool 준비와 layout 변환
 HOST_LAYOUT_STAGES = tuple(name for name in NATIVE_STAGES
                            if name not in ("h2d", "kernel", "d2h", "reduction"))
+# ablation 구성 -> (stationary, packing). Silent-PIM의 aimx/experiment_common.VARIANTS와 같다.
+VARIANTS = {"base": (False, False), "S": (True, False), "P": (False, True), "all": (True, True)}
 
 
 def pimllm_items(total_ms, breakdown):
@@ -234,11 +240,14 @@ def run_llama(args, inductor_overrides, runtime_options):
     preparation_ms = (time.perf_counter_ns() - preparation_start) / 1e6
 
     options = {**runtime_options, "local_capacity_limit_bytes": args.local_capacity_limit_bytes}
+    stationary, packing = VARIANTS[args.variant]
     compile_start = time.perf_counter_ns()
     compiled = compile_model(
         {"prefill": (blocks, (example, ()))}, target="upmem", units=args.units,
         runtime_options=options, cache_path=args.cache,
         max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
+        stationary=stationary, packing=packing, repeats={"prefill": args.prefill_repeats},
+        configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
     )
     compile_ms = (time.perf_counter_ns() - compile_start) / 1e6
     phase_names, phase_seconds = torch._dynamo.utils.compile_times(repr="csv", aggregate=True)
@@ -284,6 +293,8 @@ def run_llama(args, inductor_overrides, runtime_options):
         "gemm_dtype": "int8 x int8 -> int32", "cpu_dtype": "float32",
         "mode": f"upmem+inductor-{inductor_overrides['cpu_backend']}",
         "inductor_overrides": inductor_overrides, "runtime_options": options, "units": args.units,
+        "variant": args.variant, "stationary": stationary, "packing": packing,
+        "config_source": args.config_source,
         "omp_num_threads": os.getenv("OMP_NUM_THREADS", ""),
         "torch_threads": torch.get_num_threads(),
         "versions": {"torch": torch.__version__, "triton": triton.__version__},
@@ -326,11 +337,17 @@ def main(description, inductor_overrides, runtime_options):
     parser.add_argument("--seq", type=int, default=1024, help="prompt tokens")
     parser.add_argument("--kv", choices=KV_MODES, default="share", help="how a query head reads its KV head")
     parser.add_argument("--units", type=int, default=2048)
+    parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
+                        help="weight residency (S) and FX packing (P): base, S, P or all")
+    parser.add_argument("--config-source", choices=("autotune", "analytical"), default="autotune",
+                        help="autotune: measured search per stage class; analytical: analytical_configs.py")
     parser.add_argument("--local-capacity-limit-bytes", type=int, required=True,
                         help="WRAM bytes per DPU for Block Group buffers; the rest holds tasklet stacks")
     parser.add_argument("--cache", default=DEFAULT_CACHE_PATH)
     parser.add_argument("--max-benchmarks", type=int, default=20, help="per stage class")
     parser.add_argument("--max-generations", type=int, default=10)
+    # config 선택에서 한 번 올린 weight를 쓰는 prefill 실행 횟수 (resident R·E + U, reloaded R·(E + U))
+    parser.add_argument("--prefill-repeats", type=int, default=1)
     args = parser.parse_args()
     if args.repeat < 2:
         parser.error("--repeat must be at least 2: one cold and one warm request")

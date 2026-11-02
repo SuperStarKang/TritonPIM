@@ -20,7 +20,11 @@ invoke, and other; the report keeps the first step and the mean of the others, a
 <report-dir>/step_breakdown.csv has every step (also in PIM-LLM's items h2d, d2h, pim, cpu)
 and mean_after_first, <report-dir>/gemm.csv every PIM partition per step. The token
 IDs go to the report; e2e/check_llama_generate_cpu.py compares them with the CPU layers.
-Compile and resource open/close are excluded.
+Compile and resource open/close are excluded. --units sets the DPU count (2048 above).
+--variant turns weight and cache residency (S) and FX packing (P) on or off
+(upmem_workloads.VARIANTS); without S the cache stays on the host and every decode step
+sends it as an operand, and all keeps both, as without it. --config-source analytical gives
+every stage class the config of analytical_configs.py, measured once instead of tuned.
 
   ../cmd.sh benchmark_model_llama_generate.py --checkpoint <dir> --prompt-file prompt.txt \\
       --report-dir <dir> --local-capacity-limit-bytes <bytes>
@@ -50,8 +54,9 @@ from torch_backend._autotuner import DEFAULT_CACHE_PATH
 from e2e.llama_generation import PROMPT_TOKENS, TAIL, decode_example, decode_kv_inputs, generate, generation_layers
 from e2e.llama_workloads import KV_MODES
 from upmem_workloads import (
-    HOST_LAYOUT_STAGES, NATIVE_STAGES, PartitionTimer, gemm_rows, mean_row, pimllm_items, write_csv,
+    HOST_LAYOUT_STAGES, NATIVE_STAGES, VARIANTS, PartitionTimer, gemm_rows, mean_row, pimllm_items, write_csv,
 )
+from analytical_configs import ANALYTICAL_CONFIGS
 
 
 def plan_launches(plan):
@@ -92,15 +97,28 @@ def main():
     parser.add_argument("--prompt-tokens", type=int, default=PROMPT_TOKENS, help="prefill length")
     parser.add_argument("--max-new-tokens", type=int, default=128,
                         help="tokens the request generates; the key/value cache holds the prompt + this many positions")
+    parser.add_argument("--run-steps", type=int, default=None,
+                        help="decode steps the request runs (default --max-new-tokens - 1); "
+                             "the cache size and the config selection still use --max-new-tokens")
     parser.add_argument("--max-benchmarks", type=int, default=20, help="per stage class")
     parser.add_argument("--max-generations", type=int, default=10)
     parser.add_argument("--local-capacity-limit-bytes", type=int, required=True,
                         help="WRAM bytes per DPU for Block Group buffers; the rest holds tasklet stacks")
+    parser.add_argument("--units", type=int, default=2048)
+    parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
+                        help="weight and cache residency (S) and FX packing (P): base, S, P or all")
+    parser.add_argument("--config-source", choices=("autotune", "analytical"), default="autotune",
+                        help="autotune: measured search per stage class; analytical: analytical_configs.py")
     args = parser.parse_args()
+    stationary, packing = VARIANTS[args.variant]
     logging.basicConfig(level=logging.INFO)
     args.report_dir.mkdir(parents=True, exist_ok=True)
     prompt = args.prompt_file.read_text(encoding="utf-8")
     steps = args.max_new_tokens - 1
+    # config 선택(repeats)과 cache 크기는 max_new_tokens로 정하고, 요청은 run_steps step만 돈다
+    run_steps = steps if args.run_steps is None else args.run_steps
+    if not 2 <= run_steps <= steps:
+        parser.error(f"--run-steps must be in [2, {steps}]: the first step is left out of the mean")
 
     with torch.no_grad():
         tokenizer = AutoTokenizer.from_pretrained(str(args.checkpoint), local_files_only=True)
@@ -119,12 +137,16 @@ def main():
         compiled = compile_model(
             {"prefill": (prefill_layers, prefill_example),
              "decode": (decode_layers, decode_example(model, args.prompt_tokens, capacity))},
-            kv_inputs={"decode": decode_kv_inputs}, repeats={"prefill": 1, "decode": steps},
-            target="upmem", units=2048,
+            # stationary가 아니면 cache는 host에 남고, decode layer가 매 step 그 cache를 operand로 보낸다.
+            kv_inputs={"decode": decode_kv_inputs} if stationary else None,
+            repeats={"prefill": 1, "decode": steps},
+            target="upmem", units=args.units,
             runtime_options={"nr_tasklets": 16,
                              "local_capacity_limit_bytes": args.local_capacity_limit_bytes},
             cache_path=args.cache,
             max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
+            stationary=stationary, packing=packing,
+            configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
         )
         compile_report = compiled.report
         memory = compiled.session.memory
@@ -178,15 +200,16 @@ def main():
             def store(layer, cache, start, stop):
                 begin = time.perf_counter_ns()
                 key_cache, _, value_cache, _ = cache
-                session.write_kv(layer, KEY, key_cache, start, stop)
-                session.write_kv(layer, VALUE, value_cache, start, stop)
+                if stationary:
+                    session.write_kv(layer, KEY, key_cache, start, stop)
+                    session.write_kv(layer, VALUE, value_cache, start, stop)
                 kv_writes.append((start, (time.perf_counter_ns() - begin) / 1e6))
 
             before = session.stats()
             with torch._dynamo.config.patch(error_on_recompile=True):
-                print(f"Executing one request: prefill -> {steps} decode steps", flush=True)
+                print(f"Executing one request: prefill -> {run_steps} decode steps", flush=True)
                 result = generate(
-                    model, input_ids, args.max_new_tokens,
+                    model, input_ids, args.max_new_tokens, run_steps,
                     lambda hidden, cache, after_layer: session.run_model(
                         "prefill", hidden, cache, after_layer=after_layer),
                     run_decode, store)
@@ -196,8 +219,8 @@ def main():
                            if key in decode_stages}
 
     # decode가 group 하나면 첫 step만 decode weight를 올리고, 아니면 step마다 모든 group을 올린다.
-    expected_pushes = prefill.groups + (decode.groups if decode.groups == 1 else decode.groups * steps)
-    expected_launches = prefill_launches + steps * decode_launches
+    expected_pushes = prefill.groups + (decode.groups if decode.groups == 1 else decode.groups * run_steps)
+    expected_launches = prefill_launches + run_steps * decode_launches
     assert transfers["weight_pushes"] == expected_pushes, (transfers["weight_pushes"], expected_pushes)
     assert transfers["launches"] == expected_launches, (transfers["launches"], expected_launches)
     assert transfers["device_compiles"] == 0
@@ -212,21 +235,24 @@ def main():
         "step_ms": statistics.mean(step_ms[1:]),
         "decode_layers_ms": statistics.mean(decode_layers_ms[1:]),
         **{name: statistics.mean(step[name] for step in breakdowns[1:]) for name in breakdowns[0]},
-        # 보낸 step 하나의 cache 전송 시간: step i 끝에 store한 위치는 step i + 1에서 보낸다 (TAIL, 2·TAIL, ...).
-        "kv_push_ms_per_flush": statistics.mean(decode_kv_push_ms[TAIL::TAIL]),
-        "kv_queue_ms_per_store": statistics.mean(ms for start, ms in kv_writes if start >= args.prompt_tokens),
         "stages": [{"name": name, "mnk": list(mnk), "instances": decode_stages[name, mnk].instance_count,
-                    "calls_per_step": times["calls"] / steps,
-                    "program_load_ms": times["program_load_ms"] / steps,
-                    "invoke_ms": times["invoke_ms"] / steps,
-                    "kv_push_ms": times["kv_push_ms"] / steps}
+                    "calls_per_step": times["calls"] / run_steps,
+                    "program_load_ms": times["program_load_ms"] / run_steps,
+                    "invoke_ms": times["invoke_ms"] / run_steps,
+                    "kv_push_ms": times["kv_push_ms"] / run_steps}
                    for (name, mnk), times in stage_times.items()],
     }
+    # 보낸 step 하나의 cache 전송 시간: step i 끝에 store한 위치는 step i + 1에서 보낸다 (TAIL, 2·TAIL, ...).
+    # 첫 전송(step TAIL) 전에 끝나는 요청에는 두 값이 없다.
+    if run_steps > TAIL:
+        breakdown["kv_push_ms_per_flush"] = statistics.mean(decode_kv_push_ms[TAIL::TAIL])
+        breakdown["kv_queue_ms_per_store"] = statistics.mean(
+            ms for start, ms in kv_writes if start >= args.prompt_tokens)
     report = {
         "status": "execution_complete", "runtime": "model_compile",
         "checkpoint": str(args.checkpoint.resolve()),
         "prompt_file": str(args.prompt_file.resolve()),
-        "scope": f"one request: {args.prompt_tokens}-token prefill, then {steps} greedy decode steps",
+        "scope": f"one request: {args.prompt_tokens}-token prefill, then {run_steps} greedy decode steps",
         "measurement_scope": (
             "first token: embedding, prefill layers, host key/value cache write and transfer queue, "
             "norm/lm_head/argmax; decode step: embedding, decode layers (the first cache stage sends "
@@ -237,8 +263,10 @@ def main():
         ),
         "layers": layers, "heads": config.num_attention_heads, "kv_heads": config.num_key_value_heads,
         "kv": args.kv, "prompt_tokens": args.prompt_tokens, "max_new_tokens": args.max_new_tokens,
-        "cache_positions": capacity, "kv_tail": TAIL,
-        "kv_cache_location": "device (scales on the host)", "kv_cache_dtype": "int8",
+        "run_steps": run_steps, "cache_positions": capacity, "kv_tail": TAIL,
+        "units": args.units, "variant": args.variant, "stationary": stationary, "packing": packing,
+        "config_source": args.config_source,
+        "kv_cache_location": "device (scales on the host)" if stationary else "host", "kv_cache_dtype": "int8",
         "device_kv_bytes": memory.kv_bytes,
         "first_step_kv_push_ms": decode_kv_push_ms[0],
         "kv_layout_check_ms": after["kv_layout_check_ms"] - before["kv_layout_check_ms"],
@@ -274,8 +302,9 @@ def main():
           f"kv_bytes={transfers['kv_bytes']} first_step_kv_push_ms={decode_kv_push_ms[0]:.1f} "
           f"kv_layout_check_ms={report['kv_layout_check_ms']:.1f}", flush=True)
     print(f"decode step (mean after the first): step={breakdown['step_ms']:.1f} "
-          f"layers={breakdown['decode_layers_ms']:.1f} kv_push per flush={breakdown['kv_push_ms_per_flush']:.1f} ms",
-          flush=True)
+          f"layers={breakdown['decode_layers_ms']:.1f} ms", flush=True)
+    if run_steps > TAIL:
+        print(f"  kv_push per flush={breakdown['kv_push_ms_per_flush']:.1f} ms", flush=True)
     print("  " + " ".join(f"{name}={breakdown[name]:.1f}" for name in breakdowns[0]), flush=True)
     for stage in breakdown["stages"]:
         print(f"  {stage['name']} mnk={tuple(stage['mnk'])} x{stage['instances']}: "

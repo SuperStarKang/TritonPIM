@@ -96,14 +96,15 @@ def run_layers(layers, *inputs, after_layer=None):
     return inputs
 
 
-def generate(model, input_ids, new_tokens, run_prefill, run_decode, store):
+def generate(model, input_ids, new_tokens, steps, run_prefill, run_decode, store):
     """Greedy token ids of one request and the wall time of the first token and of every step.
 
     run_prefill(hidden, cache, after_layer) runs the prefill layers; run_decode(*inputs) the
     decode layers. store(layer, cache, start, stop) sends positions [start, stop) of a layer:
     the prefill positions after each prefill layer, then every TAIL decode positions; both
     times include it. input_ids [1, prompt] must have the prompt length the layers were built
-    for. The cache holds prompt + new_tokens positions; the last token is never fed back.
+    for. The cache holds prompt + new_tokens positions and the request runs steps decode steps
+    (at most new_tokens - 1: the last token is never fed back).
     """
     prompt_tokens = input_ids.shape[1]
     capacity = prompt_tokens + new_tokens
@@ -123,7 +124,7 @@ def generate(model, input_ids, new_tokens, run_prefill, run_decode, store):
     first_token_ms = (time.perf_counter_ns() - start) / 1e6
     step_ms = []
     flushed = prompt_tokens
-    for position in range(prompt_tokens, prompt_tokens + new_tokens - 1):
+    for position in range(prompt_tokens, prompt_tokens + steps):
         start = time.perf_counter_ns()
         hidden = model.model.embed_tokens(token.reshape(1, 1))
         hidden, *_, new = run_decode(*decode_inputs(model, hidden, position, flushed, caches))

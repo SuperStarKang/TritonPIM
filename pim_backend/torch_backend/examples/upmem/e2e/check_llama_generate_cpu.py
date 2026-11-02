@@ -40,7 +40,7 @@ def main():
         input_ids = tokenizer(Path(report["prompt_file"]).read_text(encoding="utf-8"), return_tensors="pt",
                               truncation=True, max_length=report["prompt_tokens"])["input_ids"]
         # CPU layer는 host cache를 그대로 읽으므로 store할 곳이 없다.
-        result = generate(model, input_ids, report["max_new_tokens"],
+        result = generate(model, input_ids, report["max_new_tokens"], len(report["step_ms"]),
                           lambda hidden, cache, after_layer: run_layers(
                               prefill_layers, hidden, cache, after_layer=after_layer),
                           lambda *inputs: run_layers(decode_layers, *inputs),
