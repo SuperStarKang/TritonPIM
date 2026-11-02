@@ -21,8 +21,11 @@ One slot holds the weights and state of one layer's stages; layer i takes slot
 i mod slots and belongs to group i // slots. If every layer fits there is one
 group; otherwise the layers of one group fill every slot and are uploaded
 together, overwriting only the weights of the previous group while buffers and
-instructions stay in place. A phase area holds the weights of every slot, then
-the state of every slot, then the input and output scratch. The weights of one
+instructions stay in place. The state of a stage that reads the key/value cache is
+the exception: its instructions hold that layer's cache addresses, so every layer
+keeps its own outside the slots. A phase area holds the weights of every slot, then
+the state of every slot, then the cache-stage state of every layer, then the input
+and output scratch. The weights of one
 group are therefore one contiguous range, so a group upload is one transfer per
 unit. Every stage uses the scratch from its start, so each scratch part is as
 large as its largest stage.
@@ -113,7 +116,8 @@ class MemoryEntry:
     layer: int
     stage: str | None
     operand: int | None
-    # weight/state는 slot과 group에 속한다. scratch(input/output)와 key/value cache는 None이다.
+    # weight/state는 slot과 group에 속한다. scratch(input/output), key/value cache, cache를 읽는
+    # stage의 state(layer 전용)는 None이다.
     slot: int | None
     group: int | None
     offset: int
@@ -136,6 +140,9 @@ class PhaseLayout:
     # slot마다 weight bytes와 state bytes. weight 영역은 phase 시작, state 영역은 그 뒤다.
     slot_weight_bytes: tuple
     slot_state_bytes: tuple
+    # layer마다(layer 순서) cache를 읽는 stage의 state bytes. 그 layer의 cache 주소를 담으므로
+    # slot을 공유하지 않고 state 영역 뒤에 layer 순서로 놓인다.
+    kv_stage_state_bytes: tuple
     scratch_bytes: int
     # phase 영역 전체 bytes
     bytes: int
@@ -161,18 +168,27 @@ class MemoryTable:
 def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot):
     """Slots, groups and operand offsets of one phase area that starts at base.
 
-    shared_slot puts every layer in one slot (groups = layers) even when all would fit."""
+    shared_slot puts every layer in one slot (groups = layers) even when all would fit.
+    The state of a stage that reads the key/value cache never shares a slot: every layer
+    keeps its own (kv_stage_state_bytes), whatever the slot count."""
     layers = sorted({requirement.layer for requirement in requirements})
     stages = {layer: [requirement for requirement in requirements if requirement.layer == layer]
               for layer in layers}
     layer_weight = {layer: sum(requirement.weight_bytes for requirement in stages[layer])
                     for layer in layers}
-    layer_state = {layer: sum(requirement.state_bytes for requirement in stages[layer])
+    # cache를 읽는 stage의 state는 그 layer의 cache 주소를 담으므로 slot에 넣지 않는다.
+    layer_state = {layer: sum(requirement.state_bytes for requirement in stages[layer]
+                              if not requirement.kv_bytes)
                    for layer in layers}
+    kv_stage_state_bytes = tuple(sum(requirement.state_bytes for requirement in stages[layer]
+                                     if requirement.kv_bytes)
+                                 for layer in layers)
     input_bytes = max(requirement.input_bytes for requirement in requirements)
     output_bytes = max(requirement.output_bytes for requirement in requirements)
     scratch = input_bytes + output_bytes
-    if not shared_slot and sum(layer_weight.values()) + sum(layer_state.values()) + scratch <= capacity_bytes:
+    # slot 수와 상관없이 늘 놓이는 bytes
+    fixed = sum(kv_stage_state_bytes) + scratch
+    if not shared_slot and sum(layer_weight.values()) + sum(layer_state.values()) + fixed <= capacity_bytes:
         slot_weight_bytes = tuple(layer_weight[layer] for layer in layers)
         slot_state_bytes = tuple(layer_state[layer] for layer in layers)
     else:
@@ -186,11 +202,12 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot)
                     f"{phase}: layers share a slot; layer {layer} operands need {layouts[layer]} bytes, "
                     f"layer {layers[0]} operands {layouts[layers[0]]}")
         layer_bytes = layer_weight[layers[0]] + layer_state[layers[0]]
-        slots = (capacity_bytes - scratch) // layer_bytes
+        slots = (capacity_bytes - fixed) // layer_bytes
         if slots < 1:
             raise ValueError(
-                f"{phase}: one layer does not fit one unit: it needs {layer_bytes} bytes "
-                f"and scratch {scratch}, the phase area has {capacity_bytes}")
+                f"{phase}: one layer does not fit one unit: it needs {layer_bytes} bytes, "
+                f"scratch {scratch} and cache-stage state {sum(kv_stage_state_bytes)}, "
+                f"the phase area has {capacity_bytes}")
         if shared_slot:
             slots = 1
         slot_weight_bytes = (layer_weight[layers[0]],) * slots
@@ -202,6 +219,9 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot)
 
     weight_end = base + sum(slot_weight_bytes)
     state_end = weight_end + sum(slot_state_bytes)
+    kv_state_end = state_end + sum(kv_stage_state_bytes)
+    # cache stage의 state는 slot state 뒤에 layer 순서로 이어진다.
+    kv_state_offset = state_end
     for layer in layers:
         slot = slot_of_layer[layer]
         # 같은 slot의 layer는 같은 offset을 받는다. weight는 weight 영역, state는 state 영역의
@@ -209,14 +229,20 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot)
         offsets = {WEIGHT: base + sum(slot_weight_bytes[:slot]),
                    STATE: weight_end + sum(slot_state_bytes[:slot])}
         for requirement in stages[layer]:
-            offsets[INPUT] = state_end
-            offsets[OUTPUT] = state_end + input_bytes
+            offsets[INPUT] = kv_state_end
+            offsets[OUTPUT] = kv_state_end + input_bytes
             for operand in requirement.operands:
                 if operand.kind in (KEY, VALUE):
                     # phase 영역을 쓰지 않고 key/value cache 영역을 그대로 읽는다.
                     entries[(phase, layer, requirement.stage, operand.operand)] = MemoryEntry(
                         operand.kind, phase, layer, requirement.stage, operand.operand, None, None,
                         entries[("kv", layer, operand.kind)].offset, operand.bytes)
+                    continue
+                if operand.kind == STATE and requirement.kv_bytes:
+                    entries[(phase, layer, requirement.stage, operand.operand)] = MemoryEntry(
+                        STATE, phase, layer, requirement.stage, operand.operand, None, None,
+                        kv_state_offset, operand.bytes)
+                    kv_state_offset += operand.bytes
                     continue
                 resident = operand.kind in (WEIGHT, STATE)
                 entries[(phase, layer, requirement.stage, operand.operand)] = MemoryEntry(
@@ -225,8 +251,8 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot)
                     offsets[operand.kind], operand.bytes)
                 offsets[operand.kind] += operand.bytes
     return PhaseLayout(slots, max(group_of_layer.values()) + 1, slot_of_layer, group_of_layer,
-                       slot_bytes, slot_weight_bytes, slot_state_bytes, scratch,
-                       state_end + scratch - base)
+                       slot_bytes, slot_weight_bytes, slot_state_bytes, kv_stage_state_bytes, scratch,
+                       kv_state_end + scratch - base)
 
 
 def plan_memory(resources, requirements, *, shared_slot=False):

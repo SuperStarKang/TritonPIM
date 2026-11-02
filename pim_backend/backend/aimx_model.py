@@ -13,15 +13,18 @@ uploaded once before anything runs, so it is packed and sent one region at a tim
 with the same transfers, and the host holds one region's image instead of the group's.
 
 Buffer addresses come from the memory table, laid out as the weights of every
-slot, the state of every slot (descriptor chain, PMM), then the activation
-scratch. The table is cut at slot boundaries into regions of at most one vendor
-allocation, one pim_malloc per region and FPGA. Every region also has a host
+slot, the state of every slot (descriptor chain, PMM), the state of every layer's
+cache stages, then the activation scratch. The table is cut at slot boundaries
+into regions of at most one vendor allocation, one pim_malloc per region and
+FPGA. Every region also has a host
 shadow of the same size, and a buffer assembles its host copy at its table
 offset there: the scratch copy is shared like the device scratch, and descriptor
 records are returned once uploaded (unless their addresses are patched later).
 Pack calls assemble weights straight into the group image, never the shadow.
 Descriptor chains, one per slot since they hold physical addresses, are built
-and uploaded at bind, before any request.
+and uploaded at bind, before any request. A stage that reads the key/value cache
+has one chain per layer instead: its chain holds that layer's cache address, so
+it keeps its own context and state even when its layer shares a slot.
 
 A stage that reads the key/value cache runs every instance in one round, instance i
 alone on FPGA base + i, so its cache window stays at one address. Its cache operand
@@ -195,7 +198,8 @@ class AiMXModelRuntime:
         self.library = adapter.library
         self.base_fpga = adapter.spec.runtime_config.base_fpga
         self.units = adapter.spec.common_profile.num_units
-        # context를 가진 stage. slot을 공유하는 다른 layer의 stage는 여기 없다.
+        # context를 가진 stage. slot을 공유하는 다른 layer의 stage는 여기 없다 (cache를 읽는
+        # stage는 layer마다 context를 가지므로 모두 있다).
         self.stages = []
         self.memory = None
         # table을 자른 region들의 (시작 offset, bytes). place가 만들고 bind가 FPGA마다 할당한다.
@@ -224,8 +228,9 @@ class AiMXModelRuntime:
                    if table_kind == kind)
 
     def requirements(self, plans):
-        # weight와 state(descriptor chain, PMM)는 layer의 slot에, activation(input/output)은 모든
-        # stage가 처음부터 함께 쓰는 scratch에, cache operand는 layer의 KEY/VALUE 영역에 놓인다.
+        # weight와 state(descriptor chain, PMM)는 layer의 slot에(cache를 읽는 stage의 state는 layer
+        # 전용 영역에), activation(input/output)은 모든 stage가 처음부터 함께 쓰는 scratch에, cache
+        # operand는 layer의 KEY/VALUE 영역에 놓인다.
         # bytes를 OPERAND_ALIGNMENT 배수로 올려 모든 offset을 정렬한다.
         return [
             StageRequirement(plan.index, stage.name, tuple(
@@ -258,11 +263,11 @@ class AiMXModelRuntime:
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
         self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group,
                                   self._release_group, prefetch=not memory.shared_slot)
-        # slot의 weight, slot의 state, scratch 순서로 이어진 조각을 region 상한까지 묶는다.
-        # 조각 하나는 나누지 않으므로 한 slot의 weight는 언제나 한 region 안에 있다.
+        # slot의 weight, slot의 state, layer마다 cache stage의 state, scratch 순서로 이어진 조각을
+        # region 상한까지 묶는다. 조각 하나는 나누지 않으므로 한 slot의 weight는 언제나 한 region 안에 있다.
         start = 0
         for size in (*self.layout.slot_weight_bytes, *self.layout.slot_state_bytes,
-                     self.layout.scratch_bytes):
+                     *self.layout.kv_stage_state_bytes, self.layout.scratch_bytes):
             if size > MAX_REGION_BYTES:
                 raise ValueError(f"a memory-table piece of {size} bytes exceeds one AiMX region "
                                  f"({MAX_REGION_BYTES} bytes)")
@@ -306,8 +311,10 @@ class AiMXModelRuntime:
         for plan in plans:
             owner = first.setdefault(self.layout.slot_of_layer[plan.index], plan)
             for stage, slot_stage in zip(plan.stages, owner.stages):
-                self._create_stage(plan, stage, slot_stage)
-        # chain에는 buffer의 물리 주소가 들어가므로 slot마다 하나다. 요청 전에 만들어 올린다
+                # cache를 읽는 stage의 chain에는 그 layer의 cache 주소가 들어가므로 slot을 공유해도
+                # layer마다 자기 context를 만든다 (state는 layer 전용 영역에 있다).
+                self._create_stage(plan, stage, stage if stage.kv is not None else slot_stage)
+        # chain에는 buffer의 물리 주소가 들어가므로 slot마다(cache stage는 layer마다) 하나다. 요청 전에 만들어 올린다
         # (아직 PIM 연산이 없으므로 업로드가 연산과 겹치지 않는다).
         start = time.perf_counter_ns()
         for stage in self.stages:
@@ -628,7 +635,9 @@ class AiMXModelRuntime:
 
         pa is the planned address (region + table offset); device_pa is the address the
         stub allocated, 0 until the stage first runs. They must be equal once allocated.
-        Input/output rows of different stages share the scratch addresses.
+        Input/output rows of different stages share the scratch addresses. A stage that
+        reads the key/value cache has rows for every layer (its own context); the other
+        stages have rows for the first layer of each slot.
         """
         first = {}
         layers = {}
@@ -637,13 +646,18 @@ class AiMXModelRuntime:
             first.setdefault(slot, plan)
             layers.setdefault(slot, []).append(plan.index)
         rows = []
-        for slot, plan in first.items():
+        for plan in plans:
+            slot = self.layout.slot_of_layer[plan.index]
             for stage in plan.stages:
+                if first[slot] is not plan and stage.kv is None:
+                    continue
                 for fpga, context in zip(stage.fpgas, stage.contexts):
                     resident = ctypes.cast(context, ctypes.POINTER(AiMXResidentContext)).contents
                     for index in range(len(stage.slot_bytes)):
                         entry = self.memory.entries[(plan.phase, plan.index, stage.name, index)]
-                        rows.append({"slot": slot, "layers": layers[slot], "stage": stage.name,
+                        rows.append({"slot": slot,
+                                     "layers": layers[slot] if stage.kv is None else [plan.index],
+                                     "stage": stage.name,
                                      "unit": fpga, "buffer": index, "kind": entry.kind,
                                      "offset": entry.offset, "pa": self._address(entry, fpga, "pa"),
                                      "bytes": entry.bytes, "device_pa": resident.buffers[index].pa})
