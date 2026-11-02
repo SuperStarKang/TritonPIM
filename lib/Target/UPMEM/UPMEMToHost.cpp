@@ -77,14 +77,15 @@ struct HostEmitter {
          << "}\n\n";
   }
 
+  // _pim_on은 host 진입 때 정하는 지역 상수다 (run).
   void startTimer(int slot, unsigned depth) {
     e.indent(depth);
-    os() << "_pim_start(" << slot << ");  // PIM_TIMING\n";
+    os() << "if (_pim_on) _pim_start(" << slot << ");  // PIM_TIMING\n";
   }
 
   void stopTimer(int slot, unsigned depth) {
     e.indent(depth);
-    os() << "_pim_stop(" << slot << ");  // PIM_TIMING\n";
+    os() << "if (_pim_on) _pim_stop(" << slot << ");  // PIM_TIMING\n";
   }
   // ── PIM_TIMING 끝 ───────────────────────────────────────────────────────────
 
@@ -172,7 +173,10 @@ struct HostEmitter {
     }
     os() << ") {\n";
     os() << "  struct dpu_set_t _set, _dpu;\n  uint32_t _idx;\n";
-    os() << "  memset(pim_timing_ms, 0, sizeof pim_timing_ms);  // PIM_TIMING\n";
+    // 같은 .so의 전역 시간을 background PACK·KV_PACK 호출이 동시에 덮어쓰지 않게, 그 호출은 재지 않는다.
+    os() << "  const int _pim_on = " << (model ? "!_model->upload_weights" : "1")
+         << ";  // PIM_TIMING\n";
+    os() << "  if (_pim_on) memset(pim_timing_ms, 0, sizeof pim_timing_ms);  // PIM_TIMING\n";
     if (model)
       os() << "  for (_model->batch_base = 0; _model->batch_base < _model->instances; "
               "_model->batch_base += _model->batch_size) {\n";
