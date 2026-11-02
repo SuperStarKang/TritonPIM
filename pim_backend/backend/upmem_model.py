@@ -179,18 +179,19 @@ class UPMEMModelRuntime:
             for plan in plans for stage in plan.stages
         ]
 
-    def place(self, plans, memory):
+    def place(self, plans, memory, keep_packed):
         """Link every stage program at the MRAM offsets of the memory table.
 
         The slots of a phase are contiguous, so one layer group fills the weight regions
         with one transfer. Layers in the same slot get the same weight addresses, so a
         group change overwrites only the weights; the phases share one area, so the first
-        group of the next phase overwrites the previous phase.
+        group of the next phase overwrites the previous phase. keep_packed keeps every
+        group's packed weights on the host (GroupLoader keep).
         """
         self.memory = memory
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
         self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group,
-                                  self._release_group, prefetch=not memory.shared_slot)
+                                  self._release_group, prefetch=not memory.shared_slot, keep=keep_packed)
         for plan in plans:
             layout = memory.phases[plan.phase]
             self.plans_of_group.setdefault((plan.phase, layout.group_of_layer[plan.index]), []).append(plan)

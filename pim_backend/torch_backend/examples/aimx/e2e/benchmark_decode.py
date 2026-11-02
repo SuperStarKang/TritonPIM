@@ -19,6 +19,10 @@ same compiled session.
 and gate/up, stay separate GEMMs. When the weights do not fit one unit every step uploads them
 again, and concatenated weights would be rebuilt with torch.cat at every upload.
 
+--keep-packed keeps the host image of every weight group once packed (the first step packs
+them), so later steps only upload them: no pack, no pack wait and no torch.cat per step. The
+host then holds all the decode weights in AiMX layout besides the checkpoint.
+
 --variant turns residency and FX packing on or off (experiment_common.VARIANTS). Without
 residency (base, P) every layer uploads its weights at every step and the cache stays on the
 host, sent with the GEMMs that read it.
@@ -77,6 +81,8 @@ def main():
     parser.add_argument("--no-concat", action="store_true",
                         help="never concatenate weights (FX packing rule 2); with more weight groups than "
                              "one every step would rebuild them with torch.cat")
+    parser.add_argument("--keep-packed", action="store_true",
+                        help="keep every weight group's host image once packed; later steps only upload")
     parser.add_argument("--layers", type=int, default=0, help="first decoder layers to run (0: all)")
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
@@ -126,7 +132,7 @@ def main():
         repeats={"decode": args.new_tokens - 1},
         runtime_options={"base_fpga": args.base_fpga},
         cache_path=args.cache, max_benchmarks=args.max_benchmarks,
-        stationary=stationary, packing=packing, concat=not args.no_concat,
+        stationary=stationary, packing=packing, concat=not args.no_concat, keep_packed=args.keep_packed,
     )
     memory = compiled.session.memory
     print(f"kv_bytes_per_fpga={memory.kv_bytes} bytes_per_fpga={memory.bytes_per_unit} "

@@ -5,8 +5,8 @@ FPGAs: job = batch slot * devices + device, and every job owns one context on
 one FPGA. Run calls stage activations; weights are staged only by pack calls,
 which write a group's weights into one host image per FPGA laid out like the
 group's weight range. Entering the first layer of a group copies its images with
-one transfer per (region, FPGA) and drops them; the group's layers then run
-without further uploads. While a group runs, a background thread packs the next
+one transfer per (region, FPGA) and drops them (keep_packed keeps them, so the
+group is not packed again); the group's layers then run without further uploads. While a group runs, a background thread packs the next
 group: pack calls write host memory only, since PIM computation and DMA to the
 same FPGA cannot overlap. The only group of a phase (every layer resident) is
 uploaded once before anything runs, so it is packed and sent one region at a time
@@ -255,7 +255,7 @@ class AiMXModelRuntime:
             for plan in plans for stage in plan.stages
         ]
 
-    def place(self, plans, memory):
+    def place(self, plans, memory, keep_packed):
         # phase overlay와 phase가 바뀔 때 descriptor chain을 다시 만드는 일은 아직 UPMEM만 한다.
         # AiMX는 phase 하나를 offset 0부터 배치하고, key/value cache는 그 위 [kv_base, capacity)에 둔다.
         if len(memory.phases) != 1:
@@ -277,7 +277,7 @@ class AiMXModelRuntime:
             }
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
         self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group,
-                                  self._release_group, prefetch=not memory.shared_slot)
+                                  self._release_group, prefetch=not memory.shared_slot, keep=keep_packed)
         # slot의 weight, slot의 state, layer마다 cache stage의 state, scratch 순서로 이어진 조각을
         # region 상한까지 묶는다. 조각 하나는 나누지 않으므로 한 slot의 weight는 언제나 한 region 안에 있다.
         start = 0

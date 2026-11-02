@@ -75,8 +75,8 @@ class AiMXAdapter:
     def requirements(self, plans):
         return self.model.requirements(plans)
 
-    def prepare_model(self, plans, memory):
-        self.model.place(plans, memory)
+    def prepare_model(self, plans, memory, keep_packed):
+        self.model.place(plans, memory, keep_packed)
 
     def bind_model(self, plans):
         self.model.bind(plans)

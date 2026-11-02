@@ -21,9 +21,10 @@ class RuntimeBackend(Protocol):
 
     begin_model creates the target model runtime. resources() reports the spec's
     unit count and capacity; requirements(plans) reports per-operand bytes of one
-    phase's layers for the common memory table; prepare_model(plans, memory) places
-    the layers of every phase (plan.phase) at the table's offsets and links native
-    artifacts. None of these touch the device, so a model can be compiled before open().
+    phase's layers for the common memory table; prepare_model(plans, memory, keep_packed)
+    places the layers of every phase (plan.phase) at the table's offsets and links native
+    artifacts (keep_packed: GroupLoader keep). None of these touch the device, so a model
+    can be compiled before open().
 
     open() allocates the units and exposes num_units. bind_model(plans) creates
     the device handles of every slot, weight_table(plans) reports weight placement,
@@ -39,7 +40,7 @@ class RuntimeBackend(Protocol):
     def end_model(self): ...
     def resources(self): ...
     def requirements(self, plans): ...
-    def prepare_model(self, plans, memory): ...
+    def prepare_model(self, plans, memory, keep_packed): ...
     def bind_model(self, plans): ...
     def weight_table(self, plans): ...
     def memory_table(self, plans): ...
@@ -73,10 +74,11 @@ class GroupLoader:
     group is followed by its own first group. The first key has nothing to hide behind,
     so its pack and push are also accumulated apart (group0_*), to be subtracted from a
     request time. prefetch False packs every group when it is entered, with nothing in the
-    background.
+    background. keep holds every packed group instead of releasing it, so a group entered
+    again is only pushed; its host images stay until close (the phase's weight bytes).
     """
 
-    def __init__(self, order, pack, push, release, prefetch=True):
+    def __init__(self, order, pack, push, release, prefetch=True, keep=False):
         self.order = order
         # 마지막 phase의 첫 group. 마지막 phase의 마지막 group 다음에 다시 들어간다.
         self.repeat_from = next(key for key in order if key[0] == order[-1][0])
@@ -84,6 +86,9 @@ class GroupLoader:
         self.push = push
         self.release = release
         self.prefetch_next = prefetch
+        self.keep = keep
+        # keep이면 key -> pack한 group. 다시 들어가면 pack 없이 push만 한다.
+        self.kept = {}
         self.loaded = None
         # 다음 group을 pack하는 background 작업: (group, thread, 결과)
         self.prefetch = None
@@ -116,8 +121,8 @@ class GroupLoader:
         if key == self.loaded:
             return
         start = time.perf_counter_ns()
-        packed = None
-        if self.prefetch is not None:
+        packed = self.kept.get(key)
+        if packed is None and self.prefetch is not None:
             prefetched, packed = self._join_prefetch()
             if prefetched != key:
                 self.release(packed)
@@ -128,8 +133,11 @@ class GroupLoader:
         start = time.perf_counter_ns()
         self.push(packed)
         upload_ms = (time.perf_counter_ns() - start) / 1e6
-        # host 사본은 해제한다. 같은 group에 다시 들어가면 다시 pack한다.
-        self.release(packed)
+        if self.keep:
+            self.kept[key] = packed
+        else:
+            # host 사본은 해제한다. 같은 group에 다시 들어가면 다시 pack한다.
+            self.release(packed)
         self.totals["pack_wall_ms"] += pack_ms
         self.totals["upload_wall_ms"] += upload_ms
         self.totals["weight_uploads"] += 1
@@ -140,16 +148,25 @@ class GroupLoader:
         if not self.prefetch_next:
             return
         # 이 group이 실행되는 동안 실행 순서의 다음 group을 host에서 미리 pack한다.
+        # 보관 중인 group은 pack하지 않는다.
         position = self.order.index(key)
         if position + 1 < len(self.order):
-            self._start_prefetch(self.order[position + 1])
+            following = self.order[position + 1]
         elif key != self.repeat_from:
-            self._start_prefetch(self.repeat_from)
+            following = self.repeat_from
+        else:
+            return
+        if following not in self.kept:
+            self._start_prefetch(following)
 
     def close(self):
-        """Finish a background pack and free what it packed; call before freeing its stages."""
+        """Finish a background pack and free what it packed and what it keeps; call before
+        freeing its stages."""
         if self.prefetch is not None:
             self.release(self._join_prefetch()[1])
+        for packed in self.kept.values():
+            self.release(packed)
+        self.kept.clear()
 
 
 def create_runtime(spec) -> RuntimeBackend:
@@ -222,7 +239,7 @@ class PIMSession:
         self.open_ms = (time.perf_counter_ns() - start) / 1e6
         return self
 
-    def compile(self, phases, *, kv_inputs=None, packing=True, stationary=True):
+    def compile(self, phases, *, kv_inputs=None, packing=True, stationary=True, keep_packed=False):
         """Compile time: prepare the Torch blocks of every phase without allocating device resources.
 
         phases maps each phase name, in execution order, to (layers, example_inputs,
@@ -233,14 +250,15 @@ class PIMSession:
         packing False compiles every GEMM as its own stage (no FX packing, no instance
         batching; GEMMs that read the device cache stay grouped). stationary False puts all
         layers of a phase in one slot, so every layer uploads its weights when it is entered,
-        and the cache must stay on the host (no kv_inputs). The session keeps the
-        compiled plans; entering it allocates the units, checks their count against
-        the spec and binds the compiled stages.
+        and the cache must stay on the host (no kv_inputs). keep_packed keeps the host image
+        of every layer group once packed, so a group entered again is only uploaded
+        (GroupLoader keep). The session keeps the compiled plans; entering it allocates the
+        units, checks their count against the spec and binds the compiled stages.
         """
         if self.phase != "new" or self.backend is not None:
             raise RuntimeError("compile a PIMSession once, before opening it")
         self.backend = create_runtime(self.spec)
-        self._build(phases, kv_inputs, packing, stationary)
+        self._build(phases, kv_inputs, packing, stationary, keep_packed)
         self.phase = "compiled"
         return self.plans
 
@@ -252,12 +270,12 @@ class PIMSession:
         kv_inputs is as in compile().
         """
         self._check_owner()
-        self._build(phases, kv_inputs, True, True)
+        self._build(phases, kv_inputs, True, True, False)
         self.backend.bind_model(self._all_plans())
         self.weight_table = self.backend.weight_table(self._all_plans())
         return self.plans
 
-    def _build(self, phases, kv_inputs, packing, stationary):
+    def _build(self, phases, kv_inputs, packing, stationary, keep_packed):
         """Export, configure, compile and place the layers of every phase; no device access."""
         if not stationary and kv_inputs is not None:
             raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
@@ -294,7 +312,7 @@ class PIMSession:
             self.backend.resources(),
             {phase: self.backend.requirements(plans) for phase, plans in self.plans.items()},
             shared_slot=not stationary)
-        self.backend.prepare_model(self._all_plans(), self.memory)
+        self.backend.prepare_model(self._all_plans(), self.memory, keep_packed)
 
     def run_model(self, phase, *inputs, after_layer=None):
         """Chain the prepared blocks of one phase; tuple outputs become the next block's inputs.
