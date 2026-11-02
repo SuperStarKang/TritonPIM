@@ -115,11 +115,11 @@ void upmem_model_kv_gather(struct upmem_model_kernel *kernel, uint32_t binding, 
 }
 
 void upmem_model_kv_push_region(struct upmem_model_kernel *kernel, uint32_t address,
-                                const uint8_t *images, uint32_t length) {
-    // MRAM [address, address + length)를 session의 모든 DPU에 같은 위치로 쓴다. images는 DPU마다 length bytes다.
+                                const uint8_t *images, uint32_t length, uint32_t stride) {
+    // MRAM [address, address + length)를 session의 모든 DPU에 같은 위치로 쓴다. DPU마다 images에서 stride bytes씩 떨어진 length bytes다.
     struct dpu_symbol_t symbol = {address, length};
     for (uint32_t physical = 0; physical < kernel->units; ++physical)
-        DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical], (void *)(images + (size_t)physical * length)));
+        DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical], (void *)(images + (size_t)physical * stride)));
     DPU_ASSERT(dpu_push_xfer_symbol(kernel->set, DPU_XFER_TO_DPU, symbol, 0, length, DPU_XFER_DEFAULT));
     kernel->stats.kv_bytes += (uint64_t)kernel->units * length;
 }

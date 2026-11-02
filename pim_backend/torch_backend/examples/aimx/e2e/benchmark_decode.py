@@ -153,14 +153,12 @@ def main():
                 session.write_kv(layer, VALUE, cache[1], start, stop)
 
         kernels = kernel_records(session.plans["decode"][0])
-        runtime = session.backend.model
         step_layers_ms = []
         step_counters = []
 
         def counters():
             # Python dict만 읽으므로 step 시간에 native 호출을 더하지 않는다.
-            return {**runtime.totals, **runtime.loader.totals,
-                    "breakdown": {key: dict(record) for key, record in runtime.breakdown.items()}}
+            return session.stats(native=False)
 
         def run_decode(*inputs):
             before = counters()
@@ -183,7 +181,7 @@ def main():
         with torch.no_grad():
             tokens, _, step_ms = generate(
                 model, token, caches, args.prompt_tokens, run_tokens, run_decode, store, head)
-        totals = dict(session.backend.model.totals)
+        totals = session.stats(native=False)
         # 같은 session으로 처음부터 다시: prompt 위치만 다시 보내고 CPU 토큰을 입력으로 쓴다.
         if stationary:
             for layer, (key_cache, value_cache) in enumerate(prompt_caches):

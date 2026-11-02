@@ -54,7 +54,7 @@ def relative_l2(outputs, references):
 def report(label, session, inputs, module, kv_bytes):
     scores, context = session.run_model("decode", *inputs)
     reference_scores, reference_context = module(*inputs)
-    totals = session.backend.model.totals
+    totals = session.stats(native=False)
     print(f"{label}: rel_l2 qk={[f'{value:.4%}' for value in relative_l2(scores, reference_scores)]} "
           f"pv={[f'{value:.4%}' for value in relative_l2(context, reference_context)]} "
           f"kv_bytes={totals['kv_bytes'] - kv_bytes} kv_push_ms={totals['kv_push_ms']:.2f} "

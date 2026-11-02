@@ -130,27 +130,25 @@ def measure_kernel(key, weights, session, config, *, warmup, repeat):
         if (tuple(kernel.shape), kernel.instance_count) != (key.mnk, key.instances):
             raise ValueError(f"{key.label()}: the measured module became kernel "
                              f"{tuple(kernel.shape)} x{kernel.instance_count}")
-        requirement, = session.backend.requirements([plan])
+        requirement, = session.requirements([plan])
         # kernel library의 native 단계 시간. host 함수에 들어갈 때 0으로 되돌리므로 마지막 호출의 값이다.
         stage_names = pim_driver._STAGE_NAMES[session.spec.common_profile.target]
         native = (ctypes.c_double * len(stage_names)).in_dll(kernel.library, "pim_timing_ms")
         start = time.perf_counter_ns()
-        session.backend.model.enter_layer(plan)
+        session.enter_layer(plan)
         upload_ms = (time.perf_counter_ns() - start) / 1e6
         for _ in range(warmup):
             session.run_model("kernel", *inputs)
-        # UPMEM model runtime은 kernel마다 host 함수 호출 시간(pool 준비, 인자 채우기, 호출; program 적재 제외)을
-        # 쌓는다. torch/Python 호출을 뺀 이 구간을 total과 따로 남긴다 (ATiM time evaluator가 재는 함수 호출 구간).
-        kernel_times = (session.backend.model.kernel_times[kernel.name, tuple(kernel.shape)]
-                       if session.spec.common_profile.target == "upmem" else None)
+        # session은 kernel마다 device 호출 시간(UPMEM은 program 적재 제외)을 쌓는다. torch/Python 호출을
+        # 뺀 이 구간을 total과 따로 남긴다 (ATiM time evaluator가 재는 함수 호출 구간).
+        kernel_times = session.kernel_times[kernel.name, tuple(kernel.shape)]
         samples = []
         for _ in range(repeat):
-            invoked = 0.0 if kernel_times is None else kernel_times["invoke_ms"]
+            invoked = kernel_times["invoke_ms"]
             start = time.perf_counter_ns()
             session.run_model("kernel", *inputs)
             wall_ms = (time.perf_counter_ns() - start) / 1e6
-            invoke = () if kernel_times is None else (("invoke", kernel_times["invoke_ms"] - invoked),)
-            samples.append((wall_ms, tuple(zip(stage_names, native)) + invoke))
+            samples.append((wall_ms, tuple(zip(stage_names, native)) + (("invoke", kernel_times["invoke_ms"] - invoked),)))
     session.release()
     # wall time이 중앙값인 반복의 native 시간을 함께 기록한다 (단계 시간과 total이 같은 호출이 되도록).
     total_ms, stage_ms = sorted(samples)[len(samples) // 2]

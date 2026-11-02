@@ -177,11 +177,10 @@ def main():
             decode_layers_ms = []
             decode_totals = []
             decode_partitions = []
-            runtime = session.backend.model
             timer = PartitionTimer(session.plans["decode"])
 
             def counters():
-                return {**runtime.totals, **runtime.loader.totals}
+                return session.stats(native=False)
 
             def run_decode(*inputs):
                 timer.reset()
@@ -215,7 +214,7 @@ def main():
                     run_decode, store)
             after = session.stats()
             transfers = {name: after[name] - before[name] for name in before}
-            kernel_times = {key: dict(times) for key, times in session.backend.model.kernel_times.items()
+            kernel_times = {key: dict(times) for key, times in session.kernel_times.items()
                            if key in decode_kernels}
 
     # decode가 group 하나면 첫 step만 decode weight를 올리고, 아니면 step마다 모든 group을 올린다.

@@ -153,30 +153,33 @@ Target runtime option만 `PIMOptions`와 `<Target>RuntimeConfig`에 추가한다
 `aimx_matmul_row_alignment`, `aimx_matmul_useful_n_only`, `aimx_matmul_k_alignment`가
 있다. 옵션은 `parse_options`가 받은 것만 쓰며 환경 변수 통로는 없다.
 
-## 7. Model runtime adapter
+## 7. Model device
 
-`PIMSession` 모델 경로를 쓰려면 `pim_backend/backend/runtime.py`의
-`create_runtime(spec)`에 adapter를 등록한다. 등록이 없으면 `NotImplementedError`다.
-Adapter는 `RuntimeBackend` protocol을 구현한다.
+`PIMSession` 모델 경로를 쓰려면 `pim_backend/backend/<target>_device.py`에 Device class를 두고
+`pim_backend/backend/runtime.py`의 `DEVICES`에 `{target: (module, class)}`로 등록한다. 등록이 없으면
+`create_device`가 `NotImplementedError`를 낸다. 모델 소유와 실행 순서(memory table, region 분할, layer group,
+phase state, key/value cache 대기열, 통계)는 `PIMSession`이 맡고, Device는 `runtime.Device` 계약의 target 고유
+부분만 구현한다.
 
-| 메서드 | 시점 | 역할 |
+| 멤버 | 시점 | 역할 |
 |---|---|---|
-| `begin_model()` / `end_model()` | compile 전 / release | model runtime(`adapter.model`) 생성·해제, unit은 유지 |
-| `resources()` | compile time | `UnitResources(unit 수, unit 용량)` |
-| `requirements(plans)` | compile time | phase 하나의 operand별 byte (공통 memory table 입력) |
-| `prepare_model(plans, memory)` | compile time | memory table offset에 모든 phase의 layer 배치, native artifact 연결 |
-| `open()`, `num_units` | session 진입 | unit 할당 |
-| `bind_model(plans)` | session 진입 | slot별 device handle 생성 |
-| `weight_table(plans)`, `memory_table(plans)` | 진입 후 | weight 배치, device 주소가 붙은 table 행 |
-| `stats()`, `close()` | 실행 후 | 누적 전송 byte·launch 수, 자원 해제 |
+| `alignment`, `region_limit` | compile time | operand bytes를 올릴 배수, region 하나의 bytes 상한 |
+| `open()`, `close()`, `num_units` | session 진입 / 종료 | unit 할당·해제 |
+| `link(kernel, bundle, entry, launcher, arguments, physical_inputs)` | kernel compile | 생성 코드 적재, `kernel.operands`(종류, bytes) 설정 |
+| `place(kernel)` | compile time | `kernel.entries`로 open 전에 정할 것 (UPMEM: program link) |
+| `region(unit, start, bytes)` | session 진입 | table 범위 하나의 장치 메모리 (`Region`: va, pa, host, handle) |
+| `bind(plan, kernel)` | session 진입 | table 주소에 kernel handle/context 생성 |
+| `load_state(phase)` | phase 진입 | phase의 kernel이 장치에 두는 state (AiMX descriptor chain) |
+| `pack(key)`, `push(packed)`, `drop(packed)` | layer group 진입 | group weight의 host 배치, 업로드, 해제 (`GroupLoader` callback) |
+| `write_kv(kernel, cache, start, stop)`, `push_kv()` | cache kernel 실행 직전 | 대기 위치를 host image에 쓰고 바뀐 구간 전송 |
+| `run(kernel, matrices, output)` | 실행 | kernel 호출 하나, 시간(ms) dict 반환 |
+| `exit_layer(plan)` | layer 끝 | layer 뒤 해제 (UPMEM host pool) |
+| `free()` | release / close | bind한 kernel과 region 해제, unit 유지 |
+| `stats(native)` | 언제든 | device 통계. `native=False`는 Python 계수만 |
 
-`adapter.model`(현재 `UPMEMModelRuntime`, `AiMXModelRuntime`)은 `PIMSession`과
-torch backend가 직접 부르는 `compile_invocation(kernel, physical_inputs)`,
-`enter_layer`/`exit_layer`, `run(kernel, matrices, output)`,
-`write_kv(kernel, cache, start, stop)`를 구현한다. `compile_invocation`이 돌려주는
-객체는 `current_invocation`에 걸려 launcher 대신 `launch(launcher, bundle, entry, grid,
-arguments)`로 kernel을 만든다. 세부는 [ModelRuntime 설계](ModelRuntime_Design.md)를
-따른다.
+`PIMKernel`은 compile 때 `session.compile_invocation(kernel, physical_inputs)` 안에서 Triton kernel을 실행한다.
+그 객체(`CompileInvocation`)가 `current_invocation`에 걸려 launcher 대신 포인터·scalar 인자를 정리하고
+`device.link`를 부른다. 세부는 [ModelRuntime 설계](ModelRuntime_Design.md)를 따른다.
 
 ## 8. 확인 항목
 
@@ -199,5 +202,5 @@ arguments)`로 kernel을 만든다. 세부는 [ModelRuntime 설계](ModelRuntime
 | launcher, timing 이름 | `pim_backend/backend/driver.py` |
 | autotuner target model | `pim_backend/autotuner/model.py`, `constraints.py`, `targets.py` |
 | GEMV profiling 분기 | `pim_backend/autotuner/gemv.py` |
-| model runtime adapter | `pim_backend/backend/runtime.py`, `upmem_adapter.py`, `aimx_adapter.py` |
+| model device | `pim_backend/backend/runtime.py`, `upmem_device.py`, `aimx_device.py` |
 | pass·translation 등록 | `tools/triton-shared-opt/RegisterTritonSharedDialects.h`, `tools/triton-shared-translate/triton-shared-translate.cpp` |

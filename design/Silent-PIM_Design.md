@@ -13,7 +13,7 @@ Placed PIM Common IR을 Silent-PIM(AiMX) FPGA의 CDMA descriptor chain으로 내
 | lowering | `lib/Conversion/PIMToAiMX/PIMToAiMXPass.cpp`, `DescriptorBuilder.cpp`, `include/triton-shared/Conversion/PIMToAiMX/Passes.td` |
 | codegen | `lib/Target/AiMX/AiMXToDescriptors.cpp`, `AiMXToRuntimeStub.cpp`, `DescriptorReuse.h` |
 | runtime | `pim_backend/backend/aimx_runtime.h`, `aimx_resident_runtime.cpp` |
-| Python | `pim_backend/backend/{compiler,driver,target}.py`, `aimx_adapter.py`, `aimx_model.py` |
+| Python | `pim_backend/backend/{compiler,driver,target}.py`, `aimx_device.py` |
 | autotuner | `pim_backend/autotuner/model.py` (`AiMXModel`, `aimx_runtime_allocations`) |
 | 예제 | `pim_backend/examples/silent_pim/`, `pim_backend/torch_backend/examples/aimx/` |
 
@@ -466,10 +466,11 @@ stub은 `-O3`로 빌드한다.
 
 ---
 
-## 8. 모델 session (`--aimx-to-model-stub`, `aimx_model.py`)
+## 8. 모델 session (`--aimx-to-model-stub`, `aimx_device.py`)
 
-`PIMSession` 경로는 같은 target IR을 model stub으로 다시 번역한다. 공통 정책은
-[Model Runtime 설계](ModelRuntime_Design.md)에 있다. AiMX 쪽만 적는다.
+`PIMSession` 경로는 같은 target IR을 model stub으로 다시 번역한다. 모델 소유와 실행 순서(table, region 분할,
+group 업로드, phase state, cache 대기열)는 `PIMSession`이 맡는다([Model Runtime 설계](ModelRuntime_Design.md)).
+`AiMXDevice`가 하는 일만 적는다.
 
 ### 8.1 stub
 
@@ -480,17 +481,17 @@ stub은 `-O3`로 빌드한다.
 | 호출 종류 (`upload`) | 0 실행 (activation·상수 stage, invoke, unstage), 1 weight를 device에 stage, 2 pack (weight를 job의 host image에만 조립, device 접근 없음), 3 chain build·업로드만. Python은 0, 2, 3을 쓴다 |
 | 표 | `pim_model_slot_count/argument_count/device_count`, slot마다 `pim_model_slot_bytes/input/output/kind/layout`(layout = `group_layout` 6칸 + transpose) |
 
-### 8.2 주소와 context (`AiMXModelRuntime.place` / `bind`)
+### 8.2 주소와 context (`AiMXDevice.region` / `bind` / `load_state`)
 
 | 항목 | 내용 |
 | --- | --- |
-| phase | 하나만 배치한다. phase가 둘 이상이면 `place`가 `NotImplementedError` |
-| memory table | slot들의 weight → slot들의 state(chain, PMM) → activation scratch. key/value cache는 그 위 `[kv_base, capacity)` |
-| region | table을 조각 경계에서 잘라 region 하나 ≤ 1023 × 2 MiB(`MAX_REGION_BYTES`). region = FPGA마다 `pim_malloc` 하나 + 같은 크기의 host shadow. cache 항목은 별도 region에 묶는다 |
-| 정렬 | operand 크기를 256 KiB(`OPERAND_ALIGNMENT`)로 올려 모든 offset을 정렬한다 |
+| phase | 여러 phase가 offset 0부터 영역을 겹쳐 쓴다. phase에 들어갈 때 그 phase의 chain을 만들어 올린다(`load_state`) |
+| memory table | slot들의 weight → slot들의 state(chain, PMM) → layer별 cache kernel state → activation scratch. key/value cache는 그 위 `[kv_base, capacity)` |
+| region | `PIMSession._chunks`가 table을 조각 경계에서 잘라 region 하나 ≤ 1023 × 2 MiB(`region_limit` = `MAX_REGION_BYTES`). `region`이 FPGA마다 `pim_malloc` 하나 + 같은 크기의 host shadow를 잡는다. cache 항목은 별도 region에 묶는다 |
+| 정렬 | `alignment` = 256 KiB(`OPERAND_ALIGNMENT`). Session이 operand 크기를 이 배수로 올려 모든 offset을 정렬한다 |
 | context | `aimx_model_create`가 slot마다 buffer를 table 주소(va), 용량, host shadow 위치에 놓는다 |
-| slot 공유 | slot을 공유하는 layer들은 그 slot 첫 layer의 context·descriptor chain을 함께 쓴다. `_create_kernel`은 `slot_bytes`, table 종류, offset, job 수가 같아야 한다 |
-| chain | 물리 주소를 담으므로 slot마다 하나. `bind`에서 slot owner kernel마다 `upload=3`으로 한 번 만들어 올린다(`chain_build_ms`) |
+| slot 공유 | 한 phase에서 slot을 공유하는 layer들은 그 slot 첫 layer의 context·descriptor chain을 함께 쓴다. `bind`는 operand 종류·bytes, offset, job 수가 같아야 한다. cache kernel은 layer마다 자기 context를 만든다 |
+| chain | 물리 주소를 담으므로 slot마다 하나. phase에 들어갈 때(`load_state`, open 때는 첫 phase) 그 phase의 context 주인 kernel마다 `upload=3`으로 만들어 올린다(`chain_build_ms`) |
 
 resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`select_layer_config`).
 여러 round가 같은 buffer에 다른 weight tile을 올리면 상주가 성립하지 않기 때문이다.
@@ -511,16 +512,15 @@ host cache는 layer마다 `[kv_heads, positions, head_dim]`이다. cache kernel�
 
 | 항목 | 내용 |
 | --- | --- |
-| 실행 | cache kernel은 `devices = 1`, batch round 1회여야 한다(`_create_kernel`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
+| 실행 | cache kernel은 `devices = 1`, batch round 1회여야 한다(`bind`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
 | 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 stage하지 않는다 |
 | 배치 | B 행 r, 열 c는 panel `(r // ur, c // uc)`(row-major), panel 안 `(r % ur, c % uc)`(`_kv_offsets`, `pim_model_slot_layout`) |
-| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. 위치를 대기열에 넣고, 다음 cache kernel 실행 직전(`_push_kv`)에 region host shadow에 bf16으로 조립한 뒤 (항목, FPGA)마다 바뀐 byte 구간 `[최소 offset, 최대 offset]` 하나를 `aimx_model_push_ranges`로 보낸다 |
-| 대조 | kernel의 첫 push에서 cache 전체를 stub pack(upload 2)으로 조립한 결과와 계산한 배치를 비교한다(`_check_kv_layout`) |
+| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. Session이 위치를 대기열에 넣고, 다음 cache kernel 실행 직전 `write_kv`가 region host shadow에 bf16으로 조립한 뒤 `push_kv`가 (항목, FPGA)마다 바뀐 byte 구간 `[최소 offset, 최대 offset]` 하나를 `aimx_model_push_ranges`로 보낸다 |
+| 대조 | kernel의 첫 쓰기에서 cache 전체를 stub pack(upload 2)으로 조립한 결과와 계산한 배치를 비교한다(`_check_kv_layout`) |
 | 비용 | V(B 행 = 위치)는 새 위치의 행 구간만 보낸다. Kᵀ(B 열 = 위치)는 새 위치가 모든 행에 걸쳐 있어 구간이 그 panel의 거의 전체가 된다 |
 
-cache 항목의 offset은 layer마다 다르다. slot을 공유하는 layer들은 `_create_kernel`의 offset
-일치 조건을 통과하지 못하므로, cache를 읽는 AiMX decode는 layer마다 slot이 따로인
-**group 하나**(모든 layer 상주)에서만 실행된다.
+cache 항목의 offset은 layer마다 다르므로 cache kernel의 chain도 layer마다 다르다. 그래서 cache kernel은
+slot을 공유하지 않고 layer마다 context를 만들며, 그 state는 slot 밖의 layer 전용 영역(`kv_kernel_state_bytes`)에 둔다.
 
 ---
 
@@ -670,6 +670,6 @@ compiler는 FP32 누산이나 CPU와의 bit 일치를 약속하지 않는다.
 | Group마다 다른 mask, mask가 걸린 read/write alias | 미구현 (lowering 오류) |
 | GEMV 커널의 rank-1 masked x/y | 예제 커널은 full-block만 허용한다 (`examples/silent_pim/gemv.py`) |
 | A 재배치 융합 / host에서 Arel 직접 생성 | 미구현. 채널마다 다른 vecA는 실측 확인, 설계 보류 ([AiMX_ChannelUnits.md](AiMX_ChannelUnits.md)) |
-| 모델 session의 phase 둘 이상 | 미구현 (`AiMXModelRuntime.place`). 예제는 prefill과 decode phase를 따로 compile한다 (`torch_backend/examples/aimx/run_aimx_{prefill,decode}.sh`) |
+| 모델 session의 phase 둘 이상 | 구현(phase 진입 때 chain 재업로드), 하드웨어 실행 확인 전. PMM 내용이 chain 재업로드로 충분한지 확인 필요. 실험 스크립트는 prefill과 decode를 따로 compile한다 (`scripts/experiments/run_{prefill,decode}.sh`) |
 | cache kernel의 slot 공유 | 불가 (§8.4). cache를 읽는 decode는 group 하나 |
 | stage와 invoke 겹치기 | 없음. `pim_exec`가 동기이고 FPGA마다 host thread 하나. 모델 경로는 다음 group의 host pack만 실행과 겹친다 |

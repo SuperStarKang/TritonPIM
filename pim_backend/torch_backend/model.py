@@ -98,10 +98,10 @@ class LayerPlan:
     backend_plan: object = None
     weight_bytes_per_unit: int = 0
 
-    def plan_model(self, spec, runtime):
+    def plan_model(self, spec, session):
         self.spec = spec
         for kernel in self.kernels:
-            kernel.prepare(spec, runtime)
+            kernel.prepare(spec, session)
 
     def compile_cpu(self):
         leaves, _ = _pytree.tree_flatten((self.example_inputs, {}))
@@ -142,8 +142,8 @@ class PIMKernel(torch.nn.Module):
         self.output_dtype = gemms[0].output_dtype
         self.operation = torch.ops.aten._int_mm.default if self.input_dtype == torch.int8 else torch.ops.aten.mm.default
 
-    def prepare(self, spec, runtime):
-        self.runtime = runtime
+    def prepare(self, spec, session):
+        self.session = session
         if self.batched_operand and any(self.weight_mask):
             raise ValueError("resident batched weights require expert placement support")
         problem = gemm_problem(*self.shape, input_dtype=str(self.input_dtype).removeprefix("torch."),
@@ -171,7 +171,7 @@ class PIMKernel(torch.nn.Module):
                                                autotune_cache_path=None)),
             fullgraph=True, dynamic=False,
         )
-        with runtime.compile_invocation(self, physical):
+        with session.compile_invocation(self, physical):
             compiled(*physical)
         # 실행 중 weight operand 자리의 pointer는 읽히지 않는다 (weight는 장치에 있다).
         self.weight_placeholder = torch.empty((1, 1), dtype=self.input_dtype)
@@ -220,7 +220,7 @@ class PIMKernel(torch.nn.Module):
                              for instance in range(self.instance_count))
         output = torch.empty((self.instance_count, self.shape[0], self.shape[1]),
                              dtype=self.output_dtype)
-        self.runtime.run(self, matrices, output)
+        self.session.run_kernel(self, matrices, output)
         if self.batched_operand:
             return output
         return output[0] if self.instance_count == 1 else tuple(output.unbind(0))

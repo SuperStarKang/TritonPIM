@@ -88,7 +88,7 @@ def main():
                 for step in range(count):
                     if args.residency == "upload":
                         # layer 하나는 group 하나다. 적재된 group을 잊게 해 매 요청 weight를 다시 올린다.
-                        session.backend.model.loaded_group = None
+                        session.loader.loaded = None
                     before = session.stats()
                     start = time.perf_counter_ns()
                     output = session.run_model("prefill", hidden)

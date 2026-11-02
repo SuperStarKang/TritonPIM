@@ -165,7 +165,7 @@ DPU 하나의 MRAM에는 layer마다 weight slot이 쌓이고, 모든 kernel이 
 
 **근거**
 
-- MRAM symbol 크기 = Execution Tile 크기 × 원소 bytes (§5.1). UPMEM에는 state가 없다(`upmem_model.requirements`).
+- MRAM symbol 크기 = Execution Tile 크기 × 원소 bytes (§5.1). UPMEM에는 state가 없다(`UPMEMDevice.link`의 `kernel.operands`).
 - [residency.py](../pim_backend/backend/residency.py) `_plan_phase`: scratch = max input + max output, 정렬 없음.
 - [model_compile.py](../pim_backend/torch_backend/model_compile.py) `select_configs`: resident는 L·slot + scratch ≤ 용량.
 - 확인: llama2 prefill run log에 `32 x slot 1949696 B + scratch 221184 B`, `bytes=62611456`, `groups=1`이 찍혔다.

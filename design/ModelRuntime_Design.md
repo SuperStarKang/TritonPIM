@@ -3,34 +3,47 @@
 ## 역할과 수명
 
 **내용**
-PIMSession은 adapter(장치), 요청 단계(phase)별 LayerPlan, 메모리 table을 소유한다.
-LayerPlan은 Torch block 하나를 CPU partition과 PIM kernel로 나눈 실행 계획이다.
-장치는 Session 진입(`__enter__`)에서 한 번 확보하고 `close()`에서 한 번 해제한다.
+PIMSession은 모델 하나를 소유한다: 장치(Device), phase별 LayerPlan, 메모리 table과 그 region,
+layer group 업로드(GroupLoader), key/value cache 대기열, phase state. LayerPlan은 Torch block 하나를
+CPU partition과 PIM kernel로 나눈 실행 계획이다. Device는 target마다 다른 일(장치·region 할당, 전송,
+생성 코드 호출)만 한다. 장치는 Session 진입(`__enter__`)에서 한 번 확보하고 `close()`에서 한 번 해제한다.
 
 **근거**
-- [runtime.py](../pim_backend/backend/runtime.py) `PIMSession`: `plans`(phase → LayerPlan tuple), `memory`(MemoryTable), `weight_table`, `kv_table`, `loaded_layer`.
-- [model.py](../pim_backend/torch_backend/model.py) `LayerPlan`: `index`, `phase`, `graph`(분할된 FX), `kernels`(`PIMKernel`), `exported_graph`.
+- [runtime.py](../pim_backend/backend/runtime.py) `PIMSession`: `device`, `plans`(phase → LayerPlan tuple),
+  `memory`(MemoryTable), `chunks`·`regions`, `plans_of_group`, `loader`, `loaded_phase`, `kv_pending`,
+  `kernel_times`, `totals`, `kv_table`, 생명주기 `state`(new → compiled → idle → closed).
+- [model.py](../pim_backend/torch_backend/model.py) `LayerPlan`: `index`, `phase`, `graph`(분할된 FX),
+  `kernels`(`PIMKernel`), `exported_graph`. `PIMKernel`은 compile과 실행에서 session을 부른다
+  (`session.compile_invocation`, `session.run_kernel`).
+- Device: [upmem_device.py](../pim_backend/backend/upmem_device.py) `UPMEMDevice`,
+  [aimx_device.py](../pim_backend/backend/aimx_device.py) `AiMXDevice`. 계약은 `runtime.Device`이고
+  `create_device`가 `DEVICES` 표로 고른다.
 - Session은 중첩할 수 없고 연 thread와 context에서만 쓸 수 있다(`_check_owner`).
 
 **예시**
 
-| PIMSession | LayerPlan |
-|---|---|
-| adapter와 model runtime (`backend`, `backend.model`) | 분할된 FX graph (CPU partition + PIM kernel) |
-| `plans[phase]`: phase별 layer 실행 순서 | kernel별 config, `p_b`, batch round, M/N/K round |
-| `memory`: 모든 phase와 KV 영역의 offset table | `phase`, `index`, `backend_plan`(slot, group, bytes) |
-| `weight_table`: `(phase, layer, kernel, operand)` → weight 배치 | weight operand(frozen tensor, view, `ConcatenatedWeight`) |
-| `run_model(phase, ...)`, `write_kv(...)` | `run_model(*inputs)`: 분할 graph 실행 |
+```text
+PIMSession (모델 전체)
+   ├ device: Device                 target: unit·region 할당, 전송, 생성 코드 호출
+   ├ memory: MemoryTable            offset 배치 (phase·slot·group·scratch·KV)
+   ├ chunks, regions                table을 자른 region과 unit별 장치 주소 기준
+   ├ plans{phase: LayerPlan[...]}
+   │    └ PIMKernel                 GEMM 하나 × instance, config, 생성 코드
+   ├ loader: GroupLoader            group 진입 → pack → push (background pack)
+   ├ loaded_phase                   state가 올라간 phase
+   └ kv_pending                     write_kv 대기열 → 실행 전 device.write_kv → push_kv
+```
 
 ## 준비 과정
 
 **내용**
-`compile(phases, kv_inputs=)`는 장치를 확보하기 전에 모든 phase를 준비하고, Session 진입이 장치 확보와 bind를 한다.
-`prepare(phases, kv_inputs=)`는 이미 열린 Session 안에서 준비와 bind를 함께 한다.
-두 경로 모두 `_build`에서 export, config, native 컴파일, 메모리 배치를 하며 장치에 접근하지 않는다.
+`compile(phases, kv_inputs=)`는 장치를 확보하기 전에 모든 phase를 준비하고, Session 진입이 장치 확보와
+bind를 한다. `prepare(phases, kv_inputs=)`는 이미 열린 Session 안에서 준비와 bind를 함께 한다.
+두 경로 모두 `_build`에서 export, config, native 컴파일, 메모리 배치, region 분할을 하며 장치에 접근하지 않는다.
 
 **근거**
-- `phases`는 실행 순서의 `{phase: (layers, example_inputs, configure)}`이다. `configure(gemms, spec)`는 원래 FX GEMM 이름 → `PIMTorchConfig`를 돌려준다.
+- `phases`는 실행 순서의 `{phase: (layers, example_inputs, configure)}`이다. `configure(gemms, spec)`는
+  원래 FX GEMM 이름 → `PIMTorchConfig`를 돌려준다.
 - `kv_inputs[phase](index, inputs)`는 그 layer 입력 중 host key/value cache를 `{KEY/VALUE: tensor}`로 알려준다.
 - `__enter__`는 compile된 Session이면 실제 unit 수가 spec과 다를 때 `ValueError`를 낸다.
 
@@ -39,35 +52,41 @@ LayerPlan은 Torch block 하나를 CPU partition과 PIM kernel로 나눈 실행 
 ```text
 PIMSession.compile(phases)                       (장치 없음)
   _build
-    adapter.begin_model                          model runtime 생성
     phase마다, layer마다
       torch.export → analyze_fx_gemms → configure
       build_layer_plan(kv=...)                   freeze, packing, kernel 묶음, split_module
-      plan.plan_model                            kernel마다 select_layer_config + PIM native 컴파일
+      plan.plan_model                            kernel마다 select_layer_config + Triton compile
+        session.compile_invocation               launch를 가로채 device.link → kernel.operands
       plan.compile_cpu                           CPU partition Inductor 컴파일, 출력 → 다음 layer 예제 입력
-    plan_memory(resources, {phase: requirements}) 메모리 table (TorchIntegration §3)
-    adapter.prepare_model(plans, memory)         table offset 배치 (UPMEM: program link)
+    plan_memory(resources, requirements)         메모리 table (bytes는 device.alignment로 올림)
+    _place                                       kernel.entries, device.place (UPMEM program link),
+                                                 group 순서 → GroupLoader, _chunks → region 분할
     │
-with session:                                    open → unit 수 확인 → bind_model → weight_table
-    session.write_kv(...)                        host cache 위치 → 장치 cache 영역
+with session:                                    device.open → unit 수 확인 → _bind
+    _bind                                        unit·region마다 device.region → kernel마다 device.bind
+                                                 → 첫 phase의 state (device.load_state)
+    session.write_kv(...)                        대기열
     session.run_model(phase, *inputs)
     │
-close                                            model runtime, 장치 해제
+close                                            loader 정리 → device.free → device.close
 ```
 
-`prepare()` 경로는 `release()`로 model runtime만 해제하고 장치를 유지한 채 다시 `prepare()`할 수 있다
+`prepare()` 경로는 `release()`로 모델만 해제하고 장치를 유지한 채 다시 `prepare()`할 수 있다
 (kernel 측정이 이 경로를 쓴다, [model_compile.py](../pim_backend/torch_backend/model_compile.py) `measure_kernel`).
 
 ## LayerPlan: CPU partition과 PIM kernel
 
 **내용**
 `build_layer_plan`은 export graph를 정규화하고 weight를 상수로 freeze한 뒤 GEMM packing을 적용한다.
-weight GEMM과 `bmm`은 각자 kernel 하나이고, 같은 depth·op·shape·dtype·config·cache 읽기 방식의 독립 activation GEMM은 instance로 묶어 kernel 하나가 된다.
+weight GEMM과 `bmm`은 각자 kernel 하나이고, 같은 depth·op·shape·dtype·config·cache 읽기 방식의 독립
+activation GEMM은 instance로 묶어 kernel 하나가 된다.
 kernel 앞뒤에서 graph를 잘라(`split_module`) CPU partition과 PIM kernel을 번갈아 둔다.
 
 **근거**
-- `_freeze_graph`: parameter, buffer와 weight만 읽는 view/copy(`t`, `transpose`, `permute`, `view`, `reshape`, `contiguous`, `clone`, `detach`, `_to_copy`)를 graph 상수로 바꾼다.
-- `CompileModelCPU`: PIM kernel이 없는 partition은 Inductor(`backend="inductor"`)로 컴파일하고, kernel은 CPU reference로 계산해 다음 layer의 예제 입력을 만든다.
+- `_freeze_graph`: parameter, buffer와 weight만 읽는 view/copy(`t`, `transpose`, `permute`, `view`,
+  `reshape`, `contiguous`, `clone`, `detach`, `_to_copy`)를 graph 상수로 바꾼다.
+- `CompileModelCPU`: PIM kernel이 없는 partition은 Inductor(`backend="inductor"`)로 컴파일하고, kernel은
+  CPU reference로 계산해 다음 layer의 예제 입력을 만든다.
 - weight를 가진 `bmm`은 `PIMKernel.prepare`가 거부한다("resident batched weights require expert placement support").
 
 **예시**
@@ -86,9 +105,11 @@ kernel 앞뒤에서 graph를 잘라(`split_module`) CPU partition과 PIM kernel�
 `p_b`는 instance 병렬성이며 Common IR 축이 아니다.
 
 **근거**
-- [execution.py](../pim_backend/torch_backend/execution.py) `select_layer_config`: `P = p_m·p_n·p_k`, `p_b = min(instances, ⌊units / P⌋)`, batch round = `⌈instances / p_b⌉`.
+- [execution.py](../pim_backend/torch_backend/execution.py) `select_layer_config`: `P = p_m·p_n·p_k`,
+  `p_b = min(instances, ⌊units / P⌋)`, batch round = `⌈instances / p_b⌉`.
 - weight kernel은 instance 1개와 M/N/K round 1이어야 한다. cache kernel은 M/N/K round 1과 batch round 1이어야 한다.
-- UPMEM은 마지막 batch에서 배정이 없는 DPU를 비활성으로 표시하고 전송에서 뺀다([upmem_model.c](../pim_backend/backend/upmem_model.c) `model_active`, `_pim_model_active`).
+- UPMEM은 마지막 batch에서 배정이 없는 DPU를 비활성으로 표시하고, 전송에는 0 buffer를 주어 집합 전체를
+  한 번에 보낸다([upmem_model.c](../pim_backend/backend/upmem_model.c) `model_active`, `_pim_model_active`).
 
 **예시**
 
@@ -102,13 +123,17 @@ kernel 앞뒤에서 graph를 잘라(`split_module`) CPU partition과 PIM kernel�
 ## 모델 실행
 
 **내용**
-`run_model(phase, *inputs, after_layer=None)`은 그 phase의 layer를 순서대로 실행하고 tuple 출력을 다음 layer의 positional 입력으로 넘긴다.
-layer마다 `enter_layer` → `plan.run_model` → `exit_layer` 순서이며, `enter_layer`는 `(phase, group)`이 바뀔 때만 그 group의 weight를 올린다.
-group 업로드 순서와 background pack은 target 중립인 `GroupLoader`가 맡는다.
+`run_model(phase, *inputs, after_layer=None)`은 그 phase의 layer를 순서대로 실행하고 tuple 출력을 다음
+layer의 positional 입력으로 넘긴다. phase가 바뀌면 먼저 그 phase의 state를 올린다(`device.load_state`).
+layer마다 `enter_layer` → `plan.run_model` → `device.exit_layer` 순서이며, `enter_layer`는 `(phase, group)`이
+바뀔 때만 그 group의 weight를 올린다. group 업로드 순서와 background pack은 `GroupLoader`가 맡는다.
 
 **근거**
+- phase 영역은 offset 0부터 서로 덮어쓴다. weight는 다음 phase의 첫 group이 덮어쓰고, state(AiMX descriptor
+  chain)는 phase 진입 때 다시 만들어 올린다. UPMEM은 MRAM에 state가 없다(program은 실행 전 IRAM 적재).
 - `group_order(memory)`: 한 요청이 들어가는 `(phase, group)` 순서.
-- `GroupLoader.enter`: 이미 올라간 key면 아무것도 하지 않는다. 아니면 pack 결과(background 결과 또는 즉시 pack) → push → host 사본 해제 → 다음 key의 pack을 thread로 시작한다.
+- `GroupLoader.enter`: 이미 올라간 key면 아무것도 하지 않는다. 아니면 pack 결과(background 결과 또는 즉시
+  pack) → push → host 사본 해제 → 다음 key의 pack을 thread로 시작한다. callback은 `device.pack/push/drop`이다.
 - pack은 host 메모리만 쓰므로 앞 group 실행과 겹친다. push(장치 전송)는 같은 장치의 PIM 연산과 겹칠 수 없다.
 
 **예시**
@@ -116,9 +141,11 @@ group 업로드 순서와 background pack은 target 중립인 `GroupLoader`가 �
 ```text
 order = [(prefill, 0), (prefill, 1), ..., (decode, 0), ...]
 
-enter(key)
-  key == loaded            → 업로드 없음
-  else                     → pack(대개 background에서 끝남) → push → release
+run_model(phase)
+  phase != loaded_phase    → device.load_state(phase)
+  layer마다 enter(key)
+    key == loaded          → 업로드 없음
+    else                   → pack(대개 background에서 끝남) → push → release
                              다음 key pack 시작 (thread "pim-pack-<phase>-group<g>")
 마지막 phase의 마지막 group 다음 → 그 phase의 첫 group (decode step 반복)
 ```
@@ -127,47 +154,53 @@ enter(key)
 |---|---|
 | phase 하나, groups = 1 | 첫 요청에서 한 번, 이후 없음 |
 | groups > 1 | phase를 실행할 때마다 모든 group 재업로드 |
-| 여러 phase | phase가 바뀔 때 다음 phase의 첫 group이 앞 phase 영역을 덮어씀 |
+| 여러 phase | phase가 바뀔 때 그 phase의 state, 다음 phase의 첫 group이 앞 phase 영역을 덮어씀 |
 
-`exit_layer`: AiMX는 아무것도 해제하지 않는다. UPMEM은 그 layer kernel의 host pool을 놓는다
-([aimx_model.py](../pim_backend/backend/aimx_model.py), [upmem_model.py](../pim_backend/backend/upmem_model.py)).
+`exit_layer`: AiMX는 아무것도 해제하지 않는다. UPMEM은 그 layer kernel의 host pool을 놓는다.
 
-## 메모리 table
+## 메모리 table과 region
 
 **내용**
 무엇을 어디에 둘지는 target 중립인 `plan_memory`([residency.py](../pim_backend/backend/residency.py))가 정한다.
-adapter는 unit 수, unit당 용량, kernel operand별 unit당 bytes와 종류(weight, state, input, output, key, value)만 보고한다.
-상세 규칙은 [TorchIntegration.md](TorchIntegration.md) §3이다.
+Session은 kernel operand별 종류(weight, state, input, output, key, value)와 bytes를 device의
+`alignment`로 올려 넘긴다. table은 `_chunks`가 `region_limit` 이하의 region으로 자르고, open 때 unit마다
+`device.region`이 그 장치 주소 기준을 정한다. 상세 배치 규칙은 [TorchIntegration.md](TorchIntegration.md) §3이다.
 
 **근거**
-- `RuntimeBackend.resources()`: `UnitResources(units, banks_per_unit × bank_capacity_limit_bytes)`.
-- `RuntimeBackend.requirements(plans)`: `KernelRequirement(layer, kernel, operands)`.
-- 모든 unit이 같은 배치이므로 offset table 하나가 모든 unit에 쓰인다.
+- `PIMSession.requirements(plans)`: `KernelRequirement(layer, kernel, operands)`. kernel.operands는 `device.link`가 채운다.
+- 모든 unit이 같은 배치이므로 offset table 하나가 모든 unit에 쓰인다. 장치 주소 = region 기준 + (offset − region 시작).
+- region은 어느 phase의 buffer나 cache 항목도 가르지 않는 경계에서만 끝난다. phase 영역과 cache는 따로
+  자르며, cache를 쓰기 전 phase가 cache 범위까지 쓰면 하나로 이어 자른다.
 
 **예시**
 
 ```text
 offset 0                                              kv_base                capacity
 │ phase 영역 (phase마다 offset 0부터, 서로 덮어씀)     │ key/value cache 영역        │
-│ slot weight들 │ slot state들 │ input │ output │      │ … │ L1 V │ L1 K │ L0 V │ L0 K │
+│ slot weight들 │ slot state들 │ cache kernel state │ input │ output │ … │ L1 V │ L1 K │ L0 V │ L0 K │
 ```
 
-| target | state | 주소 |
-|---|---|---|
-| UPMEM | 0 (program은 IRAM) | `MRAM_BASE + offset`으로 kernel program을 link (`place`) |
-| AiMX | descriptor chain, PMM | table을 region(≤ 1023 × 2 MiB)으로 잘라 FPGA마다 할당, region 주소 + offset |
+| target | alignment | region_limit | state | region |
+|---|---|---|---|---|
+| UPMEM | 8 B | MRAM 용량 | 0 (program은 IRAM) | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`place`) |
+| AiMX | 256 KiB | 1023 × 2 MiB | descriptor chain, PMM | FPGA마다 `aimx_model_region_create`, host shadow 포함 |
 
 ## Key/value cache
 
 **내용**
 장치 cache는 layer마다 KEY, VALUE 영역에 있고, cache를 읽는 kernel operand는 그 영역을 그대로 읽는다.
-`write_kv(layer, kind, cache, start, stop)`는 host cache `[kv_heads, positions, head_dim]`의 위치 범위를 그 layer에서 해당 cache를 읽는 모든 kernel의 adapter에 넘긴다.
-adapter는 위치를 대기열에 넣고, cache를 읽는 kernel이 다음에 실행되기 직전에 보낸다.
+`write_kv(layer, kind, cache, start, stop)`는 host cache `[kv_heads, positions, head_dim]`의 위치 범위를 검사해
+대기열에 넣는다. cache를 읽는 kernel이 다음에 실행되기 직전에 Session이 대기 위치를 `device.write_kv`로 host
+image에 쓰고 `device.push_kv`로 바뀐 byte 구간만 보낸다.
 
 **근거**
-- `PIMSession.write_kv`: `kernel.kv[1] == kind`인 kernel이 없으면 `ValueError`.
-- AiMX `_push_kv`: 위치를 region host shadow에 stub 배치(`pim_model_slot_layout`)로 쓰고 항목마다 바뀐 byte 구간만 `aimx_model_push_ranges`로 보낸다.
-- UPMEM `_push_kv`: DPU별 host image에 반영한 뒤 `[kv_base, capacity)` 전체를 한 번 보낸다(`upmem_model_kv_push_region`).
+- `PIMSession.write_kv`: `kernel.kv[1] == kind`인 kernel이 없으면 `ValueError`. window 폭, cache 위치 수,
+  위치 범위를 검사한다.
+- AiMX `write_kv`/`push_kv`: 위치를 region host shadow에 stub 배치(`pim_model_slot_layout`)로 쓰고 항목·FPGA마다
+  바뀐 byte 구간을 `aimx_model_push_ranges`로 보낸다. B operand가 아닌 cache는 거부한다.
+- UPMEM `write_kv`/`push_kv`: DPU별 host image에 반영하고, 겹치거나 맞닿은 구간을 합쳐 구간마다 모든 DPU에 한 번
+  보낸다(`upmem_model_kv_push_region`, DPU 사이 간격은 `kv_bytes`).
+- 두 target 모두 kernel의 첫 쓰기에서 host 배치식을 생성 pack과 한 번 대조한다(`kv_layout_check_ms`).
 
 **예시**
 
@@ -180,8 +213,8 @@ adapter는 위치를 대기열에 넣고, cache를 읽는 kernel이 다음에 �
 
 **내용**
 kernel config는 `select_layer_config`가 실제 unit 수로 고른다.
-명시 config가 있으면 그것을, 없으면 autotune cache의 측정 기록 중 제약을 만족하는 것에서 `batch round × total_ms`가 최소인 것을 쓴다.
-`compile_model`은 phase별로 고른 config를 명시 config로 넘긴다.
+명시 config가 있으면 그것을, 없으면 autotune cache의 측정 기록 중 제약을 만족하는 것에서
+`batch round × total_ms`가 최소인 것을 쓴다. `compile_model`은 phase별로 고른 config를 명시 config로 넘긴다.
 
 **근거**
 - 명시 config도 cache 경로도 없으면 `ValueError("model layers require an explicit config or measured autotune records")`.
@@ -203,17 +236,20 @@ with session:
 ## 통계
 
 **내용**
-`session.stats()`는 adapter의 누적 통계를 돌려준다. group 업로드 통계 이름은 두 target이 같다.
-`group0_*`는 첫 key의 pack과 push로, 가릴 앞 실행이 없으므로 따로 누적한다.
+`session.stats()`는 Session 통계(`kv_push_ms`, group 업로드)와 device 통계를 합쳐 돌려준다. `release()`한 모델의
+값도 누적된다. `stats(native=False)`는 native 호출 없이 Python 계수만 읽으므로 실행 구간 안에서 써도 시간을
+더하지 않는다. `kernel_times[(kernel 이름, (M, N, K))]`는 호출 수, `invoke_ms`, `kv_push_ms`(UPMEM은
+`program_load_ms`도)를 같은 이름·shape의 layer끼리 합친다.
 
 **근거**
-- `GROUP_LOAD_STATS`: `weight_uploads`, `pack_wall_ms`, `background_pack_ms`, `upload_wall_ms`, `group0_pack_ms`, `group0_upload_ms`.
-- [upmem_adapter.py](../pim_backend/backend/upmem_adapter.py), [aimx_adapter.py](../pim_backend/backend/aimx_adapter.py) `stats`.
+- `GROUP_LOAD_STATS`: `weight_uploads`, `pack_wall_ms`, `background_pack_ms`, `upload_wall_ms`, `group0_pack_ms`,
+  `group0_upload_ms`. `group0_*`는 첫 key의 pack과 push로, 가릴 앞 실행이 없으므로 따로 누적한다.
+- device 통계: `UPMEMDevice.stats`, `AiMXDevice.stats`.
 
 **예시**
 
-| target | 통계 |
+| 출처 | 통계 |
 |---|---|
-| 공통 | `GROUP_LOAD_STATS` |
-| UPMEM | `TransferStats`(`weight_bytes`, `activation_bytes`, `output_bytes`, `metadata_bytes`, `launches`, `activation_hits`, `kv_bytes`), `program_loads`, `device_compiles`, `weight_pushes`, `program_load_ms`, `invoke_ms`, `kv_push_ms`, `kv_layout_check_ms`, `resource_opens`, `resource_closes` |
-| AiMX | `weight_bytes`, `invocations`, `run_wall_ms`, `chain_build_ms`, `kv_bytes`, `kv_push_ms`, `kv_layout_check_ms`, `breakdown`(kernel 이름별 호출 수·wall·native 시간), `live_bytes`, `visible_fpgas`, `units` |
+| Session | `kv_push_ms`, `GROUP_LOAD_STATS` |
+| UPMEM | `TransferStats`(`weight_bytes`, `activation_bytes`, `output_bytes`, `metadata_bytes`, `launches`, `activation_hits`, `kv_bytes`; native), `program_loads`, `device_compiles`, `weight_pushes`, `program_load_ms`, `invoke_ms`, `kv_layout_check_ms`, `resource_opens`, `resource_closes` |
+| AiMX | `weight_bytes`, `invocations`, `run_wall_ms`, `chain_build_ms`, `kv_bytes`, `kv_layout_check_ms`, `concat_ms`, `background_concat_ms`, `pack_wait_ms`, `breakdown`(kernel 이름별 호출 수·wall·native 시간), `live_bytes`(native), `visible_fpgas`, `units` |

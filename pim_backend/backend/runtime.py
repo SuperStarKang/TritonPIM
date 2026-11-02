@@ -1,13 +1,26 @@
-"""Vendor-neutral lifecycle of compiled model layers and their device resources."""
+"""Vendor-neutral lifecycle of a compiled model: its device, memory table and layers.
 
+PIMSession owns the whole model. At compile time it builds the LayerPlans of every
+phase, plans one memory table for all units and cuts it into regions; at open it
+allocates the units and the regions and binds every kernel at its table addresses;
+at run time it enters phases and layer groups, queues and flushes key/value cache
+writes and runs the kernels. A Device does only what differs between targets:
+allocating units and regions, transferring bytes and calling the generated code of
+a kernel.
+"""
+
+from bisect import bisect_right
 from contextlib import ExitStack
 from contextvars import ContextVar
-from dataclasses import replace
+import ctypes
+from dataclasses import dataclass, replace
+import importlib
+from itertools import accumulate
 from threading import RLock, Thread, get_ident
 import time
 from typing import Protocol
 
-from .residency import plan_memory
+from .residency import STATE, WEIGHT, KernelRequirement, OperandRequirement, UnitResources, plan_memory
 
 
 current_invocation = ContextVar("pim_invocation", default=None)
@@ -16,39 +29,77 @@ current_session = ContextVar("pim_session", default=None)
 resident_lock = RLock()
 
 
-class RuntimeBackend(Protocol):
-    """Synchronous adapter contract of the model path.
+@dataclass(frozen=True)
+class Region:
+    """Device memory of the table offsets [start, start + bytes) on one unit.
 
-    begin_model creates the target model runtime. resources() reports the spec's
-    unit count and capacity; requirements(plans) reports per-operand bytes of one
-    phase's layers for the common memory table; prepare_model(plans, memory, keep_packed)
-    places the layers of every phase (plan.phase) at the table's offsets and links native
-    artifacts (keep_packed: GroupLoader keep). None of these touch the device, so a model
-    can be compiled before open().
-
-    open() allocates the units and exposes num_units. bind_model(plans) creates
-    the device handles of every slot, weight_table(plans) reports weight placement,
-    memory_table(plans) the table rows with their device addresses, and the model runtime
-    implements enter_layer/run/exit_layer. end_model releases the model runtime
-    while the units stay allocated, so begin_model can follow. stats contains
-    cumulative transfer bytes and launch counts. close releases resources.
+    va and pa are the device addresses of offset start; host is the host shadow of the
+    region (AiMX), None if the target keeps none. handle is the target's allocation.
     """
 
-    def open(self): ...
+    start: int
+    bytes: int
+    va: int
+    pa: int
+    host: int | None = None
+    handle: object = None
+
+
+class Device(Protocol):
+    """Target part of a PIMSession.
+
+    alignment rounds every operand's bytes in the memory table; region_limit bounds the
+    bytes of one region. num_units is set by open().
+
+      open / close                 allocate and release the units
+      link(kernel, ...)            compile: load the kernel's generated code, set kernel.operands
+      place(kernel)                compile: what the target fixes from kernel.entries before open
+      region(unit, start, bytes)   open: the device memory of one table range
+      bind(plan, kernel)           open: the kernel's native handle at its table addresses
+      load_state(phase)            entering a phase: the state its kernels keep on the device
+      pack / push / drop           a layer group's weights (GroupLoader callbacks)
+      write_kv / push_kv           cache positions into the host image, then to the device
+      run(kernel, ...)             one kernel call; returns its times in ms
+      exit_layer(plan)             after the layer's last kernel of a request step
+      free()                       release the bound kernels and regions, keep the units
+      stats(native)                counters; native=False reads Python counters only
+    """
+
+    alignment: int
+    region_limit: int
     num_units: int
-    def begin_model(self): ...
-    def end_model(self): ...
-    def resources(self): ...
-    def requirements(self, plans): ...
-    def prepare_model(self, plans, memory, keep_packed): ...
-    def bind_model(self, plans): ...
-    def weight_table(self, plans): ...
-    def memory_table(self, plans): ...
-    def stats(self) -> dict: ...
+
+    def open(self): ...
     def close(self): ...
+    def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs): ...
+    def place(self, kernel): ...
+    def region(self, unit, start, bytes) -> Region: ...
+    def bind(self, plan, kernel): ...
+    def load_state(self, phase): ...
+    def pack(self, key): ...
+    def push(self, packed): ...
+    def drop(self, packed): ...
+    def write_kv(self, kernel, cache, start, stop): ...
+    def push_kv(self): ...
+    def run(self, kernel, matrices, output) -> dict: ...
+    def exit_layer(self, plan): ...
+    def free(self): ...
+    def stats(self, native=True) -> dict: ...
 
 
-# GroupLoader가 누적하는 통계 이름. adapter가 model 통계를 합칠 때도 같은 이름을 쓴다.
+# target 이름 -> (module, Device class)
+DEVICES = {"upmem": (".upmem_device", "UPMEMDevice"), "aimx": (".aimx_device", "AiMXDevice")}
+
+
+def create_device(spec, session) -> Device:
+    target = spec.common_profile.target
+    if target not in DEVICES:
+        raise NotImplementedError(f"{target}: the model path has no device")
+    module, name = DEVICES[target]
+    return getattr(importlib.import_module(module, __package__), name)(spec, session)
+
+
+# GroupLoader가 누적하는 통계 이름. session이 통계를 합칠 때도 같은 이름을 쓴다.
 GROUP_LOAD_STATS = ("weight_uploads", "pack_wall_ms", "background_pack_ms", "upload_wall_ms",
                     "group0_pack_ms", "group0_upload_ms")
 
@@ -169,42 +220,79 @@ class GroupLoader:
         self.kept.clear()
 
 
-def create_runtime(spec) -> RuntimeBackend:
-    if spec.common_profile.target == "upmem":
-        from .upmem_adapter import UPMEMAdapter
+class CompileInvocation:
+    """The compile of one kernel: the Triton launch inside it gives its bundle to the device
+    instead of running."""
 
-        return UPMEMAdapter(spec)
-    if spec.common_profile.target == "aimx":
-        from .aimx_adapter import AiMXAdapter
+    def __init__(self, session, kernel, physical_inputs):
+        self.session = session
+        self.kernel = kernel
+        self.physical_inputs = physical_inputs
 
-        return AiMXAdapter(spec)
-    raise NotImplementedError(
-        f"{spec.common_profile.target}: request-scoped weight residency has no adapter"
-    )
+    def __enter__(self):
+        if current_invocation.get() is not None:
+            raise RuntimeError("nested PIM compilation invocation")
+        self.token = current_invocation.set(self)
+        return self
+
+    def __exit__(self, exception_type, exception, traceback):
+        current_invocation.reset(self.token)
+        return False
+
+    def launch(self, launcher, bundle, entry, grid, arguments):
+        kernel = self.kernel
+        host_arguments = [arguments[index] for index in launcher.arg_indices]
+        # 포인터 인자가 어느 GEMM operand인지: 0/1은 입력, 2는 출력. 포인터 값은 실행마다 채운다.
+        kernel.scalar_arguments = []
+        kernel.pointer_operands = {}
+        for index, (argument, pointer) in enumerate(zip(host_arguments, launcher.arg_is_pointer)):
+            if pointer:
+                matches = [operand for operand, tensor in enumerate(self.physical_inputs)
+                           if tensor.data_ptr() == argument.data_ptr()]
+                kernel.pointer_operands[index] = matches[0] if matches else 2
+                kernel.scalar_arguments.append(None)
+            else:
+                kernel.scalar_arguments.append(ctypes.c_int32(int(argument)))
+        # host 함수는 kernel 인자 뒤에 grid 세 값을 받는다 (driver의 일반 launch와 같다).
+        kernel.scalar_arguments.extend(ctypes.c_int32(size) for size in grid)
+        self.session.device.link(kernel, bundle, entry, launcher, host_arguments, self.physical_inputs)
 
 
 class PIMSession:
-    """Own model resources, layer weights and KV storage until close.
+    """One compiled model and the device resources it runs on, until close.
 
     compile() prepares the Torch blocks of every phase before open; entering the
-    session then allocates and binds them. prepare() does both inside an open
-    session. run_model(phase, ...) executes the layers of one phase in order.
-    write_kv() copies token positions of a host key/value cache into the device
-    regions that the kernels of a layer read in place.
+    session then allocates the units and binds them. prepare() does both inside an
+    open session. run_model(phase, ...) executes the layers of one phase in order.
+    write_kv() queues token positions of a host key/value cache for the device regions
+    that the kernels of a layer read in place.
     """
 
     def __init__(self, spec):
         self.spec = spec
-        self.backend = None
+        self.device = None
+        # 생명주기: new → compiled → idle → closed
         self.state = "new"
         self.open_ms = 0.0
         self.close_ms = 0.0
         # phase -> 그 phase의 LayerPlan들 (실행 순서)
         self.plans = {}
-        self.weight_table = {}
-        self.kv_table = {}
-        self.loaded_layer = None
         self.memory = None
+        # (phase, group) -> 그 group의 layer plan들 (실행 순서)
+        self.plans_of_group = {}
+        # table을 자른 region들의 (시작 offset, bytes)와 (region 번호, unit) -> Region
+        self.chunks = []
+        self.regions = {}
+        self.loader = None
+        # state가 장치에 올라가 있는 phase
+        self.loaded_phase = None
+        # kernel -> [(host cache, start, stop)]: cache를 읽는 다음 실행 전에 보낼 위치
+        self.kv_pending = {}
+        # (kernel 이름, (M, N, K)) -> 호출 수와 ms 항목. 같은 이름·shape의 layer들이 합쳐진다.
+        self.kernel_times = {}
+        # release한 모델까지 합친 통계. kv_push_ms는 대기 위치를 반영하고 보낸 시간이다.
+        self.totals = {"kv_push_ms": 0.0, **dict.fromkeys(GROUP_LOAD_STATS, 0)}
+        self.kv_table = {}
 
     def _all_plans(self):
         return tuple(plan for plans in self.plans.values() for plan in plans)
@@ -213,28 +301,29 @@ class PIMSession:
         if self.state not in ("new", "compiled") or current_session.get() is not None:
             raise RuntimeError("a PIMSession must be opened once and cannot be nested")
         start = time.perf_counter_ns()
-        if self.backend is None:
-            self.backend = create_runtime(self.spec)
+        if self.device is None:
+            self.device = create_device(self.spec, self)
         with ExitStack() as cleanup:
-            self.backend.open()
-            cleanup.callback(self.backend.close)
+            self.device.open()
+            cleanup.callback(self.device.close)
+            # 장치를 놓기 전에 kernel과 region을 먼저 해제한다.
+            cleanup.callback(self._free_model)
             if self.state == "compiled":
                 # compile time의 artifact와 배치는 그 unit 수를 전제로 만들었다.
                 compiled_units = self.spec.common_profile.num_units
-                if self.backend.num_units != compiled_units:
+                if self.device.num_units != compiled_units:
                     raise ValueError(
                         f"the model was compiled for {compiled_units} units; "
-                        f"{self.backend.num_units} were allocated")
-                self.backend.bind_model(self._all_plans())
-                self.weight_table = self.backend.weight_table(self._all_plans())
+                        f"{self.device.num_units} were allocated")
+                self._bind()
             token = current_session.set(self)
             cleanup.callback(current_session.reset, token)
             self.cleanup = cleanup.pop_all()
         self.thread = get_ident()
-        self.num_units = self.backend.num_units
+        self.num_units = self.device.num_units
         self.spec = replace(self.spec, common_profile=replace(
             self.spec.common_profile, num_units=self.num_units))
-        self.backend.spec = self.spec
+        self.device.spec = self.spec
         self.state = "idle"
         self.open_ms = (time.perf_counter_ns() - start) / 1e6
         return self
@@ -255,9 +344,9 @@ class PIMSession:
         (GroupLoader keep). The session keeps the compiled plans; entering it allocates the
         units, checks their count against the spec and binds the compiled kernels.
         """
-        if self.state != "new" or self.backend is not None:
+        if self.state != "new" or self.device is not None:
             raise RuntimeError("compile a PIMSession once, before opening it")
-        self.backend = create_runtime(self.spec)
+        self.device = create_device(self.spec, self)
         self._build(phases, kv_inputs, packing, stationary, keep_packed)
         self.state = "compiled"
         return self.plans
@@ -271,20 +360,20 @@ class PIMSession:
         """
         self._check_owner()
         self._build(phases, kv_inputs, True, True, False)
-        self.backend.bind_model(self._all_plans())
-        self.weight_table = self.backend.weight_table(self._all_plans())
+        self._bind()
         return self.plans
 
     def _build(self, phases, kv_inputs, packing, stationary, keep_packed):
         """Export, configure, compile and place the layers of every phase; no device access."""
         if not stationary and kv_inputs is not None:
             raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
+        if self.memory is not None:
+            raise RuntimeError("prepare one model per session; release() the previous one")
         import torch
 
         from torch_backend.fx_analysis import analyze_fx_gemms
         from torch_backend.model import build_layer_plan
 
-        self.backend.begin_model()
         self.plans = {}
         with torch.no_grad():
             for phase, (layers, example_inputs, configure) in phases.items():
@@ -302,17 +391,122 @@ class PIMSession:
                             else kv_inputs[phase](index, example_inputs)),
                     )
                     plan.phase = phase
-                    plan.plan_model(self.spec, self.backend.model)
+                    plan.plan_model(self.spec, self)
                     outputs = plan.compile_cpu()
                     plans.append(plan)
                     example_inputs = outputs if isinstance(outputs, tuple) else (outputs,)
                 self.plans[phase] = tuple(plans)
 
+        profile = self.spec.common_profile
         self.memory = plan_memory(
-            self.backend.resources(),
-            {phase: self.backend.requirements(plans) for phase, plans in self.plans.items()},
+            UnitResources(profile.num_units, profile.banks_per_unit * profile.bank_capacity_limit_bytes),
+            {phase: self.requirements(plans) for phase, plans in self.plans.items()},
             shared_slot=not stationary)
-        self.backend.prepare_model(self._all_plans(), self.memory, keep_packed)
+        self._place(keep_packed)
+
+    def requirements(self, plans):
+        """Per-unit bytes of every kernel operand, rounded up to the device alignment."""
+        alignment = self.device.alignment
+        return [
+            KernelRequirement(plan.index, kernel.name, tuple(
+                OperandRequirement(index, kind, -(-size // alignment) * alignment)
+                for index, (kind, size) in enumerate(kernel.operands)))
+            for plan in plans for kernel in plan.kernels
+        ]
+
+    def _place(self, keep_packed):
+        """Compile time: table entries of every kernel, layer groups, regions."""
+        memory = self.memory
+        for plan in self._all_plans():
+            layout = memory.phases[plan.phase]
+            group = layout.group_of_layer[plan.index]
+            self.plans_of_group.setdefault((plan.phase, group), []).append(plan)
+            for kernel in plan.kernels:
+                kernel.entries = tuple(memory.entries[(plan.phase, plan.index, kernel.name, index)]
+                                       for index in range(len(kernel.operands)))
+                self.device.place(kernel)
+            plan.weight_bytes_per_unit = sum(size for kernel in plan.kernels
+                                             for kind, size in kernel.operands if kind == WEIGHT)
+            plan.backend_plan = {
+                "phase": plan.phase,
+                "slot": layout.slot_of_layer[plan.index],
+                "group": group,
+                "weight_bytes": plan.weight_bytes_per_unit,
+                "state_bytes": sum(size for kernel in plan.kernels
+                                   for kind, size in kernel.operands if kind == STATE),
+                "scratch_bytes": layout.scratch_bytes,
+                "bytes_per_unit": memory.bytes_per_unit,
+            }
+        # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
+        self.loader = GroupLoader(group_order(memory), self.device.pack, self.device.push, self.device.drop,
+                                  prefetch=not memory.shared_slot, keep=keep_packed)
+        self.chunks = self._chunks()
+
+    def _chunks(self):
+        """Regions of the table, each at most the device's region_limit bytes.
+
+        A region may end only where no buffer of any phase and no cache entry continues, so
+        every buffer lies in one region. The phase areas and the cache are cut apart unless
+        a phase area reaches into the cache range (a phase run before the cache is written).
+        """
+        memory = self.memory
+        limit = self.device.region_limit
+        # phase마다 영역 끝과 조각(slot weight, slot state, cache kernel state, scratch) 경계
+        phases = [(layout.bytes, {0, *accumulate((*layout.slot_weight_bytes, *layout.slot_state_bytes,
+                                                    *layout.kv_kernel_state_bytes, layout.scratch_bytes))})
+                  for layout in memory.phases.values()]
+        entries = [entry for key, entry in memory.entries.items() if key[0] == "kv"]
+        phase_end = max(end for end, _ in phases)
+        if not memory.kv_bytes:
+            spans = [(0, phase_end)]
+        elif memory.kv_base < phase_end:
+            spans = [(0, memory.capacity_bytes)]
+        else:
+            spans = [(0, phase_end), (memory.kv_base, memory.capacity_bytes)]
+        cuts = sorted(set().union(*(edges for _, edges in phases),
+                                  (edge for entry in entries for edge in (entry.offset, entry.offset + entry.bytes)),
+                                  (edge for span in spans for edge in span)))
+
+        def allowed(cut):
+            return (all(cut >= end or cut in edges for end, edges in phases)
+                    and not any(entry.offset < cut < entry.offset + entry.bytes for entry in entries))
+
+        chunks = []
+        for begin, end in spans:
+            start = begin
+            while start < end:
+                reachable = [cut for cut in cuts if start < cut <= min(start + limit, end) and allowed(cut)]
+                if not reachable:
+                    raise ValueError(f"the memory table from offset {start} holds a buffer larger than one "
+                                     f"region ({limit} bytes)")
+                chunks.append((start, max(reachable) - start))
+                start = max(reachable)
+        return chunks
+
+    def _bind(self):
+        """Open: allocate the regions on every unit, bind every kernel, load the first phase's state."""
+        self.regions = {(index, unit): self.device.region(unit, start, size)
+                        for unit in range(self.device.num_units)
+                        for index, (start, size) in enumerate(self.chunks)}
+        for plan in self._all_plans():
+            for kernel in plan.kernels:
+                self.device.bind(plan, kernel)
+        self._load_phase(next(iter(self.memory.phases)))
+
+    def region(self, entry, unit):
+        """The Region holding a table entry on one unit."""
+        index = bisect_right([start for start, _ in self.chunks], entry.offset) - 1
+        return self.regions[(index, unit)]
+
+    def address(self, entry, unit, field="va"):
+        """va, pa or host (shadow) address of a table entry on one unit."""
+        region = self.region(entry, unit)
+        return getattr(region, field) + entry.offset - region.start
+
+    def _load_phase(self, phase):
+        # phase 영역은 offset 0부터 겹쳐 쓰므로, phase가 바뀌면 그 phase의 state를 다시 올린다.
+        self.device.load_state(phase)
+        self.loaded_phase = phase
 
     def run_model(self, phase, *inputs, after_layer=None):
         """Chain the prepared blocks of one phase; tuple outputs become the next block's inputs.
@@ -322,41 +516,93 @@ class PIMSession:
         self._check_owner()
         if phase not in self.plans:
             raise RuntimeError(f"phase {phase!r} is not prepared; prepared: {list(self.plans)}")
+        if phase != self.loaded_phase:
+            self._load_phase(phase)
         for plan in self.plans[phase]:
-            self.backend.model.enter_layer(plan)
-            self.loaded_layer = (phase, plan.index)
+            self.enter_layer(plan)
             outputs = plan.run_model(*inputs)
-            self.backend.model.exit_layer(plan)
+            self.device.exit_layer(plan)
             if after_layer is not None:
                 after_layer(plan.index, outputs)
             inputs = outputs if isinstance(outputs, tuple) else (outputs,)
         return outputs
 
+    def enter_layer(self, plan):
+        """Upload the layer's group when it changes (the pack usually finished during the previous group)."""
+        self.loader.enter((plan.phase, self.memory.phases[plan.phase].group_of_layer[plan.index]))
+
     def write_kv(self, layer, kind, cache, start, stop):
-        """Copy positions [start, stop) of a host cache into the device region of (layer, kind).
+        """Queue positions [start, stop) of a host cache for the device region of (layer, kind).
 
         cache is the whole host cache of that layer and kind, [kv_heads, positions, head_dim],
-        as the kv_inputs of compile() return it; positions are token positions, and the adapter
-        places them on its units in its own layout. The adapter may send the positions later,
-        but before the next run of a kernel that reads the region; cache must keep them
-        until then.
+        as the kv_inputs of compile() return it; instance i of a kernel reads the columns
+        kernel.kv_windows[i] of its token-row view (residency.token_rows), or their transpose.
+        Right before the next run of a kernel that reads the cache, every queued position goes
+        into the host image of the cache and the changed byte spans go to the device; cache
+        must keep the positions until then.
         """
         self._check_owner()
         kernels = [kernel for plans in self.plans.values() for plan in plans if plan.index == layer
-                  for kernel in plan.kernels if kernel.kv is not None and kernel.kv[1] == kind]
+                   for kernel in plan.kernels if kernel.kv is not None and kernel.kv[1] == kind]
         if not kernels:
             raise ValueError(f"no kernel of layer {layer} reads the {kind} cache")
         for kernel in kernels:
-            self.backend.model.write_kv(kernel, cache, start, stop)
+            operand, _, transposed = kernel.kv
+            m, n, k = kernel.shape
+            rows, cols = (m, k) if operand == 0 else (k, n)
+            # operand가 window의 전치면 위치가 열 쪽이다.
+            positions, width = (cols, rows) if transposed else (rows, cols)
+            if ({window_stop - window_start for window_start, window_stop in kernel.kv_windows} != {width}
+                    or cache.shape[1] != positions
+                    or max(window_stop for _, window_stop in kernel.kv_windows) > cache.shape[0] * cache.shape[2]):
+                raise ValueError(f"{kernel.name}: cache {tuple(cache.shape)} with windows {kernel.kv_windows} "
+                                 f"does not match operand {operand} of (M, N, K) = {kernel.shape}")
+            if not 0 <= start < stop <= positions:
+                raise ValueError(f"positions [{start}, {stop}) are outside the cache of {positions}")
+            self.kv_pending.setdefault(kernel, []).append((cache, start, stop))
+
+    def compile_invocation(self, kernel, physical_inputs):
+        return CompileInvocation(self, kernel, physical_inputs)
+
+    def run_kernel(self, kernel, matrices, output):
+        times = self.kernel_times.setdefault((kernel.name, tuple(kernel.shape)),
+                                             {"calls": 0, "invoke_ms": 0.0, "kv_push_ms": 0.0})
+        if kernel.kv is not None and self.kv_pending:
+            # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 보낸다.
+            start = time.perf_counter_ns()
+            for pending, writes in self.kv_pending.items():
+                for cache, write_start, write_stop in writes:
+                    self.device.write_kv(pending, cache, write_start, write_stop)
+            self.kv_pending.clear()
+            self.device.push_kv()
+            push_ms = (time.perf_counter_ns() - start) / 1e6
+            self.totals["kv_push_ms"] += push_ms
+            times["kv_push_ms"] += push_ms
+        for name, milliseconds in self.device.run(kernel, matrices, output).items():
+            times[name] = times.get(name, 0.0) + milliseconds
+        times["calls"] += 1
 
     def release(self):
         """Release the prepared layers and keep the units allocated; prepare() can follow."""
         self._check_owner()
-        self.backend.end_model()
+        self._free_model()
+
+    def _free_model(self):
+        # background pack이 kernel의 host 자원을 쓰고 있을 수 있으므로 loader를 먼저 닫는다.
+        if self.loader is not None:
+            self.loader.close()
+            for name, value in self.loader.totals.items():
+                self.totals[name] += value
+        self.device.free()
         self.plans = {}
-        self.weight_table = {}
         self.memory = None
-        self.loaded_layer = None
+        self.plans_of_group = {}
+        self.chunks = []
+        self.regions = {}
+        self.loader = None
+        self.loaded_phase = None
+        self.kv_pending = {}
+        self.kernel_times = {}
 
     def reserve_kv(self, layer_id, shape, dtype):
         """Reserve CPU KV storage once; sequence capacity is the penultimate axis."""
@@ -392,17 +638,26 @@ class PIMSession:
         if current_session.get() is not self or get_ident() != self.thread:
             raise RuntimeError("PIMSession must be used by its owning thread and context")
 
-    def memory_table(self):
-        """Memory table rows with device addresses: UPMEM MRAM base + offset, AiMX slot region + offset per FPGA."""
+    def memory_table(self, units=None):
+        """One row per table entry and unit (every unit if units is None) with its device address."""
         self._check_owner()
-        return self.backend.memory_table(self._all_plans())
+        return [{"unit": unit, "kind": entry.kind, "phase": entry.phase, "layer": entry.layer,
+                 "kernel": entry.kernel, "operand": entry.operand, "slot": entry.slot, "group": entry.group,
+                 "offset": entry.offset, "bytes": entry.bytes, "address": self.address(entry, unit, "pa")}
+                for unit in (range(self.device.num_units) if units is None else units)
+                for entry in self.memory.entries.values()]
 
-    def stats(self):
-        if self.backend is None:
+    def stats(self, native=True):
+        """Counters of the session and its device; native=False reads no native statistics."""
+        if self.device is None:
             raise RuntimeError("PIMSession has not been opened")
         if self.state != "closed":
             self._check_owner()
-        return self.backend.stats()
+        totals = {**self.device.stats(native), **self.totals}
+        if self.loader is not None:
+            for name, value in self.loader.totals.items():
+                totals[name] += value
+        return totals
 
     def close(self):
         if self.state == "closed":
@@ -412,8 +667,6 @@ class PIMSession:
         self.cleanup.close()
         self.close_ms = (time.perf_counter_ns() - start) / 1e6
         self.state = "closed"
-        self.plans = {}
-        self.weight_table.clear()
         self.kv_table.clear()
 
     def __exit__(self, exception_type, exception, traceback):

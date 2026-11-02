@@ -71,7 +71,7 @@ int upmem_model_wants(struct upmem_model_kernel *kernel, uint32_t binding, uint3
 void upmem_model_kv_select(struct upmem_model_kernel *kernel, const uint32_t *jobs, uint32_t count);
 void upmem_model_kv_gather(struct upmem_model_kernel *kernel, uint32_t binding, uint8_t *images);
 void upmem_model_kv_push_region(struct upmem_model_kernel *kernel, uint32_t address,
-                                const uint8_t *images, uint32_t length);
+                                const uint8_t *images, uint32_t length, uint32_t stride);
 void upmem_model_transfer(struct upmem_model_kernel *kernel, uint32_t binding,
                           int output);
 void upmem_model_metadata(struct upmem_model_kernel *kernel, const char *symbol);

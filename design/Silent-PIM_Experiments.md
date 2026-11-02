@@ -118,7 +118,7 @@ native 단계 (`backend/driver.py` `_STAGE_NAMES["aimx"]`): `alloc`, `build`, `d
 
 ### 4.1 흐름
 
-AiMX session은 phase를 하나만 배치하므로 (`aimx_model.place`) decode는 decode phase만 compile한다.
+decode 측정은 decode phase만 compile한다.
 prompt는 HF 모델이 CPU에서 prefill해 KV를 채운다 (측정 밖).
 
 ```text

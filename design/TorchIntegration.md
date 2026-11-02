@@ -11,8 +11,8 @@ Torch 모델을 PIM에서 실행하는 경로의 Torch 쪽 설계를 다룬다. 
 
 template 이후의 compile과 lowering(TTIR → TTShared → PIM Common IR → Target IR, stub·descriptor·program
 생성)은 이 문서의 범위 밖이다. 대상 코드는 `torch_backend/`와 session
-runtime(`backend/runtime.py`, `backend/residency.py`, `backend/*_model.py`)이다.
-target별 차이는 autotuner의 target model(`autotuner/model.py`)이 공개하는 값과 adapter가 보고하는
+runtime(`backend/runtime.py`, `backend/residency.py`, `backend/*_device.py`)이다.
+target별 차이는 autotuner의 target model(`autotuner/model.py`)이 공개하는 값과 Device가 보고하는
 숫자로만 들어온다.
 
 ```text
@@ -209,7 +209,7 @@ round에 돌아야 하므로, 한 묶음의 GEMM 수가 unit 수보다 많을 �
 
 두 target의 decode layer는 같은 graph다: query head h마다 `q_h @ K[h // g]ᵀ`, `p_h @ V[h // g]`,
 cache는 오른쪽 operand(`examples/aimx/llama_decode.py`, `examples/upmem/e2e/llama_workloads.py`).
-host cache의 위치는 토큰 위치 그대로이고 물리 배치는 adapter가 정한다(§3.4).
+host cache의 위치는 토큰 위치 그대로이고 물리 배치는 Device가 정한다(§3.4).
 
 ### 2.8 config 대응
 
@@ -255,12 +255,15 @@ offset 0                                                   kv_base              
 - cache를 처음 읽는 phase 전의 phase는 cache 범위까지 unit 전체를 쓰고, 그 phase부터는 `kv_base` 아래에서 끝난다.
 - `bytes_per_unit`은 한 시점에 unit이 담는 최대 bytes(cache 전 phase 영역, 또는 cache + 그 뒤 phase 영역)이다.
 
+Session은 operand bytes를 device의 `alignment`로 올려 table에 넣고, table을 `region_limit` 이하의 region으로
+자른다(`PIMSession._chunks`). region은 어느 phase의 buffer나 cache 항목도 가르지 않는 경계에서만 끝난다.
+
 | | AiMX | UPMEM |
 |---|---|---|
-| state | slot마다 descriptor chain, PMM | 0 (program은 IRAM) |
-| operand bytes | 256 KiB 배수로 올림 (`OPERAND_ALIGNMENT`) | binding 크기 그대로 |
-| 주소 | table을 slot 경계에서 잘라 region(≤ `1023 × 2 MiB`)으로 묶고 FPGA마다 `aimx_model_region_create`. cache 항목은 별도 region | `MRAM_BASE + offset`으로 kernel program을 link (`_build_program`) |
-| phase | 하나만 (`place`가 `NotImplementedError`) | 모두 |
+| state | slot마다 descriptor chain, PMM (phase 진입 때 올림) | 0 (program은 IRAM) |
+| `alignment` | 256 KiB (`OPERAND_ALIGNMENT`) | 8 B (binding 크기 그대로) |
+| `region_limit` | `1023 × 2 MiB` | MRAM 용량 |
+| region 주소 | FPGA마다 `aimx_model_region_create` | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`_build_program`) |
 
 ### 3.2 slot, group과 대응표
 
@@ -286,17 +289,19 @@ group 업로드는 unit마다 전송 한 번(UPMEM) 또는 region마다 전송 �
 ### 3.3 runtime 동작
 
 ```text
-compile (prepare_model)
-  UPMEM: kernel마다 table offset으로 program link
-  AiMX : table을 region으로 자름 (chunks)
+compile (PIMSession._place)
+  kernel마다 table 항목(kernel.entries) → device.place (UPMEM: program link, AiMX: 없음)
+  table을 region으로 자름 (_chunks), group 순서 → GroupLoader
 
-open / bind (bind_model)
-  UPMEM: kernel마다 native handle (upmem_model_create)
-  AiMX : FPGA마다 region 할당 → slot 첫 layer의 kernel마다 job별 context (aimx_model_create)
-         같은 slot의 다른 layer kernel은 context를 공유. slot_bytes, 종류, offset, job 수가 다르면 예외
-         모든 slot의 descriptor chain을 만들고 업로드 (upload=3, chain_build_ms)
+open (PIMSession._bind)
+  unit·region마다 device.region (UPMEM: 주소만, AiMX: region 할당)
+  kernel마다 device.bind
+    UPMEM: native handle (upmem_model_create)
+    AiMX : (phase, slot) 첫 layer의 kernel마다 job별 context (aimx_model_create)
+           같은 phase·slot의 다른 layer kernel은 context를 공유. 종류·bytes, offset, job 수가 다르면 예외
+  첫 phase의 state (device.load_state; AiMX descriptor chain, upload=3, chain_build_ms)
 
-run_model(phase) — layer마다
+run_model(phase) — phase가 바뀌면 device.load_state(phase), 그 뒤 layer마다
   enter_layer: GroupLoader.enter((phase, group(l)))
     UPMEM pack: kernel pool에 weight 배치(PACK, DPU 접근 없음) + SG block 표
           push: 첫 kernel program 적재 → upmem_model_group_push (dpu_push_sg_xfer_symbol 1회)
@@ -307,10 +312,10 @@ run_model(phase) — layer마다
   exit_layer: AiMX 없음, UPMEM은 그 layer kernel의 host pool 해제
 
 release (측정 경로, §4.1)
-  model runtime만 해제. 장치는 남고 다시 prepare할 수 있다
+  모델만 해제 (GroupLoader 정리 → device.free). 장치는 남고 다시 prepare할 수 있다
 
 close
-  background pack 종료 → context/handle, region 해제 → 장치 반납
+  background pack 종료 → device.free (context/handle, region) → device.close
 ```
 
 `GroupLoader`는 한 group이 실행되는 동안 실행 순서의 다음 group을 thread에서 pack한다
@@ -323,12 +328,13 @@ AiMX에서 cache kernel의 KEY/VALUE operand offset은 layer마다 다르므로 
 ### 3.4 key/value cache 규칙
 
 **내용**
-host cache가 원본이다. `PIMSession.write_kv(layer, kind, cache, start, stop)`는 위치 범위를 그 layer에서
-해당 cache를 읽는 kernel의 adapter에 넘기고, adapter는 대기열에 넣었다가 cache kernel이 다음에 실행되기
-직전(`run`)에 모든 layer의 대기 위치를 보낸다. 처음 보낼 때 host 배치식을 생성 코드의 pack과 한 번 대조한다.
+host cache가 원본이다. `PIMSession.write_kv(layer, kind, cache, start, stop)`는 위치 범위를 검사해 Session
+대기열에 넣는다. cache kernel이 다음에 실행되기 직전(`run_kernel`)에 Session이 모든 layer의 대기 위치를
+`device.write_kv`로 host image에 쓰고 `device.push_kv`로 바뀐 byte 구간만 보낸다. 처음 쓸 때 host 배치식을
+생성 코드의 pack과 한 번 대조한다.
 
 **근거**
-- `aimx_model.write_kv`/`_push_kv`/`_check_kv_layout`, `upmem_model.write_kv`/`_push_kv`/`_check_kv_layout`.
+- `PIMSession.write_kv`/`run_kernel`, `AiMXDevice`·`UPMEMDevice`의 `write_kv`/`push_kv`/`_check_kv_layout`.
 - 측정(`measure_kernel`)은 cache를 쓰지 않는다. E는 cache 값과 무관하다.
 
 **예시**
@@ -338,8 +344,8 @@ host cache가 원본이다. `PIMSession.write_kv(layer, kind, cache, start, stop
                                                            │         region host shadow에 쓰고 항목·FPGA마다
                                                            │         바뀐 byte 구간만 aimx_model_push_ranges
                                                            └── UPMEM: matvec 행렬 tile 배치(_kv_layout), INT8
-                                                                     DPU별 host image에 쓰고 [kv_base, C) 전체를
-                                                                     같은 offset으로 한 번 전송 (kv_push_region)
+                                                                     DPU별 host image에 쓰고 바뀐 구간마다 모든
+                                                                     DPU에 같은 offset으로 전송 (kv_push_region)
 ```
 
 | target | cache operand 조건 |
@@ -469,25 +475,26 @@ with compiled.session as session:
 | `memory` | `kv_bytes`, `kv_base`, `kv_bytes_bound`, `phase_capacity_bytes`, `kv_regions`, `bytes_per_unit`, `capacity_bytes`, `phases`(slots, groups, slot_of_layer, group_of_layer, slot_bytes, scratch_bytes, bytes) |
 | `phases[phase]` | `layers`, `repeats`, `estimated_execution_ms`(상주 실행 시간 합), `analysis_ms`, `tuning_ms`, `selection_ms`, `packing`, `kernel_classes`(선택 config, E, 첫 업로드, footprint) |
 
-`memory_table()` 행: UPMEM은 table 항목마다 `kind, phase, layer, kernel, operand, slot, group, pa, bytes`,
-AiMX는 slot 첫 layer의 kernel 항목마다 FPGA별 `slot, layers, kernel, unit, buffer, kind, offset, pa, bytes, device_pa`.
+`memory_table(units=None)` 행: unit(기본은 모든 unit)과 table 항목마다
+`unit, kind, phase, layer, kernel, operand, slot, group, offset, bytes, address`(그 unit의 장치 주소).
 
-### 5.2 adapter 계약
+### 5.2 PIMSession과 Device 계약
 
-| 메서드 | 시점 | 하는 일 |
-|---|---|---|
-| `begin_model()` | compile | target model runtime 생성 (Session마다 하나) |
-| `resources()` | compile | unit 수와 용량 C |
-| `requirements(plans)` | compile | kernel operand별 종류와 unit당 bytes |
-| `prepare_model(plans, memory)` | compile | table offset 배치. UPMEM은 program link, AiMX는 region 분할 |
-| `model.compile_invocation(kernel, inputs)` | compile | kernel의 native artifact 생성 (lowering 경로) |
-| `open()` | runtime | 장치 확보, `num_units` |
-| `bind_model(plans)` | runtime | kernel handle/context 생성. AiMX는 region 할당과 descriptor chain 업로드 |
-| `weight_table(plans)` / `memory_table(plans)` | runtime | weight 배치, table 행과 장치 주소 |
-| `model.enter_layer` / `run` / `exit_layer` | runtime | group이 바뀔 때만 업로드, 실행 |
-| `model.write_kv(kernel, cache, start, stop)` | runtime | cache 위치 대기열, 다음 cache kernel 실행 전 전송 |
-| `end_model()` | runtime | model runtime 해제, 장치 유지 (`PIMSession.release()`) |
-| `stats()` / `close()` | runtime | 누적 통계 / 해제 |
+PIMSession이 모델 전체(장치, table, region, plans, group 업로드, phase state, cache 대기열, 통계)를 소유하고,
+Device는 target 고유 동작만 구현한다([AddingTarget.md](AddingTarget.md) §7).
+
+| PIMSession | 시점 | 하는 일 | 부르는 Device 멤버 |
+|---|---|---|---|
+| `compile(phases, ...)` | compile | LayerPlan, table, region 분할 | `link`, `alignment`, `place`, `region_limit` |
+| `compile_invocation(kernel, inputs)` | compile | kernel의 native artifact 연결 (lowering 경로) | `link` |
+| `__enter__` | runtime | 장치 확보, region, kernel bind, 첫 phase state | `open`, `region`, `bind`, `load_state` |
+| `prepare(phases)` | runtime | 열린 session에서 compile + bind (측정) | 위 둘 |
+| `run_model(phase, ...)` / `enter_layer(plan)` | runtime | phase state, group이 바뀔 때만 업로드, 실행 | `load_state`, `pack`/`push`/`drop`, `exit_layer` |
+| `run_kernel(kernel, ...)` | runtime | cache 대기열 반영, kernel 호출, `kernel_times` | `write_kv`, `push_kv`, `run` |
+| `write_kv(layer, kind, cache, start, stop)` | runtime | 위치 검사, 대기열 | – |
+| `requirements(plans)`, `memory_table()` | 언제든 | operand별 bytes, table 행과 장치 주소 | `alignment` |
+| `release()` / `close()` | runtime | 모델 해제(장치 유지) / 해제 | `free`, `close` |
+| `stats(native=True)` | 언제든 | session + device 누적 통계 | `stats` |
 
 ### 5.3 모듈
 
@@ -501,9 +508,8 @@ AiMX는 slot 첫 layer의 kernel 항목마다 FPGA별 `slot, layers, kernel, uni
 | `torch_backend/execution.py` | `gemm_problem`, `select_layer_config` |
 | `torch_backend/lowering.py`, `template.py`, `backend.py` | `mm`/`_int_mm` → PIM GEMM/GEMV template, Inductor 설정 override |
 | `backend/residency.py` | `plan_memory`, `MemoryTable`, `token_rows` |
-| `backend/runtime.py` | `PIMSession`, `GroupLoader`, `group_order` |
-| `backend/upmem_adapter.py`, `aimx_adapter.py` | 장치 open/close, `begin_model`/`end_model`, 통계 |
-| `backend/upmem_model.py`, `aimx_model.py` | 배치, bind, group pack/push, cache 쓰기, `memory_table` |
+| `backend/runtime.py` | `PIMSession`, `Device` 계약, `CompileInvocation`, `GroupLoader`, `group_order` |
+| `backend/upmem_device.py`, `aimx_device.py` | target Device: 장치·region, 생성 코드 연결, bind, group pack/push, cache 쓰기, 통계 |
 
 ---
 

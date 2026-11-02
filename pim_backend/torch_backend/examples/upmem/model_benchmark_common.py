@@ -136,8 +136,7 @@ def benchmark_model(model, inputs, args, *, scope, heads, expected_gemms, expect
             before = session.stats()
             start = time.perf_counter_ns()
             # Use the session's weight loader once, matching the legacy layer benchmark boundary.
-            session.backend.model.enter_layer(plan)
-            session.loaded_layer = (plan.phase, plan.index)
+            session.enter_layer(plan)
             weight_load_ms = (time.perf_counter_ns() - start) / 1e6
             after = session.stats()
             weight_load = {"weight_load_ms": weight_load_ms,
