@@ -18,8 +18,8 @@ host, sent with the GEMMs that read it.
 Every step of the free run is split as a UPMEM benchmark_model_llama_generate.py step into
 <report-dir>/step_breakdown.csv: one row per step and mean_after_first (the first step also
 sends the prompt cache and checks the cache layout once), step_ms in PIM-LLM's items h2d
-(weight pack + push, desc_h2d, h2d), pim (invoke), d2h and cpu (the rest, the cache push
-included as on UPMEM), their shares, then every breakdown item as detail_* (they add up to
+(weight pack + push, runs waiting for a background pack, desc_h2d, h2d), pim (invoke), d2h and
+cpu (the rest, the cache push included as on UPMEM), their shares, then every breakdown item as detail_* (they add up to
 step_ms). gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have
 one row per PIM stage, summed over the layers and averaged over the steps after the first.
 
@@ -147,7 +147,8 @@ def main():
             # kv_push_ms: 이전 step 끝에 store한 위치를 이 step의 첫 cache stage 앞에서 보낸 시간
             step_counters.append({
                 **{name: after[name] - before[name]
-                   for name in ("pack_wall_ms", "upload_wall_ms", "kv_push_ms", "run_wall_ms", "concat_ms")},
+                   for name in ("pack_wall_ms", "upload_wall_ms", "pack_wait_ms", "kv_push_ms", "run_wall_ms",
+                                "concat_ms")},
                 "breakdown": {key: {field: value - before["breakdown"][key][field]
                                     for field, value in record.items() if field != "jobs"}
                               for key, record in after["breakdown"].items()},
@@ -192,13 +193,15 @@ def main():
         detail = {
             "cpu_outside_layers_ms": ms - layers_ms,
             "weight_upload_ms": counter["pack_wall_ms"] + counter["upload_wall_ms"],
+            # run이 같은 .so를 쓰는 background pack 호출을 기다린 시간
+            "pack_wait_ms": counter["pack_wait_ms"],
             "kv_push_ms": counter["kv_push_ms"],
             **{f"run_{name}_ms": run[name] for name in SLOTS},
             "run_other_ms": run["other"],
         }
-        detail["cpu_layers_ms"] = (layers_ms - detail["weight_upload_ms"] - detail["kv_push_ms"]
-                                   - counter["run_wall_ms"])
-        items = {"h2d_ms": detail["weight_upload_ms"] + run["desc_h2d"] + run["h2d"],
+        detail["cpu_layers_ms"] = (layers_ms - detail["weight_upload_ms"] - detail["pack_wait_ms"]
+                                   - detail["kv_push_ms"] - counter["run_wall_ms"])
+        items = {"h2d_ms": detail["weight_upload_ms"] + detail["pack_wait_ms"] + run["desc_h2d"] + run["h2d"],
                  "pim_ms": run["invoke"], "d2h_ms": run["d2h"]}
         items["cpu_ms"] = ms - sum(items.values())
         items.update({name.replace("_ms", "_pct"): 100 * value / ms for name, value in list(items.items())})

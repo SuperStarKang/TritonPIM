@@ -121,14 +121,16 @@ def request_breakdown(before, after, weight_stages, layers_ms):
     breakdown = {key: {field: value - before["breakdown"][key][field]
                        for field, value in record.items() if field != "jobs"}
                  for key, record in after["breakdown"].items()}
-    wall = {name: after[name] - before[name] for name in ("pack_wall_ms", "upload_wall_ms", "run_wall_ms")}
+    wall = {name: after[name] - before[name]
+            for name in ("pack_wall_ms", "upload_wall_ms", "pack_wait_ms", "run_wall_ms")}
     phases = {kind: slot_totals([record for key, record in breakdown.items() if key.startswith(kind + ":")])
               for kind in ("run",)}
     weight_run_ms = sum(record["wall_ms"] for key, record in breakdown.items()
                         if key.startswith("run:") and key.removeprefix("run:") in weight_stages)
-    # weight의 pack과 업로드는 weight를 올리는 비용이므로 weight GEMM에 넣는다.
+    # weight의 pack(run이 background pack을 기다린 시간 포함)과 업로드는 weight를 올리는 비용이므로
+    # weight GEMM에 넣는다.
     kinds = {
-        "weight_gemm_ms": weight_run_ms + wall["pack_wall_ms"] + wall["upload_wall_ms"],
+        "weight_gemm_ms": weight_run_ms + wall["pack_wall_ms"] + wall["upload_wall_ms"] + wall["pack_wait_ms"],
         "activation_gemm_ms": wall["run_wall_ms"] - weight_run_ms,
         "cpu_ms": layers_ms - sum(wall.values()),
     }

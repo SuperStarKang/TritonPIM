@@ -11,6 +11,9 @@ group: pack calls write host memory only, since PIM computation and DMA to the
 same FPGA cannot overlap. The only group of a phase (every layer resident) is
 uploaded once before anything runs, so it is packed and sent one region at a time
 with the same transfers, and the host holds one region's image instead of the group's.
+Stages that open the same stub .so share its timing globals and call mutex, so a
+run holds the .so's lock over its call and the read of its timing; the time it
+waits there for a background pack call is counted as pack_wait_ms, not as the run.
 
 Buffer addresses come from the memory table, laid out as the weights of every
 slot, the state of every slot (descriptor chain, PMM), the state of every layer's
@@ -37,6 +40,7 @@ first write of a stage checks that layout against the stub's own pack once.
 
 import bisect
 import ctypes
+import threading
 import time
 
 from .compiler import _run_translate
@@ -125,7 +129,10 @@ class ModelCompileInvocation:
         stage = self.stage
         host_arguments = [arguments[index] for index in launcher.arg_indices]
         source = _run_translate(bundle["target_ir"], "--aimx-to-model-stub")
-        stage.library = ctypes.CDLL(_build_aimx_model_so(source, bundle["descriptors"]))
+        path = _build_aimx_model_so(source, bundle["descriptors"])
+        stage.library = ctypes.CDLL(path)
+        # 같은 .so를 연 stage들은 stub 전역(pim_timing_ms, pim_invoke_count)과 함수 mutex를 함께 쓴다.
+        stage.library_lock = self.runtime.library_locks.setdefault(path, threading.Lock())
         stage.function = getattr(stage.library, entry)
         # host 함수는 kernel 인자 뒤에 grid 세 값을 받는다 (driver의 일반 launch와 같다).
         stage.function.argtypes = [ctypes.POINTER(AiMXModelCall)] + [
@@ -210,10 +217,18 @@ class AiMXModelRuntime:
         self.plans_of_group = {}
         # group 업로드 순서와 background pack (runtime.GroupLoader). place가 만든다.
         self.loader = None
+        # .so 경로 -> Lock. 같은 .so의 호출과 그 호출이 남긴 시간 읽기를 묶어, 그 사이에 background
+        # pack 호출이 stub 전역을 지우거나 더하지 못하게 한다.
+        self.library_locks = {}
+        # session을 연 thread. 이 thread의 pack은 요청 경로, 다른 thread의 pack은 background다.
+        self.owner_thread = None
         # chain_build_ms는 bind에서 slot마다 descriptor chain을 만들어 올린 시간이다 (요청 밖).
-        # concat_ms는 pack 안에서 ConcatenatedWeight(규칙 ②)를 torch.cat으로 만든 시간이다 (pack_wall_ms 안).
+        # concat_ms는 요청 경로의 pack 안에서 ConcatenatedWeight(규칙 ②)를 torch.cat으로 만든 시간이다
+        # (pack_wall_ms 안). background_concat_ms는 background pack의 같은 시간이다 (요청 경로 밖).
+        # pack_wait_ms는 run이 같은 .so를 쓰는 background pack 호출을 기다린 시간이다 (run_wall_ms 밖).
         self.totals = {"weight_bytes": 0, "invocations": 0, "run_wall_ms": 0.0, "chain_build_ms": 0.0,
-                       "kv_bytes": 0, "kv_push_ms": 0.0, "kv_layout_check_ms": 0.0, "concat_ms": 0.0}
+                       "kv_bytes": 0, "kv_push_ms": 0.0, "kv_layout_check_ms": 0.0, "concat_ms": 0.0,
+                       "background_concat_ms": 0.0, "pack_wait_ms": 0.0}
         # stage -> [(cache, start, stop)]: 다음 cache stage 실행 전에 보낼 위치
         self.kv_pending = {}
         # "run:mm" 처럼 stage 이름마다 layer를 합친 호출 수, wall time, native 칸별 시간.
@@ -303,6 +318,7 @@ class AiMXModelRuntime:
         """Runtime: the regions on every FPGA, the contexts at the table addresses (the first
         layer of a slot creates them), then every slot's descriptor chains built and uploaded.
         Weights move only when a group is entered."""
+        self.owner_thread = threading.get_ident()
         for fpga in range(self.base_fpga, self.base_fpga + self.units):
             for index, (_, size) in enumerate(self.chunks):
                 self.regions[(index, fpga)] = self.library.aimx_model_region_create(
@@ -423,8 +439,13 @@ class AiMXModelRuntime:
             stage.call.pack_vas = ctypes.cast(stage.pack_vas, ctypes.POINTER(ctypes.c_uint64))
             concat_start = time.perf_counter_ns()
             matrices = stage.preparation_matrices
-            self.totals["concat_ms"] += (time.perf_counter_ns() - concat_start) / 1e6
-            self._call(stage, matrices, stage.preparation_output, upload=2)
+            concat_ms = (time.perf_counter_ns() - concat_start) / 1e6
+            if threading.get_ident() == self.owner_thread:
+                self.totals["concat_ms"] += concat_ms
+            else:
+                self.totals["background_concat_ms"] += concat_ms
+            with stage.library_lock:
+                self._call(stage, matrices, stage.preparation_output, upload=2)
         # 이 thread의 host 조립 buffer를 돌려준다. 다른 thread는 계속 stage를 실행하고 있을 수 있다.
         self.library.aimx_host_cache_clear_thread()
         return images, start, stop
@@ -596,14 +617,19 @@ class AiMXModelRuntime:
             self._push_kv()
             self.totals["kv_push_ms"] += (time.perf_counter_ns() - start) / 1e6
         start = time.perf_counter_ns()
-        self._call(stage, matrices, output, upload=0)
-        wall_ms = (time.perf_counter_ns() - start) / 1e6
-        # stub이 호출마다 0으로 두고 누적한 native 시간. FPGA thread마다 따로 재서 더하므로
-        # 여러 FPGA가 동시에 일하면 합이 wall time보다 클 수 있다(device 시간의 합).
-        # background pack이 같은 stub을 동시에 부르면 이 칸들은 섞인다 (wall time은 정확하다).
-        timing = (ctypes.c_double * len(stage.timing_names)).in_dll(stage.library, "pim_timing_ms")
-        stage.last_native_ms = dict(zip(stage.timing_names, timing))
-        stage.last_pim_exec = ctypes.c_uint64.in_dll(stage.library, "pim_invoke_count").value
+        # background pack이 같은 .so를 부르는 중이면 그 호출이 끝날 때까지 기다린다 (stub도 같은
+        # 함수 호출을 mutex로 직렬화한다). 이 대기는 run 시간이 아니라 pack_wait_ms로 센다.
+        with stage.library_lock:
+            called = time.perf_counter_ns()
+            self._call(stage, matrices, output, upload=0)
+            wall_ms = (time.perf_counter_ns() - called) / 1e6
+            # stub이 호출마다 0으로 두고 누적한 native 시간. FPGA thread마다 따로 재서 더하므로
+            # 여러 FPGA가 동시에 일하면 합이 wall time보다 클 수 있다(device 시간의 합).
+            # 다음 호출(background pack 포함)이 0으로 지우므로 lock을 놓기 전에 읽는다.
+            timing = (ctypes.c_double * len(stage.timing_names)).in_dll(stage.library, "pim_timing_ms")
+            stage.last_native_ms = dict(zip(stage.timing_names, timing))
+            stage.last_pim_exec = ctypes.c_uint64.in_dll(stage.library, "pim_invoke_count").value
+        self.totals["pack_wait_ms"] += (called - start) / 1e6
         record = self.breakdown[f"run:{stage.name}"]
         record["calls"] += 1
         record["wall_ms"] += wall_ms
