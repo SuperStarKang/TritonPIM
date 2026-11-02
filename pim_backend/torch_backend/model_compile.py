@@ -241,12 +241,14 @@ def select_configs(classes, candidates, capacity_bytes, *, layers, repeats, stat
     takes in turn). The slot bytes add up over the stages, the scratch is the largest input
     plus the largest output, so the search keeps every partial choice that no other
     choice beats in slot bytes, input, output and time together (multiple-choice knapsack).
-    Returns (time_ms, slot_bytes, scratch_bytes, {key: candidate}) or None.
+    Every plan prints its frontier size, how many choices fit and the best that fits.
+    Returns (time_ms, slot_bytes, scratch_bytes, {key: candidate}, plan) or None.
     """
     best = None
-    # (unit 하나에 함께 놓이는 layer 수, upload 횟수): reloaded, resident 순서
-    plans = ((1, repeats), (layers, 1)) if stationary else ((1, repeats),)
-    for resident_layers, uploads in plans:
+    best_plan = None
+    # (plan, unit 하나에 함께 놓이는 layer 수, upload 횟수): reloaded, resident 순서
+    plans = (("reloaded", 1, repeats), ("resident", layers, 1)) if stationary else (("reloaded", 1, repeats),)
+    for plan, resident_layers, uploads in plans:
         # (slot bytes, 최대 input, 최대 output, 시간, 고른 후보)
         frontier = [(0, 0, 0, 0.0, {})]
         for key, count in classes.items():
@@ -266,12 +268,22 @@ def select_configs(classes, candidates, capacity_bytes, *, layers, repeats, stat
                     frontier.append(option)
         feasible = [option for option in frontier
                     if resident_layers * option[0] + option[1] + option[2] <= capacity_bytes]
+        if feasible:
+            slot, largest_input, largest_output, elapsed, _ = feasible[0]
+            print(f"[model compile]   {plan}: frontier {len(frontier)}, feasible {len(feasible)}, "
+                  f"best {elapsed:.1f} ms, {resident_layers} x slot {slot} B + scratch "
+                  f"{largest_input + largest_output} B <= {capacity_bytes} B", flush=True)
+        else:
+            print(f"[model compile]   {plan}: frontier {len(frontier)}, feasible 0, smallest "
+                  f"{min(resident_layers * option[0] + option[1] + option[2] for option in frontier)} B "
+                  f"> {capacity_bytes} B", flush=True)
         if feasible and (best is None or feasible[0][3] < best[3]):
             best = feasible[0]
+            best_plan = plan
     if best is None:
         return None
     slot, largest_input, largest_output, elapsed, chosen = best
-    return elapsed, slot, largest_input + largest_output, chosen
+    return elapsed, slot, largest_input + largest_output, chosen, best_plan
 
 
 def fitted_configs(key, spec, cache):
@@ -459,6 +471,60 @@ def kv_bytes_bound(tuned, layers):
         for stage_class in tuned["classes"] if stage_class.key.has_kv)
 
 
+def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, *, layers, repeats):
+    """Print the fastest measured candidate of every class next to the selected one.
+
+    When they differ, the last line puts the fastest in place of the selected one and gives
+    the unit bytes and the time per layer it would change: since the selection is the
+    fastest choice that fits, the fastest either overflows the unit or costs more time
+    over the request (its upload), or both.
+    """
+    # select_configs와 같은 규칙: (unit 하나에 함께 놓이는 layer 수, upload 횟수)
+    resident_layers, uploads = (layers, 1) if plan == "resident" else (1, repeats)
+
+    def slot(candidate):
+        return candidate.footprint.weight + candidate.footprint.state
+
+    def request_ms(candidate):
+        return repeats * candidate.execution_ms + uploads * candidate.upload_ms
+
+    def describe(candidate):
+        config = candidate.config
+        return (f"E {candidate.execution_ms:9.3f} ms U {candidate.upload_ms:8.3f} ms "
+                f"{repeats}E+{uploads}U {request_ms(candidate):9.2f} ms slot {slot(candidate)} B "
+                f"in {candidate.footprint.input} B out {candidate.footprint.output} B "
+                f"G=({config.group_m},{config.group_n},{config.group_k}) "
+                f"T=({config.tile_m},{config.tile_n},{config.tile_k}) "
+                f"P=({config.p_m},{config.p_n},{config.p_k})")
+
+    total_slot = sum(stage_class.count * slot(selected[stage_class.key]) for stage_class in classes)
+    print(f"[model compile] {phase}: {plan} plan, {repeats} runs, {resident_layers} x slot {total_slot} B "
+          f"+ scratch <= {capacity_bytes} B", flush=True)
+    for stage_class in classes:
+        key = stage_class.key
+        chosen = selected[key]
+        fastest = min(candidates[key], key=lambda candidate: candidate.execution_ms)
+        # E와 slot bytes 둘 다에서 다른 후보에 밀리지 않는 후보 (tuning의 secondary가 good으로 보는 front)
+        front = [candidate for candidate in candidates[key]
+                 if not any(other.execution_ms <= candidate.execution_ms and slot(other) <= slot(candidate)
+                            and (other.execution_ms, slot(other)) != (candidate.execution_ms, slot(candidate))
+                            for other in candidates[key])]
+        print(f"[model compile]   {key.label()} x{stage_class.count}/layer: {len(candidates[key])} candidates, "
+              f"(E, slot) front {len(front)}", flush=True)
+        print(f"[model compile]     fastest  {describe(fastest)}", flush=True)
+        print(f"[model compile]     selected {describe(chosen)}", flush=True)
+        if fastest is chosen:
+            continue
+        # 고른 후보 자리에 가장 빠른 후보를 넣었을 때 unit 하나에 필요한 bytes
+        placed = [selected[other.key] for other in classes if other.key != key] + [fastest]
+        swapped = (resident_layers * (total_slot + stage_class.count * (slot(fastest) - slot(chosen)))
+                   + max(candidate.footprint.input for candidate in placed)
+                   + max(candidate.footprint.output for candidate in placed))
+        print(f"[model compile]     fastest instead: {swapped} B "
+              f"{'<=' if swapped <= capacity_bytes else '>'} {capacity_bytes} B, "
+              f"{stage_class.count * (request_ms(fastest) - request_ms(chosen)):+.2f} ms per layer", flush=True)
+
+
 def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, concat):
     """Packing and one config per class for the layers of one phase.
 
@@ -493,17 +559,18 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
         packing.append({"separated": [key.label() for key in separated],
                         "layer_ms": None if selection is None else selection[0],
                         "slot_bytes": None if selection is None else selection[1],
-                        "scratch_bytes": None if selection is None else selection[2]})
+                        "scratch_bytes": None if selection is None else selection[2],
+                        "plan": None if selection is None else selection[4]})
         print(f"[model compile] {phase}: separate={[key.label() for key in separated]} -> "
               + ("no layer fits one unit" if selection is None else
-                 f"{repeats} runs {selection[0]:.1f} ms/layer, slot {selection[1]} B, "
+                 f"{repeats} runs {selection[0]:.1f} ms/layer ({selection[4]}), slot {selection[1]} B, "
                  f"scratch {selection[2]} B"),
               flush=True)
         if selection is not None and (best is None or selection[0] < best[0][0]):
             best = (selection, separated, parts)
     if best is None:
         raise ValueError(f"{phase}: no choice of measured configs fits one layer in {capacity_bytes} bytes")
-    (_, _, _, selected), separated_keys, parts = best
+    (_, _, _, selected, plan), separated_keys, parts = best
     separate = set()
     for key in separated_keys:
         member_assignment = members[key][1]
@@ -512,7 +579,8 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
     classes = [StageClass(key, sum(part.count for part in group), group[0].weights, group[0].origin,
                           [sources for part in group for sources in part.stage_sources])
                for key, group in parts.items()]
-    return {"selected": selected, "assignment": assignment, "separate": separate,
+    print_selection(phase, plan, classes, candidates, selected, capacity_bytes, layers=layers, repeats=repeats)
+    return {"selected": selected, "assignment": assignment, "separate": separate, "plan": plan,
             "classes": classes, "candidates": candidates, "packing": packing, "repeats": repeats,
             "analysis_ms": tuned["analysis_ms"], "tuning_ms": tuned["tuning_ms"],
             "selection_ms": (time.perf_counter_ns() - start) / 1e6}
@@ -617,8 +685,14 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     def phase_report(phase, layers):
         choice = choices[phase]
         selected = choice["selected"]
+
+        def candidate_report(candidate):
+            return {"config": asdict(candidate.config), "execution_ms": candidate.execution_ms,
+                    # 격리 측정의 첫 업로드. group 진입 때 pack과 전송이 함께 일어나므로 둘 다 들어간다.
+                    "first_upload_ms": candidate.upload_ms, "footprint": asdict(candidate.footprint)}
+
         return {
-            "layers": len(layers), "repeats": choice["repeats"],
+            "layers": len(layers), "repeats": choice["repeats"], "plan": choice["plan"],
             # 한 번 실행할 때 weight 상주 실행 시간만 더한 값. weight 업로드와 CPU 시간은 들어가지 않는다.
             "estimated_execution_ms": len(layers) * sum(
                 stage_class.count * selected[stage_class.key].execution_ms
@@ -633,11 +707,10 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
                 "instances": stage_class.key.instances,
                 "stages_per_layer": stage_class.count,
                 "measured": len(choice["candidates"][stage_class.key]),
-                "selected": {"config": asdict(selected[stage_class.key].config),
-                             "execution_ms": selected[stage_class.key].execution_ms,
-                             # 격리 측정의 첫 업로드. group 진입 때 pack과 전송이 함께 일어나므로 둘 다 들어간다.
-                             "first_upload_ms": selected[stage_class.key].upload_ms,
-                             "footprint": asdict(selected[stage_class.key].footprint)},
+                "selected": candidate_report(selected[stage_class.key]),
+                # E가 가장 짧은 측정 후보. select_configs는 upload와 용량 때문에 다른 후보를 고를 수 있다.
+                "fastest": candidate_report(min(choice["candidates"][stage_class.key],
+                                                key=lambda candidate: candidate.execution_ms)),
             } for stage_class in choice["classes"]],
         }
 
