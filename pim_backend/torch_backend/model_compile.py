@@ -456,12 +456,13 @@ def kv_bytes_bound(tuned, layers):
         for stage_class in tuned["classes"] if stage_class.key.has_kv)
 
 
-def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary):
+def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, concat):
     """Packing and one config per class for the layers of one phase.
 
     capacity_bytes is what one unit has for the phase area (below the key/value cache
     once a phase reads it);
-    one request runs the phase repeats times.
+    one request runs the phase repeats times. concat False keeps every class of
+    concatenated weights (fx_packing rule (2)) separated.
     """
     start = time.perf_counter_ns()
     classes = tuned["classes"]
@@ -469,9 +470,12 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary):
     candidates = tuned["candidates"]
     assignment = dict(tuned["assignment"])
     packed_classes = [stage_class for stage_class in classes if stage_class.origin is not None]
+    # concat False면 weight를 이어 붙인 class(규칙 ②, 축 n)는 나눈 쪽만 고른다.
+    options = [(False,) if not concat and stage_class.origin[0] == "n" else (True, False)
+               for stage_class in packed_classes]
     best = None
     packing = []
-    for decision in product((True, False), repeat=len(packed_classes)):
+    for decision in product(*options):
         separated = {stage_class.key for stage_class, packed in zip(packed_classes, decision)
                      if not packed}
         # member key가 packing하지 않은 다른 class와 같으면(q/k/v member와 o) 한 class로 합친다.
@@ -513,7 +517,7 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary):
 
 def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtime_options=None,
                   cache_path=DEFAULT_CACHE_PATH, max_benchmarks=20, max_generations=10,
-                  warmup=1, repeat=3, seed=0, packing=True, stationary=True):
+                  warmup=1, repeat=3, seed=0, packing=True, stationary=True, concat=True):
     """Compile time of a model whose layers share one structure in every phase; the session runs it.
 
     phases maps each phase name, in execution order, to (layers, example_inputs). kv_inputs
@@ -535,7 +539,9 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     5. compile every layer of every phase with those configs; plan_memory places them
     packing False compiles every GEMM as its own stage (PIMSession.compile). stationary False
     uploads every layer's weights each time it runs (one shared slot, reloaded plan only) and
-    keeps the cache on the host, so it takes no kv_inputs.
+    keeps the cache on the host, so it takes no kv_inputs. concat False never concatenates
+    weights (fx_packing rule (2)): when the weights are uploaded at every run (more groups than
+    one), concatenated weights are rebuilt with torch.cat at every upload.
     """
     if not stationary and kv_inputs is not None:
         raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
@@ -558,7 +564,8 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     print(f"[model compile] key/value cache bound {kv_bytes} bytes per unit; phase areas "
           f"{capacity_bytes}", flush=True)
     choices = {phase: select_phase(phase, tuned[phase], capacity_bytes[phase], layers=len(tuple(layers)),
-                                   repeats=1 if repeats is None else repeats[phase], stationary=stationary)
+                                   repeats=1 if repeats is None else repeats[phase], stationary=stationary,
+                                   concat=concat)
                for phase, (layers, _) in phases.items()}
 
     def configure_with(choice):
@@ -630,7 +637,7 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
 
     report = {
         "target": target, "units": units, "spec": asdict(spec),
-        "packing": packing, "stationary": stationary,
+        "packing": packing, "stationary": stationary, "concat": concat,
         "memory": {"kv_bytes": memory.kv_bytes, "kv_base": memory.kv_base, "kv_bytes_bound": kv_bytes,
                    "phase_capacity_bytes": capacity_bytes,
                    "kv_regions": [{"layer": entry.layer, "kind": entry.kind, "offset": entry.offset,
