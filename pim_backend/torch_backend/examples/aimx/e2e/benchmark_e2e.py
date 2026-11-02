@@ -16,7 +16,7 @@ items h2d (weight pack + push, runs waiting for a background pack, desc_h2d, h2d
 and cpu (the rest), their
 shares, then every breakdown item as detail_* (they add up to ttft_ms). gemm.csv (weight GEMMs)
 and attention.csv (QK^T and PV) have one row per PIM stage, summed over the layers and averaged
-over the later requests: calls, wall time and its native slots.
+over the later requests (the first request with --repeat 0): calls, wall time and its native slots.
 
   python benchmark_e2e.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
       --layers 4 --seq 512
@@ -218,10 +218,11 @@ def main():
         # 열마다 따로 고른 중앙값이므로 이 행의 detail_* 합은 ttft_ms와 맞지 않을 수 있다.
         rows.append({"iter": "warm_median", "phase": "sample", "seq": args.seq,
                      **{name: statistics.median(row[name] for row in sample_rows) for name in names}})
-        # weight GEMM(q/k/v/o, gate/up/down)과 attention의 activation GEMM(QK^T, PV)을 나눠 둔다.
-        breakdowns = [call["breakdown"] for call in samples]
-        write_csv(report_dir / "gemm.csv", stage_rows(stages, "weight", breakdowns))
-        write_csv(report_dir / "attention.csv", stage_rows(stages, "activation", breakdowns))
+    # weight GEMM(q/k/v/o, gate/up/down)과 attention의 activation GEMM(QK^T, PV)을 나눠 둔다.
+    # 이후 요청이 없으면(--repeat 0) 첫 요청으로 쓴다.
+    breakdowns = [call["breakdown"] for call in samples or calls]
+    write_csv(report_dir / "gemm.csv", stage_rows(stages, "weight", breakdowns))
+    write_csv(report_dir / "attention.csv", stage_rows(stages, "activation", breakdowns))
     write_csv(report_dir / "forward_breakdown.csv", rows)
     print(f"report={report_dir / 'report.json'} (+ forward_breakdown.csv, gemm.csv, attention.csv)", flush=True)
 
