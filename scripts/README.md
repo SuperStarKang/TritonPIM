@@ -37,7 +37,7 @@ git clone -b experiment https://github.com/SuperStarKang/TritonPIM.git triton_sh
 
 ## 실험
 
-prefill 토큰 수는 1024. 첫 인자로 모델(`llama2` = Llama-2-7b-hf, `llama3` = Meta-Llama-3-8B), 그 뒤에 FPGA 개수들을 준다 (예: `llama3 4 8`, 시험용 `llama3 1 2`). 결과는 `results/<실험>/<model>/f<N>/{report.json,log.txt}`.
+모델은 `llama2` = Llama-2-7b-hf, `llama3` = Meta-Llama-3-8B.
 
 | # | 실험 | 스크립트 | 주요 결과 |
 |---|---|---|---|
@@ -45,36 +45,55 @@ prefill 토큰 수는 1024. 첫 인자로 모델(`llama2` = Llama-2-7b-hf, `llam
 | 2 | GEMV 성능 | (AiMX GEMV autotune 준비 후) | |
 | 3 | Autotuning 수렴 곡선 | `experiments/run_gemm.sh` (1과 같은 실행) | `gemms[].tuning[].best_ms` |
 | 4 | Attention | `experiments/run_attention.sh` | `summary.attention_ms`, `summary.kinds` |
-| 5 | e2e prefill | `experiments/run_e2e_prefill.sh` | `summary.ttft_ms`, `per_layer_ms` |
-| 6 | prefill (128/256/512/1024 token) | `experiments/run_prefill.sh` | `forward_breakdown.csv` warm_median `ttft_without_group0_load_ms`, `gemm.csv`, `attention.csv` |
-| 7 | decode (128/256/512/1024 token 뒤) | `experiments/run_decode.sh` | `step_breakdown.csv` mean_after_first `step_ms`, `gemm.csv`, `attention.csv` |
-| 8 | ablation: 상주(S)·FX packing(P) 켜고 끄기 | `experiments/run_ablation.sh` | 구성(`base`/`S`/`P`/`all`)별 위 6, 7의 결과 |
+| 5 | e2e prefill (1024 token) | `experiments/run_prefill.sh` | `report.json`의 `summary.ttft_ms`, `per_layer_ms` |
+| 6 | prefill (128/256/512/1024 token) | `experiments/run_prefill.sh --seq ...` | `forward_breakdown.csv` warm_median `ttft_without_group0_load_ms`, `gemm.csv`, `attention.csv` |
+| 7 | decode (128/256/512/1024 token 뒤) | `experiments/run_decode.sh --seq ...` | `step_breakdown.csv` mean_after_first `step_ms`, `gemm.csv`, `attention.csv` |
+| 8 | ablation: 상주(S)·FX packing(P) 켜고 끄기 | `run_prefill.sh` / `run_decode.sh --variant ...` | 구성(`base`/`S`/`P`/`all`)별 위 6, 7의 결과 |
+
+1, 3, 4는 첫 인자로 모델, 그 뒤에 FPGA 개수들을 준다 (예: `llama3 4 8`). 결과는 `results/<실험>/<model>/f<N>/{report.json,log.txt}`.
 
 ```bash
 for model in llama2 llama3; do
   ./triton_shared/scripts/experiments/run_gemm.sh $model 4 8
   ./triton_shared/scripts/experiments/run_attention.sh $model 4 8
-  ./triton_shared/scripts/experiments/run_e2e_prefill.sh $model 4 8
 done
 ```
 
-6, 7은 모델 인자 없이 FPGA 개수만 받아 llama2, llama3와 네 길이를 모두 돈다. 결과는 `results/{prefill,decode}/<model>/f<N>/s<seq>/`의 CSV와 `log.txt` (prefill은 `report.json`도).
+5~8은 `run_prefill.sh`, `run_decode.sh` 두 스크립트가 옵션으로 받는다. 여러 값은 쉼표로 잇고, 스크립트는
+FPGA 개수 × 모델 × 길이 × 구성을 차례로 돈다. 옵션 전체와 기본값은 각 스크립트 머리 주석에 있다.
+
+| 옵션 | 기본값 | prefill | decode |
+|---|---|---|---|
+| `--fpgas N[,N...]` | (필수) | O | O |
+| `--seq S[,S...]` | 1024 | O | O |
+| `--models M[,M...]` | `llama2,llama3` | O | O |
+| `--base-fpga B` | 0 | O | O |
+| `--variant V[,V...]` | `all` | O | O |
+| `--tag T` | | O | O |
+| `--repeat R` (첫 요청 뒤 요청 수) | 3 | O | |
+| `--new-tokens T` (prefill token 포함) | 128 | | O |
+| `--steps N` (처음 N step만, 0은 전부) | 0 | | O |
+| `--keep-packed`, `--no-concat` | 끔 | | O |
+
+결과는 `results/<phase>/<model>/<이름>/s<seq>/`이다. 이름은 `f<N>` 뒤에 옵션이 붙는다:
+`_fpga<B>`(base-fpga가 0이 아닐 때), `_<variant>`(all이 아닐 때), decode의 `_keep`, `_noconcat`, 마지막에 `_<tag>`.
 
 ```bash
-./triton_shared/scripts/experiments/run_prefill.sh 4 8
-./triton_shared/scripts/experiments/run_decode.sh 4 8
+# 5, 6, 7
+./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --models llama3                # prefill/llama3/f4/s1024 ...
+./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
+./triton_shared/scripts/experiments/run_decode.sh --fpgas 4,8 --seq 128,256,512,1024
+# 8
+./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --variant base,S,P,all          # f4_base, f4_S, f4_P, f4
+./triton_shared/scripts/experiments/run_decode.sh --fpgas 8 --variant base,all --seq 128,1024 --new-tokens 17
+# FPGA 1번 한 장, decode 4 step(첫 step + 측정 3), group image 보관        -> decode/<model>/f1_fpga1_keep/s1024
+./triton_shared/scripts/experiments/run_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed
 ```
 
-8은 첫 인자로 `prefill` 또는 `decode`, 그 뒤에 FPGA 개수들을 받는다. 결과는
-`results/ablation/<phase>/<model>/f<N>/s<seq>/<variant>/`. 환경 변수 `VARIANTS`, `MODELS`, `SEQS`,
-`NEW_TOKENS`로 범위를 줄일 수 있다.
+`--keep-packed`의 Llama-2는 BF16으로 저장한 checkpoint 사본(`$MODELS_DIR/Llama-2-7b-hf-bf16`)을 읽는다
+(보관한 image와 checkpoint가 host RAM에 함께 있어야 한다).
 
-```bash
-./triton_shared/scripts/experiments/run_ablation.sh prefill 4 8
-VARIANTS="base all" SEQS="128 1024" NEW_TOKENS=17 ./triton_shared/scripts/experiments/run_ablation.sh decode 8
-```
-
-autotune cache가 결과 폴더에 저장되므로, 같은 폴더로 다시 돌리면 탐색 없이 측정만 한다. 수렴 곡선을 다시 얻으려면 폴더를 지우고 실행한다.
+autotune cache가 결과 폴더에 저장되므로, 같은 폴더로 다시 돌리면 탐색 없이 측정만 한다. 수렴 곡선을 다시 얻거나 새로 튜닝하려면 폴더를 지우고 실행한다.
 
 ## 확인
 

@@ -1,26 +1,74 @@
 #!/bin/bash
-# 실험 6(LLM prefill, prompt 길이별): Llama-2와 Llama-3 32 layer prefill을 prompt 128/256/512/1024 token으로,
-# 인자로 받은 FPGA 개수마다 측정한다. 인자는 run_e2e_prefill.sh와 같고(kv share, packing은 컴파일러,
-# 실행마다 autotune cache) 길이만 더한다. prefill phase만 compile하고, 첫 요청 1회 + 이후 요청 3회를 잰다.
-# 결과: $ROOT/results/prefill/<model>/f<N>/s<seq>/
-#   report.json, forward_breakdown.csv(warm_median 행의 ttft_without_group0_load_ms), gemm.csv, attention.csv
+# LLM prefill: Llama-2와 Llama-3 32 layer prefill(e2e/benchmark_e2e.py)을 FPGA 개수, prompt 길이, 구성마다 측정한다.
+# kv share, head packing과 config는 컴파일러가 고르고, autotune cache는 결과 폴더에 둔다(있으면 탐색 없이
+# 측정만 한다). prefill phase만 compile하고, 첫 요청 1회 + 이후 요청 --repeat회를 잰다 (warm_median).
+#
+#   --fpgas N[,N...]     FPGA 개수 (필수)
+#   --seq S[,S...]       prompt token 수 (1024)
+#   --models M[,M...]    llama2, llama3 (llama2,llama3)
+#   --base-fpga B        첫 FPGA 번호 (0)
+#   --repeat R           첫 요청 뒤 요청 수 (3). 0이면 첫 요청만 잰다
+#   --variant V[,V...]   상주(S)·FX packing(P) 구성 base, S, P, all (all, experiment_common.VARIANTS)
+#   --tag T              결과 폴더 이름 끝에 붙인다
+# 결과: $ROOT/results/prefill/<model>/f<N>[_fpga<B>][_<variant>][_<tag>]/s<seq>/
+#       base-fpga 0과 variant all은 이름에 넣지 않는다.
+#   report.json, forward_breakdown.csv, gemm.csv, attention.csv, autotune_cache.json, log.txt
+# 예:
+#   run_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
+#   run_prefill.sh --fpgas 1 --base-fpga 1 --tag retune     -> prefill/<model>/f1_fpga1_retune/s1024
+#   run_prefill.sh --fpgas 8 --variant base,S,P,all          -> prefill/<model>/f8_base/s1024 ... f8/s1024
 set -eo pipefail
-[ $# -gt 0 ] || { echo "usage: $0 <fpgas...>  (예: $0 4 8)" >&2; exit 1; }
+usage() {
+  echo "usage: $0 --fpgas N[,N...] [--seq S[,S...]] [--models M[,M...]] [--base-fpga B] [--repeat R]" \
+       "[--variant V[,V...]] [--tag T]" >&2
+  exit 1
+}
+fpgas_list=
+seqs=1024
+models=llama2,llama3
+base_fpga=0
+repeat=3
+variants=all
+tag=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --fpgas) fpgas_list=${2:?$1 needs a value} ;;
+    --seq) seqs=${2:?$1 needs a value} ;;
+    --models) models=${2:?$1 needs a value} ;;
+    --base-fpga) base_fpga=${2:?$1 needs a value} ;;
+    --repeat) repeat=${2:?$1 needs a value} ;;
+    --variant) variants=${2:?$1 needs a value} ;;
+    --tag) tag=${2:?$1 needs a value} ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[ -n "$fpgas_list" ] || usage
 source "$(dirname "$0")/../env.sh"
 EXAMPLES=$ROOT/triton_shared/pim_backend/torch_backend/examples
+# 종료 시 segfault가 나면 그 순간의 Python stack을 남긴다.
+export PYTHONFAULTHANDLER=1
 
-for fpgas in "$@"; do
-  for model in llama2 llama3; do
+for fpgas in ${fpgas_list//,/ }; do
+  for model in ${models//,/ }; do
     case $model in
       llama2) checkpoint=Llama-2-7b-hf ;;
       llama3) checkpoint=Meta-Llama-3-8B ;;
+      *) echo "model must be llama2 or llama3: $model" >&2; exit 1 ;;
     esac
-    for seq in 128 256 512 1024; do
-      out=$ROOT/results/prefill/$model/f$fpgas/s$seq
-      mkdir -p $out
-      python $EXAMPLES/aimx/e2e/benchmark_e2e.py --fpgas $fpgas --layers 32 --seq $seq \
-        --checkpoint $MODELS_DIR/$checkpoint --prompt-file $EXAMPLES/upmem/e2e/prompt.txt \
-        --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
+    for seq in ${seqs//,/ }; do
+      for variant in ${variants//,/ }; do
+        name=f$fpgas
+        [ $base_fpga = 0 ] || name=${name}_fpga$base_fpga
+        [ $variant = all ] || name=${name}_$variant
+        [ -z "$tag" ] || name=${name}_$tag
+        out=$ROOT/results/prefill/$model/$name/s$seq
+        mkdir -p $out
+        python $EXAMPLES/aimx/e2e/benchmark_e2e.py --fpgas $fpgas --base-fpga $base_fpga \
+          --layers 32 --seq $seq --repeat $repeat --variant $variant \
+          --checkpoint $MODELS_DIR/$checkpoint --prompt-file $EXAMPLES/upmem/e2e/prompt.txt \
+          --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
+      done
     done
   done
 done

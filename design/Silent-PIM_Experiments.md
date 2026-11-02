@@ -42,10 +42,13 @@ AiMX SW 경로). `scripts/experiments/*.sh`는 이 파일을 직접 불러오며
 | --- | --- | --- | --- | --- |
 | 1, 3 | GEMM 성능, autotune 수렴 | `experiments/run_gemm.sh <model> <fpgas…>` | prefill GEMM (M = 1024) | `gemm/<model>/f<N>/report.json` |
 | 4 | Attention | `experiments/run_attention.sh <model> <fpgas…>` | layer 0의 QKV → QKᵀ → softmax → PV, 1024 token | `attention/<model>/f<N>/report.json` |
-| 5 | e2e prefill (1024 token) | `experiments/run_e2e_prefill.sh <model> <fpgas…>` | 32 layer | `e2e_prefill/<model>/f<N>/report.json` |
-| 6 | prefill (128/256/512/1024) | `experiments/run_prefill.sh <fpgas…>` | llama2/3 × 4 길이, 32 layer | `prefill/<model>/f<N>/s<seq>/` |
-| 7 | decode (128/256/512/1024 뒤) | `experiments/run_decode.sh <fpgas…>` | llama2/3 × 4 길이, 128 token 생성 | `decode/<model>/f<N>/s<seq>/` |
-| 8 | ablation: 상주(S)와 FX packing(P) | `experiments/run_ablation.sh <prefill\|decode> <fpgas…>` | 구성 base/S/P/all × 모델 × 길이 | `ablation/<phase>/<model>/f<N>/s<seq>/<variant>/` |
+| 5 | e2e prefill (1024 token) | `experiments/run_prefill.sh --fpgas <N,…> --models <model>` | 32 layer | `prefill/<model>/f<N>/s1024/report.json` |
+| 6 | prefill (128/256/512/1024) | `experiments/run_prefill.sh --fpgas <N,…> --seq 128,256,512,1024` | llama2/3 × 4 길이, 32 layer | `prefill/<model>/f<N>/s<seq>/` |
+| 7 | decode (128/256/512/1024 뒤) | `experiments/run_decode.sh --fpgas <N,…> --seq 128,256,512,1024` | llama2/3 × 4 길이, 128 token 생성 | `decode/<model>/f<N>/s<seq>/` |
+| 8 | ablation: 상주(S)와 FX packing(P) | `run_prefill.sh` / `run_decode.sh --fpgas <N,…> --variant base,S,P,all` | 구성 base/S/P/all × 모델 × 길이 | `<phase>/<model>/f<N>_<variant>/s<seq>/` (`all`은 `f<N>`) |
+
+`run_prefill.sh`와 `run_decode.sh`의 옵션(`--base-fpga`, `--repeat`, `--new-tokens`, `--steps`, `--keep-packed`,
+`--no-concat`, `--tag`)과 결과 폴더 이름 규칙은 [scripts/README.md](../scripts/README.md)와 각 스크립트 머리 주석에 있다.
 
 모든 실험이 결과 폴더에 `autotune_cache.json`과 `log.txt`를 함께 둔다.
 
@@ -59,7 +62,6 @@ AiMX SW 경로). `scripts/experiments/*.sh`는 이 파일을 직접 불러오며
 | `e2e/verify_decode_model.py` | 모델 전체 decode, KV 상주 |
 | `verify_bf16_gemm.py`, `verify_k_alignment.py` | BF16 host GEMM, A의 K pitch 정렬 |
 | `benchmark_llama_ttft.py` | 32 layer, 1024 token TTFT와 첫 token |
-| `run_aimx_prefill.sh`, `run_aimx_decode.sh` | 실험 6, 7과 같은 실행을 FPGA 2장으로 (`examples/aimx/e2e/compare/`) |
 
 ---
 
@@ -68,7 +70,7 @@ AiMX SW 경로). `scripts/experiments/*.sh`는 이 파일을 직접 불러오며
 ### 3.1 흐름
 
 ```text
-run_prefill.sh 4 8   →  f4, f8 × llama2, llama3 × 128/256/512/1024 = 16회 (실행마다 python 프로세스 하나)
+run_prefill.sh --fpgas 4,8 --seq 128,256,512,1024   →  f4, f8 × llama2, llama3 × 4 길이 = 16회 (실행마다 python 프로세스 하나)
 
 benchmark_e2e.py --fpgas N --layers 32 --seq S
  1. HF checkpoint 로드 (BF16), HF FP32로 32 layer 기준 출력 계산             [측정 밖]
@@ -147,7 +149,7 @@ PIM-LLM 항목은 UPMEM과 같은 규칙이다: `h2d` = weight upload + `desc_h2
 
 ---
 
-## 5. 실험 8: ablation (`run_ablation.sh` → `benchmark_e2e.py` / `benchmark_decode.py --variant`)
+## 5. 실험 8: ablation (`run_prefill.sh` / `run_decode.sh --variant` → `benchmark_e2e.py` / `benchmark_decode.py --variant`)
 
 **내용**
 CPU + Silent-PIM 구조는 그대로 두고 두 최적화를 켜고 끈다. 구성마다 그 실행 방식으로 autotuning한
@@ -171,11 +173,11 @@ PIM 호출 하나가 된다. 장치 KV를 읽는 GEMM의 묶음(④⑤)은 KV �
 | `all` | on | on | 실험 6, 7과 같음 |
 
 ```bash
-./triton_shared/scripts/experiments/run_ablation.sh prefill 4 8
-./triton_shared/scripts/experiments/run_ablation.sh decode 4 8
+./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --variant base,S,P,all
+./triton_shared/scripts/experiments/run_decode.sh --fpgas 4,8 --variant base,S,P,all
 # 범위 줄이기
-VARIANTS="base all" MODELS=llama2 SEQS="128 1024" NEW_TOKENS=17 \
-  ./triton_shared/scripts/experiments/run_ablation.sh decode 8
+./triton_shared/scripts/experiments/run_decode.sh --fpgas 8 --variant base,all --models llama2 \
+  --seq 128,1024 --new-tokens 17
 ```
 
 | 비교 값 | prefill | decode |
@@ -197,8 +199,8 @@ cd <ROOT> && ./triton_shared/scripts/3_build_triton.sh
 # 3) 이전 결과와 autotune cache 삭제 (남아 있으면 탐색 없이 재사용)
 rm -rf results/prefill results/decode
 # 4) 실행 (같은 FPGA를 쓰므로 순서대로)
-./triton_shared/scripts/experiments/run_prefill.sh 4 8
-./triton_shared/scripts/experiments/run_decode.sh 4 8
+./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
+./triton_shared/scripts/experiments/run_decode.sh --fpgas 4,8 --seq 128,256,512,1024
 ```
 
 `3_build_triton.sh`는 `CC=gcc CXX=g++`로 빌드한다. `llvm_toolchain` env는 LLVM 빌드(`2_build_llvm.sh`)에만

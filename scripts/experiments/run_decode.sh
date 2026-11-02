@@ -1,31 +1,95 @@
 #!/bin/bash
-# 실험 7(LLM decode, prompt 길이별): Llama-2와 Llama-3 32 layer decode를 prompt 128/256/512/1024 token 뒤로,
-# 인자로 받은 FPGA 개수마다 측정한다. decode phase만 compile한다(AiMX는 phase 하나만 배치한다).
-# prompt는 Hugging Face 모델이 CPU에서 prefill해 key/value cache를 채우고(측정 밖), prefill을 포함해
-# 128 token을 생성한다(127 step). 실행마다 autotune cache를 새로 둔다.
-# 결과: $ROOT/results/decode/<model>/f<N>/s<seq>/
-#   step_breakdown.csv(mean_after_first 행의 step_ms), gemm.csv, attention.csv
+# LLM decode: Llama-2와 Llama-3 32 layer decode(e2e/benchmark_decode.py)를 FPGA 개수, prompt 길이, 구성마다 측정한다.
+# decode phase만 compile한다(AiMX는 phase 하나만 배치한다). prompt는 Hugging Face 모델이 CPU에서 prefill해
+# key/value cache를 채운다(측정 밖). autotune cache는 결과 폴더에 둔다(있으면 탐색 없이 측정만 한다).
+#
+#   --fpgas N[,N...]     FPGA 개수 (필수)
+#   --seq S[,S...]       prompt token 수 (1024)
+#   --models M[,M...]    llama2, llama3 (llama2,llama3)
+#   --base-fpga B        첫 FPGA 번호 (0)
+#   --new-tokens T       prefill의 token을 포함해 생성할 token 수 (128). cache capacity와 compile이 이 값을 따른다
+#   --steps N            처음 N decode step만 실행한다 (0: 전부, T - 1). 첫 step은 평균에서 빠지므로 측정 step + 1
+#   --variant V[,V...]   상주(S)·FX packing(P) 구성 base, S, P, all (all, experiment_common.VARIANTS)
+#   --keep-packed        pack한 weight group image를 host에 보관해 첫 step만 pack한다 (weight group이 둘 이상일 때)
+#   --no-concat          weight를 이어 붙이지 않는다 (FX packing 규칙 ②)
+#   --tag T              결과 폴더 이름 끝에 붙인다
+# 결과: $ROOT/results/decode/<model>/f<N>[_fpga<B>][_<variant>][_keep][_noconcat][_<tag>]/s<seq>/
+#       base-fpga 0과 variant all은 이름에 넣지 않는다.
+#   step_breakdown.csv(mean_after_first 행의 step_ms), gemm.csv, attention.csv, autotune_cache.json, log.txt
+# --keep-packed의 Llama-2는 BF16으로 저장한 checkpoint 사본($MODELS_DIR/Llama-2-7b-hf-bf16)이 있어야 한다.
+# 예:
+#   run_decode.sh --fpgas 4,8 --seq 128,256,512,1024
+#   run_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed     -> decode/<model>/f1_fpga1_keep/s1024
+#   run_decode.sh --fpgas 8 --variant base,S,P,all --new-tokens 17
 set -eo pipefail
-[ $# -gt 0 ] || { echo "usage: $0 <fpgas...>  (예: $0 4 8)" >&2; exit 1; }
+usage() {
+  echo "usage: $0 --fpgas N[,N...] [--seq S[,S...]] [--models M[,M...]] [--base-fpga B] [--new-tokens T]" \
+       "[--steps N] [--variant V[,V...]] [--keep-packed] [--no-concat] [--tag T]" >&2
+  exit 1
+}
+fpgas_list=
+seqs=1024
+models=llama2,llama3
+base_fpga=0
+new_tokens=128
+steps=0
+variants=all
+keep_packed=
+no_concat=
+tag=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --keep-packed) keep_packed=$1; shift; continue ;;
+    --no-concat) no_concat=$1; shift; continue ;;
+    --fpgas) fpgas_list=${2:?$1 needs a value} ;;
+    --seq) seqs=${2:?$1 needs a value} ;;
+    --models) models=${2:?$1 needs a value} ;;
+    --base-fpga) base_fpga=${2:?$1 needs a value} ;;
+    --new-tokens) new_tokens=${2:?$1 needs a value} ;;
+    --steps) steps=${2:?$1 needs a value} ;;
+    --variant) variants=${2:?$1 needs a value} ;;
+    --tag) tag=${2:?$1 needs a value} ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[ -n "$fpgas_list" ] || usage
 source "$(dirname "$0")/../env.sh"
+EXAMPLES=$ROOT/triton_shared/pim_backend/torch_backend/examples
 # torch CPU thread와 OpenMP pool 크기를 고정한다. autotuning 측정 프로세스도 같은 값을 쓴다.
 # FPGA job thread는 stub이 FPGA 수만큼 연다 (같은 pool의 worker를 다시 쓴다).
 export OMP_NUM_THREADS=8
 export OMP_DYNAMIC=false
-EXAMPLES=$ROOT/triton_shared/pim_backend/torch_backend/examples
+# 종료 시 segfault가 나면 그 순간의 Python stack을 남긴다.
+export PYTHONFAULTHANDLER=1
 
-for fpgas in "$@"; do
-  for model in llama2 llama3; do
+for fpgas in ${fpgas_list//,/ }; do
+  for model in ${models//,/ }; do
     case $model in
       llama2) checkpoint=Llama-2-7b-hf ;;
       llama3) checkpoint=Meta-Llama-3-8B ;;
+      *) echo "model must be llama2 or llama3: $model" >&2; exit 1 ;;
     esac
-    for seq in 128 256 512 1024; do
-      out=$ROOT/results/decode/$model/f$fpgas/s$seq
-      mkdir -p $out
-      python $EXAMPLES/aimx/e2e/benchmark_decode.py --fpgas $fpgas --prompt-tokens $seq --new-tokens 128 \
-        --checkpoint $MODELS_DIR/$checkpoint --prompt-file $EXAMPLES/upmem/e2e/prompt.txt \
-        --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
+    # 보관한 image와 checkpoint가 host RAM(30 GB)에 함께 있어야 한다. FP16 checkpoint(Llama-2)는 BF16으로
+    # 바꿀 때 메모리로 복사되므로 BF16 사본을 읽는다. BF16 checkpoint는 파일 mmap이라 밀려날 수 있다.
+    if [ -n "$keep_packed" ] && [ $model = llama2 ]; then
+      checkpoint=Llama-2-7b-hf-bf16
+    fi
+    for seq in ${seqs//,/ }; do
+      for variant in ${variants//,/ }; do
+        name=f$fpgas
+        [ $base_fpga = 0 ] || name=${name}_fpga$base_fpga
+        [ $variant = all ] || name=${name}_$variant
+        [ -z "$keep_packed" ] || name=${name}_keep
+        [ -z "$no_concat" ] || name=${name}_noconcat
+        [ -z "$tag" ] || name=${name}_$tag
+        out=$ROOT/results/decode/$model/$name/s$seq
+        mkdir -p $out
+        python $EXAMPLES/aimx/e2e/benchmark_decode.py --fpgas $fpgas --base-fpga $base_fpga \
+          --prompt-tokens $seq --new-tokens $new_tokens --steps $steps --variant $variant $keep_packed $no_concat \
+          --checkpoint $MODELS_DIR/$checkpoint --prompt-file $EXAMPLES/upmem/e2e/prompt.txt \
+          --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
+      done
     done
   done
 done
