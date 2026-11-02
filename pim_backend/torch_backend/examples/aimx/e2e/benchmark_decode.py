@@ -11,6 +11,10 @@ feed every step). With few layers the logits are nearly flat, so one small diffe
 the argmax and a free run diverges for good; the forced run compares every step on the same
 inputs: argmax agreement and the relative L2 of the logits.
 
+--steps N runs only the first N decode steps (CPU reference, free and teacher-forced runs) while
+the cache capacity and the compiled repeats still follow --new-tokens, for a quick look at the
+same compiled session.
+
 --variant turns residency and FX packing on or off (experiment_common.VARIANTS). Without
 residency (base, P) every layer uploads its weights at every step and the cache stays on the
 host, sent with the GEMMs that read it.
@@ -63,6 +67,9 @@ def main():
     parser.add_argument("--prompt-file", type=Path, required=True)
     parser.add_argument("--prompt-tokens", type=int, default=1024)
     parser.add_argument("--new-tokens", type=int, default=33, help="generated tokens, the prefill's included")
+    parser.add_argument("--steps", type=int, default=0,
+                        help="decode steps to run (0: all, --new-tokens - 1); the cache capacity and the "
+                             "compiled repeats still follow --new-tokens")
     parser.add_argument("--layers", type=int, default=0, help="first decoder layers to run (0: all)")
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
@@ -70,6 +77,10 @@ def main():
     args = parser.parse_args()
     if args.new_tokens < 3:
         parser.error("--new-tokens must include at least two decode steps: the first is reported apart")
+    if args.steps and not 2 <= args.steps < args.new_tokens:
+        parser.error("--steps must be at least 2 (the first is reported apart) and below --new-tokens")
+    # 실제로 생성하는 token 수 (prefill의 token 포함). cache capacity와 compile은 --new-tokens를 따른다.
+    run_tokens = args.steps + 1 if args.steps else args.new_tokens
     args.report_dir.mkdir(parents=True, exist_ok=True)
 
     tokenizer, model = load_llama(args.checkpoint)
@@ -93,7 +104,7 @@ def main():
                   for index, layer in enumerate(model.model.layers)]
         # CPU 기준: 같은 layer를 eager로 돌린다. store는 할 일이 없다.
         reference_tokens, reference_logits, reference_ms = generate(
-            model, token, copy.deepcopy(caches), args.prompt_tokens, args.new_tokens,
+            model, token, copy.deepcopy(caches), args.prompt_tokens, run_tokens,
             lambda *inputs: run_layers(layers, *inputs), lambda *store: None, head)
         example = decode_inputs(model, model.model.embed_tokens(token.reshape(1, 1)).float(),
                                 args.prompt_tokens, args.prompt_tokens, caches)
@@ -158,7 +169,7 @@ def main():
         prompt_caches = copy.deepcopy(caches)
         with torch.no_grad():
             tokens, _, step_ms = generate(
-                model, token, caches, args.prompt_tokens, args.new_tokens, run_decode, store, head)
+                model, token, caches, args.prompt_tokens, run_tokens, run_decode, store, head)
         totals = dict(session.backend.model.totals)
         # 같은 session으로 처음부터 다시: prompt 위치만 다시 보내고 CPU 토큰을 입력으로 쓴다.
         if stationary:
@@ -167,7 +178,7 @@ def main():
                 session.write_kv(layer, VALUE, value_cache, 0, capacity)
         with torch.no_grad():
             forced_tokens, forced_logits, _ = generate(
-                model, token, prompt_caches, args.prompt_tokens, args.new_tokens,
+                model, token, prompt_caches, args.prompt_tokens, run_tokens,
                 lambda *inputs: session.run_model("decode", *inputs), store, head, forced=reference_tokens)
 
     matches = [left == right for left, right in zip(tokens, reference_tokens)]
