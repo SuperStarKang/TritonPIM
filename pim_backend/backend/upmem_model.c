@@ -114,16 +114,6 @@ void upmem_model_kv_gather(struct upmem_model_kernel *kernel, uint32_t binding, 
                kernel->sizes[binding]);
 }
 
-void upmem_model_kv_push_region(struct upmem_model_kernel *kernel, uint32_t address,
-                                const uint8_t *images, uint32_t length, uint32_t stride) {
-    // MRAM [address, address + length)를 session의 모든 DPU에 같은 위치로 쓴다. DPU마다 images에서 stride bytes씩 떨어진 length bytes다.
-    struct dpu_symbol_t symbol = {address, length};
-    for (uint32_t physical = 0; physical < kernel->units; ++physical)
-        DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical], (void *)(images + (size_t)physical * stride)));
-    DPU_ASSERT(dpu_push_xfer_symbol(kernel->set, DPU_XFER_TO_DPU, symbol, 0, length, DPU_XFER_DEFAULT));
-    kernel->stats.kv_bytes += (uint64_t)kernel->units * length;
-}
-
 static int model_active(struct upmem_model_kernel *kernel, uint32_t physical) {
     uint32_t logical = kernel->mapping[physical];
     return logical != UINT32_MAX
@@ -157,10 +147,23 @@ void upmem_model_transfer(struct upmem_model_kernel *kernel, uint32_t binding,
     uint64_t bytes = (uint64_t)active * symbol.size;
     if (output)
         kernel->stats.output_bytes += bytes;
-    else if (kernel->upload_weights)
-        kernel->stats.weight_bytes += bytes;
     else
         kernel->stats.activation_bytes += bytes;
+}
+
+void upmem_model_unit_hosts(struct upmem_model_kernel *kernel, uint32_t binding, void **hosts) {
+    // memory table host 열: DPU마다 PACK이 pool에 배치한 이 binding의 host 주소. job이 없는 DPU는 NULL이다.
+    // pool은 batch slot 하나 분량만 weight를 담으므로 weight kernel은 batch 하나여야 한다.
+    if (kernel->instances > kernel->batch_size) {
+        fprintf(stderr, "UPMEM model: weight kernel spans %u instances in batches of %u\n",
+                kernel->instances, kernel->batch_size);
+        abort();
+    }
+    for (uint32_t physical = 0; physical < kernel->units; ++physical) {
+        uint32_t logical = kernel->mapping[physical];
+        int active = logical != UINT32_MAX && logical / kernel->logical_units < kernel->instances;
+        hosts[physical] = active ? kernel->pointers[binding][logical] : NULL;
+    }
 }
 
 void upmem_model_metadata(struct upmem_model_kernel *kernel, const char *symbol) {
@@ -219,74 +222,4 @@ void upmem_model_close(struct upmem_model_kernel *kernel) {
     free(kernel->active);
     free(kernel->dpus);
     free(kernel);
-}
-
-struct upmem_model_group *upmem_model_group_create(uint32_t capacity, uint32_t zero_bytes) {
-    struct upmem_model_group *group = model_allocate(sizeof(*group));
-    group->set = upmem_session_devices();
-    group->units = upmem_session_num_units();
-    group->capacity = capacity;
-    group->zero_bytes = zero_bytes;
-    group->addresses = model_allocate((size_t)group->units * capacity * sizeof(*group->addresses));
-    group->lengths = model_allocate(capacity * sizeof(*group->lengths));
-    group->zeros = model_allocate(zero_bytes);
-    return group;
-}
-
-void upmem_model_group_add(struct upmem_model_group *group, struct upmem_model_kernel *kernel) {
-    // pool은 batch slot 하나 분량만 weight를 담으므로 weight stage는 batch 하나여야 한다.
-    if (kernel->instances > kernel->batch_size) {
-        fprintf(stderr, "UPMEM model group: weight kernel spans %u instances in batches of %u\n",
-                kernel->instances, kernel->batch_size);
-        abort();
-    }
-    for (uint32_t binding = 0; binding < 3; ++binding) {
-        if (kernel->roles[binding] != UPMEM_RESIDENT_WEIGHT)
-            continue;
-        if (group->blocks == 0)
-            group->base = kernel->addresses[binding];
-        if (group->blocks == group->capacity || kernel->sizes[binding] > group->zero_bytes
-                || kernel->addresses[binding] != group->base + group->bytes) {
-            fprintf(stderr, "UPMEM model group: weight block %u at 0x%x does not follow 0x%x\n",
-                    group->blocks, kernel->addresses[binding], group->base + group->bytes);
-            abort();
-        }
-        for (uint32_t physical = 0; physical < group->units; ++physical) {
-            uint32_t logical = kernel->mapping[physical];
-            int active = logical != UINT32_MAX && logical / kernel->logical_units < kernel->instances;
-            group->addresses[(size_t)physical * group->capacity + group->blocks] =
-                active ? kernel->pointers[binding][logical] : group->zeros;
-        }
-        group->lengths[group->blocks++] = kernel->sizes[binding];
-        group->bytes += kernel->sizes[binding];
-    }
-}
-
-static bool model_group_block(struct sg_block_info *out, uint32_t dpu, uint32_t block, void *args) {
-    struct upmem_model_group *group = args;
-    if (block >= group->blocks)
-        return false;
-    out->addr = group->addresses[(size_t)dpu * group->capacity + block];
-    out->length = group->lengths[block];
-    return true;
-}
-
-void upmem_model_group_push(struct upmem_model_group *group) {
-    struct dpu_symbol_t symbol = {group->base, group->bytes};
-    get_block_t blocks = {model_group_block, group, sizeof(*group)};
-    DPU_ASSERT(dpu_push_sg_xfer_symbol(group->set, DPU_XFER_TO_DPU, symbol, 0, group->bytes,
-                                       &blocks, DPU_SG_XFER_DEFAULT));
-    group->stats.weight_bytes += (uint64_t)group->units * group->bytes;
-}
-
-void upmem_model_group_stats(struct upmem_model_group *group,
-                             struct upmem_resident_stats *stats) {
-    *stats = group->stats;
-}
-
-void upmem_model_group_close(struct upmem_model_group *group) {
-    free(group->zeros);
-    free(group->lengths);
-    free(group->addresses);
-    free(group);
 }

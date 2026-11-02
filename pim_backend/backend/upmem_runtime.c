@@ -1,9 +1,11 @@
 #include "upmem_runtime.h"
 
 #include <dpu_management.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static int g_have = 0;
 static uint32_t g_num_units = 0;
@@ -135,22 +137,143 @@ struct dpu_set_t upmem_runtime_reserve(uint32_t num_units) {
     return g_set;
 }
 
-void upmem_session_open(uint32_t num_units) {
-    if (!num_units || g_session_open || g_have) {
-        fprintf(stderr, "UPMEM session requires exclusive ownership of an unallocated runtime\n");
+// ── Device ABI (pim_device.h) ──────────────────────────────────────────────────
+// unit은 SDK 열거 순서의 DPU 번호다 (DPU_FOREACH index, upmem_model의 physical 번호와 같다).
+
+// symbol 주소 공간의 MRAM 시작 (upmem_artifact.MRAM_BASE)
+#define UPMEM_MRAM_BASE 0x08000000ull
+#define UPMEM_MRAM_BYTES (64ull << 20)
+// dpu_alloc의 sgXferMaxBlocksPerDpu. SG 전송 하나에 DPU마다 담을 수 있는 block 수다.
+#define UPMEM_SG_MAX_BLOCKS 1024
+
+uint32_t pim_device_open(uint32_t first, uint32_t units) {
+    // DPU 집합은 번호를 골라 잡지 않으므로 첫 unit은 0이다.
+    if (first != 0 || !units || g_session_open || g_have) {
+        fprintf(stderr, "UPMEM device open requires first unit 0, units > 0 and an unallocated runtime\n");
         abort();
     }
-    upmem_runtime_reserve(num_units);
+    upmem_runtime_reserve(units);
     g_session_open = 1;
+    return g_num_units;
 }
 
-void upmem_session_close(void) {
+void pim_device_close(void) {
     if (!g_session_open || !g_have) {
-        fprintf(stderr, "UPMEM session close requires an open session\n");
+        fprintf(stderr, "UPMEM device close requires an open device\n");
         abort();
     }
     upmem_free_set();
     g_session_open = 0;
+}
+
+struct upmem_region {
+    uint32_t unit;
+    uint64_t start, bytes;
+};
+
+void *pim_device_region_create(uint32_t unit, uint64_t start, uint64_t bytes, uint64_t alignment,
+                               uint64_t *va, uint64_t *pa, void **host) {
+    // 모든 DPU의 MRAM이 같은 symbol 주소 공간이므로 region은 table 구간 그대로이고 할당하지 않는다.
+    if (!g_session_open || unit >= g_num_units || !bytes || !alignment || start % alignment
+            || start + bytes > UPMEM_MRAM_BYTES) {
+        fprintf(stderr, "UPMEM region [%llu, +%llu) on unit %u is outside the MRAM of an open device\n",
+                (unsigned long long)start, (unsigned long long)bytes, unit);
+        abort();
+    }
+    struct upmem_region *region = malloc(sizeof(*region));
+    if (region == NULL) {
+        fprintf(stderr, "UPMEM region allocation failed\n");
+        abort();
+    }
+    region->unit = unit;
+    region->start = start;
+    region->bytes = bytes;
+    *va = UPMEM_MRAM_BASE + start;
+    *pa = UPMEM_MRAM_BASE + start;
+    *host = NULL;
+    return region;
+}
+
+void pim_device_region_destroy(void *region) {
+    free(region);
+}
+
+void *pim_device_image_create(uint64_t bytes) {
+    void *image = bytes ? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                               -1, 0) : MAP_FAILED;
+    if (image == MAP_FAILED) {
+        fprintf(stderr, "UPMEM host image of %llu bytes failed\n", (unsigned long long)bytes);
+        abort();
+    }
+    return image;
+}
+
+void pim_device_image_destroy(void *image, uint64_t bytes) {
+    munmap(image, bytes);
+}
+
+// SG 전송 하나의 block 표: DPU dpu의 block번째 block은 rows[block]의 그 DPU host 주소다.
+struct upmem_push_blocks {
+    const struct pim_device_row *rows;
+    uint32_t count;
+    uint8_t *zeros;
+};
+
+static bool upmem_push_block(struct sg_block_info *out, uint32_t dpu, uint32_t block, void *args) {
+    const struct upmem_push_blocks *blocks = args;
+    if (block >= blocks->count)
+        return false;
+    const struct pim_device_row *row = &blocks->rows[block];
+    uint8_t *host = row->hosts[dpu];
+    // 이 항목을 쓰지 않는 DPU에도 같은 구간을 보내야 집합 전체를 한 번에 민다. 그 자리는 0이다.
+    out->addr = host ? host + row->start : blocks->zeros;
+    out->length = (uint32_t)row->bytes;
+    return true;
+}
+
+uint64_t pim_device_push(const struct pim_device_row *rows, size_t count) {
+    if (!g_session_open) {
+        fprintf(stderr, "UPMEM push requires an open device\n");
+        abort();
+    }
+    uint64_t sent = 0;
+    size_t first = 0;
+    while (first < count) {
+        // MRAM에서 이어지는 행들을 SG 전송 하나로 보낸다 (DPU마다 block 상한까지).
+        uint64_t base = rows[first].offset + rows[first].start;
+        uint64_t bytes = 0, largest = 0;
+        size_t last = first;
+        while (last < count && last - first < UPMEM_SG_MAX_BLOCKS
+               && rows[last].offset + rows[last].start == base + bytes) {
+            if (!rows[last].bytes || rows[last].bytes > UINT32_MAX || rows[last].hosts == NULL) {
+                fprintf(stderr, "UPMEM push row %zu needs 1 .. 2^32 - 1 bytes and a host column\n", last);
+                abort();
+            }
+            bytes += rows[last].bytes;
+            if (rows[last].bytes > largest)
+                largest = rows[last].bytes;
+            ++last;
+        }
+        if (base + bytes > UPMEM_MRAM_BYTES) {
+            fprintf(stderr, "UPMEM push [%llu, +%llu) exceeds the MRAM\n",
+                    (unsigned long long)base, (unsigned long long)bytes);
+            abort();
+        }
+        uint8_t *zeros = calloc(1, largest);
+        if (zeros == NULL) {
+            fprintf(stderr, "UPMEM push zero block allocation failed\n");
+            abort();
+        }
+        struct upmem_push_blocks blocks = {rows + first, (uint32_t)(last - first), zeros};
+        get_block_t get = {upmem_push_block, &blocks, sizeof(blocks)};
+        struct dpu_symbol_t symbol = {(uint32_t)(UPMEM_MRAM_BASE + base), (uint32_t)bytes};
+        DPU_ASSERT(dpu_push_sg_xfer_symbol(g_set, DPU_XFER_TO_DPU, symbol, 0, bytes, &get,
+                                           DPU_SG_XFER_DEFAULT));
+        free(zeros);
+        sent += (uint64_t)g_num_units * bytes;
+        first = last;
+    }
+    return sent;
 }
 
 uint32_t upmem_session_num_units(void) {

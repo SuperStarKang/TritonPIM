@@ -26,11 +26,11 @@ struct dpu_set_t upmem_acquire(uint32_t num_units, const char *binary_path);
 struct dpu_set_t upmem_runtime_reserve(uint32_t num_units);
 int upmem_runtime_load(const char *binary_path);
 
-// Explicit request ownership; closing frees the set immediately.
-void upmem_session_open(uint32_t num_units);
-void upmem_session_close(void);
+// session이 pim_device_open으로 확보한 집합 (pim_device.h). pim_device_close가 바로 해제한다.
 uint32_t upmem_session_num_units(void);
 struct dpu_set_t upmem_session_devices(void);
+
+#include "pim_device.h"
 
 #include "upmem_resident.h"
 

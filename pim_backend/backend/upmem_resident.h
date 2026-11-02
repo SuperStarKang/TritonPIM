@@ -11,15 +11,14 @@ enum upmem_resident_role {
     UPMEM_RESIDENT_KV = 4
 };
 
+// kernel 호출의 전송 통계. weight와 key/value cache 전송은 PIMSession이 pim_device_push로 센다.
 struct upmem_resident_stats {
-    uint64_t weight_bytes;
     uint64_t activation_bytes;
     uint64_t output_bytes;
     uint64_t metadata_bytes;
     uint64_t launches;
     uint64_t program_loads;
     uint64_t activation_hits;  // Retained in the stats ABI; always zero.
-    uint64_t kv_bytes;         // key/value cache writes (model path)
 };
 
 #endif

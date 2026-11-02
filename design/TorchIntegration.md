@@ -263,7 +263,7 @@ Session은 operand bytes를 device의 `alignment`로 올려 table에 넣고, tab
 | state | slot마다 descriptor chain, PMM (phase 진입 때 올림) | 0 (program은 IRAM) |
 | `alignment` | 256 KiB (`OPERAND_ALIGNMENT`) | 8 B (binding 크기 그대로) |
 | `region_limit` | `1023 × 2 MiB` | MRAM 용량 |
-| region 주소 | FPGA마다 `aimx_model_region_create` | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`_build_program`) |
+| region 주소 (`pim_device_region_create`) | FPGA마다 `pim_malloc` + host shadow | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`_build_program`) |
 
 ### 3.2 slot, group과 대응표
 
@@ -293,8 +293,9 @@ compile (PIMSession._place)
   kernel마다 table 항목(kernel.entries) → device.place (UPMEM: program link, AiMX: 없음)
   table을 region으로 자름 (_chunks), group 순서 → GroupLoader
 
-open (PIMSession._bind)
-  unit·region마다 device.region (UPMEM: 주소만, AiMX: region 할당)
+open (PIMSession.__enter__, _bind)
+  pim_device_open(first_unit, units)   (Device ABI, pim_device.h)
+  unit·region마다 pim_device_region_create (UPMEM: 주소만, AiMX: region 할당)
   kernel마다 device.bind
     UPMEM: native handle (upmem_model_create)
     AiMX : (phase, slot) 첫 layer의 kernel마다 job별 context (aimx_model_create)
@@ -303,11 +304,13 @@ open (PIMSession._bind)
 
 run_model(phase) — phase가 바뀌면 device.load_state(phase), 그 뒤 layer마다
   enter_layer: GroupLoader.enter((phase, group(l)))
-    UPMEM pack: kernel pool에 weight 배치(PACK, DPU 접근 없음) + SG block 표
-          push: 첫 kernel program 적재 → upmem_model_group_push (dpu_push_sg_xfer_symbol 1회)
-    AiMX  pack: FPGA마다 group weight 범위의 host image에 stub이 직접 조립 (upload=2)
-          push: region마다 aimx_model_push
-          groups = 1: pack을 push로 미뤄 region 하나씩 pack → push → 해제 (host에 region 하나만)
+    pack (Session._pack_group → device.pack): weight 항목을 host에 배치하고 memory table host 열을 채움
+      UPMEM: kernel pool에 배치(PACK, DPU 접근 없음), host 열 = DPU마다 pool block (같은 tile은 공유)
+      AiMX : FPGA마다 group weight 범위의 host image에 stub이 직접 조립 (upload=2), host 열 = image 안 자리
+    push (Session._push_group → _push → pim_device_push): group의 weight 항목을 host 열에서 읽어 보냄
+      UPMEM: 이어진 항목을 dpu_push_sg_xfer_symbol 1회로
+      AiMX : FPGA마다 thread, 장치·host 모두 이어진 항목은 copy 1회 (정렬 간격은 보내지 않음)
+    groups = 1이고 weight가 region 여러 개에 걸치면: pack을 push로 미뤄 region 하나씩 pack → push → 해제
   kernel 실행
   exit_layer: AiMX 없음, UPMEM은 그 layer kernel의 host pool 해제
 
@@ -315,7 +318,7 @@ release (측정 경로, §4.1)
   모델만 해제 (GroupLoader 정리 → device.free). 장치는 남고 다시 prepare할 수 있다
 
 close
-  background pack 종료 → device.free (context/handle, region) → device.close
+  background pack 종료 → device.free (context/handle) → pim_device_region_destroy → pim_device_close
 ```
 
 `GroupLoader`는 한 group이 실행되는 동안 실행 순서의 다음 group을 thread에서 pack한다
@@ -330,22 +333,21 @@ AiMX에서 cache kernel의 KEY/VALUE operand offset은 layer마다 다르므로 
 **내용**
 host cache가 원본이다. `PIMSession.write_kv(layer, kind, cache, start, stop)`는 위치 범위를 검사해 Session
 대기열에 넣는다. cache kernel이 다음에 실행되기 직전(`run_kernel`)에 Session이 모든 layer의 대기 위치를
-`device.write_kv`로 host image에 쓰고 `device.push_kv`로 바뀐 byte 구간만 보낸다. 처음 쓸 때 host 배치식을
-생성 코드의 pack과 한 번 대조한다.
+`device.write_kv`로 host 사본에 쓰고, cache 항목마다 바뀐 byte 구간만 그 항목의 host 열에서 읽어 보낸다
+(`_push` → `pim_device_push`). 처음 쓸 때 host 배치식을 생성 코드의 pack과 한 번 대조한다.
 
 **근거**
-- `PIMSession.write_kv`/`run_kernel`, `AiMXDevice`·`UPMEMDevice`의 `write_kv`/`push_kv`/`_check_kv_layout`.
+- `PIMSession.write_kv`/`run_kernel`, `AiMXDevice`·`UPMEMDevice`의 `write_kv`/`_check_kv_layout`.
 - 측정(`measure_kernel`)은 cache를 쓰지 않는다. E는 cache 값과 무관하다.
 
 **예시**
 
 ```text
 공통 host KV  K[h, t, f], V[h, t, f] ── write_kv(t0, t1) ──┬── AiMX : B 패널 배치(pim_model_slot_layout), BF16
-                                                           │         region host shadow에 쓰고 항목·FPGA마다
-                                                           │         바뀐 byte 구간만 aimx_model_push_ranges
+                                                           │         region host shadow에 씀
                                                            └── UPMEM: matvec 행렬 tile 배치(_kv_layout), INT8
-                                                                     DPU별 host image에 쓰고 바뀐 구간마다 모든
-                                                                     DPU에 같은 offset으로 전송 (kv_push_region)
+                                                                     DPU별 host 사본(pim_device_image)에 씀
+                       Session: cache 항목마다 바뀐 byte 구간 → host 열에서 읽어 pim_device_push
 ```
 
 | target | cache operand 조건 |
@@ -487,13 +489,13 @@ Device는 target 고유 동작만 구현한다([AddingTarget.md](AddingTarget.md
 |---|---|---|---|
 | `compile(phases, ...)` | compile | LayerPlan, table, region 분할 | `link`, `alignment`, `place`, `region_limit` |
 | `compile_invocation(kernel, inputs)` | compile | kernel의 native artifact 연결 (lowering 경로) | `link` |
-| `__enter__` | runtime | 장치 확보, region, kernel bind, 첫 phase state | `open`, `region`, `bind`, `load_state` |
+| `__enter__` | runtime | 장치 확보, region, kernel bind, 첫 phase state | `library`(Device ABI), `first_unit`, `bind`, `load_state` |
 | `prepare(phases)` | runtime | 열린 session에서 compile + bind (측정) | 위 둘 |
-| `run_model(phase, ...)` / `enter_layer(plan)` | runtime | phase state, group이 바뀔 때만 업로드, 실행 | `load_state`, `pack`/`push`/`drop`, `exit_layer` |
-| `run_kernel(kernel, ...)` | runtime | cache 대기열 반영, kernel 호출, `kernel_times` | `write_kv`, `push_kv`, `run` |
+| `run_model(phase, ...)` / `enter_layer(plan)` | runtime | phase state, group이 바뀔 때만 업로드, 실행 | `load_state`, `pack`/`drop`, `library`(push), `exit_layer` |
+| `run_kernel(kernel, ...)` | runtime | cache 대기열 반영, kernel 호출, `kernel_times` | `write_kv`, `library`(push), `run` |
 | `write_kv(layer, kind, cache, start, stop)` | runtime | 위치 검사, 대기열 | – |
 | `requirements(plans)`, `memory_table()` | 언제든 | operand별 bytes, table 행과 장치 주소 | `alignment` |
-| `release()` / `close()` | runtime | 모델 해제(장치 유지) / 해제 | `free`, `close` |
+| `release()` / `close()` | runtime | 모델 해제(장치 유지) / 해제 | `free`, `library`(region 해제, close) |
 | `stats(native=True)` | 언제든 | session + device 누적 통계 | `stats` |
 
 ### 5.3 모듈

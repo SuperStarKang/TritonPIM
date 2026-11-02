@@ -1,6 +1,7 @@
 // AiMX-only resource lifetime implementation. No computation is inferred here.
 #include "aimx_runtime.h"
 
+#include <algorithm>
 #include <limits.h>
 #include <map>
 #include <memory>
@@ -243,16 +244,42 @@ extern "C" void aimx_resident_release(aimx_resident_context *context) {
   state.mutex.unlock();
 }
 
-// ── Model-session contexts ───────────────────────────────────────────────────
+// ── Model-session devices (Device ABI, pim_device.h) ─────────────────────────
 // PIMSession owns these. Unlike aimx_resident_acquire there is no per-FPGA plan
 // key, so contexts of different kernels coexist on one FPGA until released.
 
-extern "C" int aimx_model_open() {
+namespace {
+struct ModelRegion {
+  uint32_t unit;
+  int fpga;
+  uint64_t start, bytes, va, pa;
+  void *host;
+};
+// 열린 FPGA 범위와 unit마다 만든 region (table offset 순서). push가 offset으로 region을 찾는다.
+struct ModelDevices {
+  std::mutex mutex;
+  int first = 0;
+  uint32_t units = 0;
+  std::vector<std::vector<ModelRegion *>> regions;
+};
+ModelDevices &modelDevices() {
+  static auto *value = new ModelDevices;
+  return *value;
+}
+} // namespace
+
+extern "C" uint32_t pim_device_open(uint32_t first, uint32_t units) {
   Registry &r = registry();
   checkProcess(r);
+  ModelDevices &devices = modelDevices();
   std::lock_guard<std::mutex> lock(r.mutex);
+  std::lock_guard<std::mutex> device_lock(devices.mutex);
+  aimx_require(devices.units == 0 && units > 0, "AiMX device open requires units and no open device");
   int available = r.devices.empty() ? init_mpim_drv() : totalDevNum;
-  aimx_require(available > 0, "AiMX initialization failed or no FPGA is visible");
+  if (available <= 0 || first > (uint32_t)available || units > (uint32_t)available - first) {
+    fprintf(stderr, "AIMX] FPGAs %u..%u requested, %d visible\n", first, first + units - 1, available);
+    exit(1);
+  }
   for (int fpga = 0; fpga < available; ++fpga) {
     auto &entry = r.devices[fpga];
     if (!entry) {
@@ -260,101 +287,158 @@ extern "C" int aimx_model_open() {
       entry->fpga = fpga;
     }
   }
-  return available;
+  devices.first = (int)first;
+  devices.units = units;
+  devices.regions.assign(units, {});
+  return units;
 }
 
-extern "C" aimx_model_region *aimx_model_region_create(int fpga, int64_t bytes,
-                                                       int64_t alignment) {
+extern "C" void pim_device_close() {
+  // FPGA는 프로세스가 끝날 때까지 열어 둔다 (init_mpim_drv는 한 번만 부른다). 범위만 놓는다.
+  ModelDevices &devices = modelDevices();
+  std::lock_guard<std::mutex> lock(devices.mutex);
+  aimx_require(devices.units != 0, "AiMX device close requires an open device");
+  for (const auto &regions : devices.regions)
+    aimx_require(regions.empty(), "AiMX device close requires every region destroyed");
+  devices.units = 0;
+  devices.regions.clear();
+}
+
+extern "C" void *pim_device_region_create(uint32_t unit, uint64_t start, uint64_t bytes, uint64_t alignment,
+                                          uint64_t *va, uint64_t *pa, void **host) {
   Registry &r = registry();
   checkProcess(r);
-  {
-    std::lock_guard<std::mutex> lock(r.mutex);
-    aimx_require(r.devices.count(fpga) == 1, "memory-table region on an unopened FPGA");
-  }
-  aimx_require(bytes > 0 && bytes <= kMaxAllocationBytes,
+  ModelDevices &devices = modelDevices();
+  std::lock_guard<std::mutex> lock(devices.mutex);
+  aimx_require(unit < devices.units, "memory-table region on a unit outside the open FPGAs");
+  aimx_require(bytes > 0 && bytes <= (uint64_t)kMaxAllocationBytes,
                "a memory-table region must fit one vendor allocation (1023 x 2 MB)");
-  aimx_require(alignment >= 4096 && alignment <= (4096 << 9) && (alignment & (alignment - 1)) == 0,
-               "memory-table region alignment must be a power of two from 4 KB to 2 MB");
-  auto *region = new aimx_model_region;
-  region->fpga = fpga;
+  aimx_require(alignment >= 4096 && alignment <= (4096u << 9) && (alignment & (alignment - 1)) == 0 &&
+                   start % alignment == 0,
+               "memory-table region alignment must be a power of two from 4 KB to 2 MB dividing its start");
+  auto &regions = devices.regions[unit];
+  auto at = std::lower_bound(regions.begin(), regions.end(), start,
+                             [](const ModelRegion *existing, uint64_t value) { return existing->start < value; });
+  aimx_require((at == regions.end() || start + bytes <= (*at)->start) &&
+                   (at == regions.begin() || (*(at - 1))->start + (*(at - 1))->bytes <= start),
+               "memory-table regions of one unit overlap");
+  auto *region = new ModelRegion;
+  region->unit = unit;
+  region->fpga = devices.first + (int)unit;
+  region->start = start;
   region->bytes = bytes;
   // page_align_idx k는 2^k page(4 KB) 정렬이다. 2 MB를 넘는 할당은 hugepage 경계에서 시작한다.
-  region->va = (uint64_t)pim_malloc(bytes, fpga, __builtin_ctzll(alignment) - 12);
+  region->va = (uint64_t)pim_malloc((int64_t)bytes, region->fpga, __builtin_ctzll(alignment) - 12);
   aimx_require(region->va != 0, "memory-table region allocation failed");
-  region->pa = VA2PA(region->va, fpga);
-  aimx_require(region->pa % (uint64_t)alignment == 0, "memory-table region is misaligned");
+  region->pa = VA2PA(region->va, region->fpga);
+  aimx_require(region->pa % alignment == 0, "memory-table region is misaligned");
   // 쓰지 않은 page는 host memory를 쓰지 않는다.
   region->host = mmap(nullptr, (size_t)bytes, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   aimx_require(region->host != MAP_FAILED, "memory-table host shadow allocation failed");
+  regions.insert(at, region);
+  *va = region->va;
+  *pa = region->pa;
+  *host = region->host;
   return region;
 }
 
-extern "C" void aimx_model_region_destroy(aimx_model_region *region) {
+extern "C" void pim_device_region_destroy(void *handle) {
+  auto *region = static_cast<ModelRegion *>(handle);
+  ModelDevices &devices = modelDevices();
+  {
+    std::lock_guard<std::mutex> lock(devices.mutex);
+    aimx_require(region->unit < devices.regions.size(), "destroying a region of a closed device");
+    auto &regions = devices.regions[region->unit];
+    auto at = std::find(regions.begin(), regions.end(), region);
+    aimx_require(at != regions.end(), "destroying an unknown memory-table region");
+    regions.erase(at);
+  }
   munmap(region->host, (size_t)region->bytes);
   pim_free((void *)region->va, region->fpga);
   delete region;
 }
 
-extern "C" void *aimx_host_image_create(int64_t bytes) {
-  aimx_require(bytes > 0, "a pack image needs bytes");
+extern "C" void *pim_device_image_create(uint64_t bytes) {
+  aimx_require(bytes > 0, "a host image needs bytes");
   void *image = mmap(nullptr, (size_t)bytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  aimx_require(image != MAP_FAILED, "pack image allocation failed");
+  aimx_require(image != MAP_FAILED, "host image allocation failed");
   // 2 MB page로 받아 GB 단위 image를 채울 때의 page fault를 줄인다.
-  aimx_require(madvise(image, (size_t)bytes, MADV_HUGEPAGE) == 0, "pack image huge page advice failed");
+  aimx_require(madvise(image, (size_t)bytes, MADV_HUGEPAGE) == 0, "host image huge page advice failed");
   return image;
 }
 
-extern "C" void aimx_host_image_destroy(void *image, int64_t bytes) {
+extern "C" void pim_device_image_destroy(void *image, uint64_t bytes) {
   munmap(image, (size_t)bytes);
 }
 
-extern "C" void aimx_model_push(size_t count, aimx_model_region *const *regions,
-                                void *const *hosts, const int64_t *bytes) {
-  // FPGA마다 thread 하나가 자기 FPGA의 region들을 차례로 보낸다.
-  std::map<int, std::vector<size_t>> byFpga;
-  for (size_t i = 0; i < count; ++i) {
-    aimx_require(bytes[i] > 0 && bytes[i] <= regions[i]->bytes, "push exceeds its region");
-    byFpga[regions[i]->fpga].push_back(i);
+extern "C" uint64_t pim_device_push(const pim_device_row *rows, size_t count) {
+  ModelDevices &devices = modelDevices();
+  // push 중에는 region이 바뀌지 않는다. 목록을 복사해 lock 밖에서 보낸다.
+  int first;
+  std::vector<std::vector<ModelRegion *>> regions;
+  {
+    std::lock_guard<std::mutex> lock(devices.mutex);
+    aimx_require(devices.units != 0, "AiMX push requires an open device");
+    first = devices.first;
+    regions = devices.regions;
   }
+  for (size_t i = 0; i < count; ++i)
+    aimx_require(rows[i].bytes > 0 && rows[i].hosts != nullptr, "AiMX push row needs bytes and a host column");
+  // FPGA마다 thread 하나가 그 unit의 행을 차례로 보낸다. host 주소가 없는 unit은 그 항목을 쓰지 않는다.
+  std::vector<uint64_t> sent(regions.size(), 0);
   std::vector<std::thread> threads;
-  for (const auto &entry : byFpga) {
-    int fpga = entry.first;
-    const std::vector<size_t> &items = entry.second;
-    threads.emplace_back([regions, hosts, bytes, fpga, &items] {
-      for (size_t i : items)
-        aimx_require(aimx_copy_to_pim((void *)regions[i]->va, hosts[i], (size_t)bytes[i], fpga) >= 0,
-                     "weight push failed");
+  for (uint32_t unit = 0; unit < regions.size(); ++unit) {
+    bool used = false;
+    for (size_t i = 0; i < count && !used; ++i)
+      used = rows[i].hosts[unit] != nullptr;
+    if (!used)
+      continue;
+    threads.emplace_back([rows, count, unit, first, &regions, &sent] {
+      const ModelRegion *region = nullptr;
+      // 모아 둔 copy: table offset, host 주소, bytes
+      uint64_t device = 0, bytes = 0;
+      const char *host = nullptr;
+      auto flush = [&] {
+        if (bytes)
+          aimx_require(aimx_copy_to_pim((void *)(region->va + (device - region->start)), host, (size_t)bytes,
+                                        first + (int)unit) >= 0,
+                       "AiMX push failed");
+        sent[unit] += bytes;
+        bytes = 0;
+      };
+      for (size_t i = 0; i < count; ++i) {
+        if (rows[i].hosts[unit] == nullptr)
+          continue;
+        uint64_t offset = rows[i].offset + rows[i].start;
+        const char *source = (const char *)rows[i].hosts[unit] + rows[i].start;
+        // 앞 copy에 device와 host 모두 이어지고 같은 region 안이면 한 번에 보낸다.
+        if (bytes && offset == device + bytes && source == host + bytes &&
+            offset + rows[i].bytes <= region->start + region->bytes) {
+          bytes += rows[i].bytes;
+          continue;
+        }
+        flush();
+        const auto &list = regions[unit];
+        auto at = std::upper_bound(list.begin(), list.end(), offset,
+                                   [](uint64_t value, const ModelRegion *existing) { return value < existing->start; });
+        aimx_require(at != list.begin(), "AiMX push row lies before every region of its unit");
+        region = *(at - 1);
+        aimx_require(offset + rows[i].bytes <= region->start + region->bytes, "AiMX push row crosses its region");
+        device = offset;
+        host = source;
+        bytes = rows[i].bytes;
+      }
+      flush();
     });
   }
   for (auto &thread : threads)
     thread.join();
-}
-
-// region 안 [offset, offset + bytes) 구간을 host shadow 에서 같은 offset 의 device 로 보낸다.
-// key/value cache 쓰기가 shadow 에 새 위치를 조립한 뒤 부른다.
-extern "C" void aimx_model_push_ranges(size_t count, aimx_model_region *const *regions,
-                                       const int64_t *offsets, const int64_t *bytes) {
-  std::map<int, std::vector<size_t>> byFpga;
-  for (size_t i = 0; i < count; ++i) {
-    aimx_require(offsets[i] >= 0 && bytes[i] > 0 && offsets[i] + bytes[i] <= regions[i]->bytes,
-                 "push range exceeds its region");
-    byFpga[regions[i]->fpga].push_back(i);
-  }
-  std::vector<std::thread> threads;
-  for (const auto &entry : byFpga) {
-    int fpga = entry.first;
-    const std::vector<size_t> &items = entry.second;
-    threads.emplace_back([regions, offsets, bytes, fpga, &items] {
-      for (size_t i : items)
-        aimx_require(aimx_copy_to_pim((char *)regions[i]->va + offsets[i],
-                                      (char *)regions[i]->host + offsets[i], (size_t)bytes[i], fpga) >= 0,
-                     "key/value push failed");
-    });
-  }
-  for (auto &thread : threads)
-    thread.join();
+  uint64_t total = 0;
+  for (uint64_t value : sent)
+    total += value;
+  return total;
 }
 
 extern "C" aimx_resident_context *aimx_model_create(int fpga, size_t slots, const uint64_t *va,

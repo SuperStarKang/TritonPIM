@@ -166,31 +166,18 @@ static inline int aimx_model_copy_to_pim(const aimx_model_call *model, uint32_t 
   return 0;
 }
 
-// One memory-table region on one FPGA: a single physically linear pim_malloc and a
-// host shadow of the same size. A buffer's host assembly copy sits in the shadow at
-// the buffer's table offset, so host copies follow the table: buffers that share
-// device memory (the scratch, a shared slot) share their host copy too. The shadow
-// is an anonymous mapping, so only pages a stage writes use host memory.
-struct aimx_model_region {
-  int fpga;
-  uint64_t va, pa;
-  int64_t bytes;
-  void *host;
-};
+// Device ABI (pim_device.h), implemented in aimx_resident_runtime.cpp. Unit u is FPGA
+// first + u. A region is one memory-table range on one FPGA: a single physically linear
+// pim_malloc and a host shadow of the same size. A buffer's host assembly copy sits in
+// the shadow at the buffer's table offset, so host copies follow the table: buffers that
+// share device memory (the scratch, a shared slot) share their host copy too. The shadow
+// is an anonymous mapping, so only pages a stage writes use host memory. Destroy the
+// contexts placed in a region before the region. An image is an anonymous mapping on
+// huge pages. A push sends every row of a unit on that FPGA's thread, one copy per run of
+// rows that continue each other on the device and on the host.
+#include "pim_device.h"
+
 extern "C" {
-// Opens every physical FPGA once and returns how many exist.
-int aimx_model_open();
-// alignment is the region's start alignment in bytes.
-aimx_model_region *aimx_model_region_create(int fpga, int64_t bytes, int64_t alignment);
-// Destroy the contexts placed in a region first.
-void aimx_model_region_destroy(aimx_model_region *region);
-// A pack image: an anonymous mapping on huge pages that is not zero-filled up front;
-// pages a pack call never writes read as zero.
-void *aimx_host_image_create(int64_t bytes);
-void aimx_host_image_destroy(void *image, int64_t bytes);
-// Copy hosts[i] to the start of regions[i] (bytes[i]); one thread per FPGA.
-void aimx_model_push(size_t count, aimx_model_region *const *regions, void *const *hosts,
-                     const int64_t *bytes);
 // Session-owned contexts. Never replaced implicitly; slots are allocated by the
 // kernel stub on first use and stay until destroy. Layers that share a residency
 // slot share the context, so its buffers and descriptor chain are built once.

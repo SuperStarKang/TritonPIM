@@ -499,8 +499,10 @@ resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`se
 ### 8.3 weight 업로드 (`GroupLoader`)
 
 - group에 들어갈 때(`enter_layer`) 그 group의 weight를 올린다. pack 호출(`upload=2`)이 group의
-  weight 범위를 FPGA마다 host image 하나에 조립하고, `aimx_model_push`가 (region, FPGA)마다 한 번
-  전송한다. 다음 group의 pack은 background thread에서 실행과 겹친다(pack은 host만 쓴다).
+  weight 범위를 FPGA마다 host image 하나에 조립하고 weight 항목의 memory table host 열(FPGA마다 image 안
+  자리)을 채운다. Session이 그 항목들을 `pim_device_push`로 보낸다. FPGA마다 thread 하나가 장치와 host에서
+  이어지는 항목을 copy 하나로 묶으며, 항목 사이 정렬 간격은 보내지 않는다. 다음 group의 pack은 background
+  thread에서 실행과 겹친다(pack은 host만 쓴다).
 - group이 하나뿐이면(모든 layer 상주) 실행 전에 region 하나씩 pack → push → 해제한다. host는
   region 하나의 image만 쥔다.
 
@@ -515,7 +517,7 @@ host cache는 layer마다 `[kv_heads, positions, head_dim]`이다. cache kernel�
 | 실행 | cache kernel은 `devices = 1`, batch round 1회여야 한다(`bind`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
 | 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 stage하지 않는다 |
 | 배치 | B 행 r, 열 c는 panel `(r // ur, c // uc)`(row-major), panel 안 `(r % ur, c % uc)`(`_kv_offsets`, `pim_model_slot_layout`) |
-| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. Session이 위치를 대기열에 넣고, 다음 cache kernel 실행 직전 `write_kv`가 region host shadow에 bf16으로 조립한 뒤 `push_kv`가 (항목, FPGA)마다 바뀐 byte 구간 `[최소 offset, 최대 offset]` 하나를 `aimx_model_push_ranges`로 보낸다 |
+| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. Session이 위치를 대기열에 넣고, 다음 cache kernel 실행 직전 `write_kv`가 region host shadow에 bf16으로 조립하고 바뀐 byte 구간 `[최소 offset, 최대 offset]`을 돌려준다. Session이 cache 항목의 host 열(bind 때 채운 FPGA별 shadow 자리)에서 그 구간을 `pim_device_push`로 보낸다 |
 | 대조 | kernel의 첫 쓰기에서 cache 전체를 stub pack(upload 2)으로 조립한 결과와 계산한 배치를 비교한다(`_check_kv_layout`) |
 | 비용 | V(B 행 = 위치)는 새 위치의 행 구간만 보낸다. Kᵀ(B 열 = 위치)는 새 위치가 모든 행에 걸쳐 있어 구간이 그 panel의 거의 전체가 된다 |
 

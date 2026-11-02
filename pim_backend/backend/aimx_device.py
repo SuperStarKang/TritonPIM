@@ -1,20 +1,18 @@
-"""AiMX device of a PIMSession: FPGA regions, kernel contexts and their transfers.
+"""AiMX device of a PIMSession: kernel contexts and their generated stubs.
 
 Each kernel runs one model stub (--aimx-to-model-stub). Instances are batched over
 FPGAs: job = batch slot * devices + device, and every job owns one context on
 one FPGA. Run calls stage activations; weights are staged only by pack calls,
 which write a group's weights into one host image per FPGA laid out like the
-group's weight range. Entering the first layer of a group copies its images with
-one transfer per (region, FPGA) and drops them (keep_packed keeps them, so the
+group's weight range; the host column of each weight entry points every FPGA at the
+entry's place in its image. The session sends the entries with the Device ABI of the
+resident runtime (pim_device.h) and drops the images (keep_packed keeps them, so the
 group is not packed again); the group's layers then run without further uploads.
 While a group runs, a background thread packs the next group: pack calls write host
-memory only, since PIM computation and DMA to the same FPGA cannot overlap. The only
-group of a phase (every layer resident) has nothing to overlap, so it is packed and
-sent one region at a time with the same transfers, and the host holds one region's
-image instead of the group's. Kernels that open the same stub .so share its timing
-globals and call mutex, so a run holds the .so's lock over its call and the read of
-its timing; the time it waits there for a background pack call is counted as
-pack_wait_ms, not as the run.
+memory only, since PIM computation and DMA to the same FPGA cannot overlap. Kernels
+that open the same stub .so share its timing globals and call mutex, so a run holds
+the .so's lock over its call and the read of its timing; the time it waits there for a
+background pack call is counted as pack_wait_ms, not as the run.
 
 A region is one pim_malloc per table range and FPGA (PIMSession._chunks), with a host
 shadow of the same size where a buffer assembles its host copy at its table offset.
@@ -29,9 +27,10 @@ A kernel that reads the key/value cache runs every instance in one round, instan
 alone on FPGA base + i, so its cache window stays at one address. Its cache operand
 is a resident buffer at the layer's KEY/VALUE table entry, never staged by a run.
 write_kv assembles the written positions straight into the region's host shadow, in
-the kernel's group layout (pim_model_slot_layout), and push_kv sends, per entry and
-FPGA, the byte span they cover. The first write of a kernel checks that layout
-against the stub's own pack once.
+the kernel's group layout (pim_model_slot_layout), and returns the byte span they cover;
+the host column of the cache entry points every FPGA of the kernel at the entry in its
+region's shadow. The first write of a kernel checks that layout against the stub's own
+pack once.
 """
 
 import ctypes
@@ -40,7 +39,6 @@ import time
 
 from .compiler import _run_translate
 from .residency import INPUT, OUTPUT, STATE, WEIGHT, token_rows
-from .runtime import Region
 
 # operand 시작 주소 정렬. data buffer는 16 KB 정렬이 필요하고(8 KB면 결과가 틀린다, batch 8 실측),
 # PMM은 256 KB 정렬이 필요하다(AiMXDialect kPMMAlign). 모든 operand를 이 배수로 올리므로
@@ -48,17 +46,6 @@ from .runtime import Region
 OPERAND_ALIGNMENT = 256 * 1024
 # vendor multi_mmap_drv(int size)가 2 GiB에서 overflow하므로 region(pim_malloc) 하나의 상한이다.
 MAX_REGION_BYTES = 1023 * 2 * 1024 * 1024
-
-
-class AiMXModelRegion(ctypes.Structure):
-    # aimx_runtime.h의 aimx_model_region과 같은 배치
-    _fields_ = [
-        ("fpga", ctypes.c_int),
-        ("va", ctypes.c_uint64),
-        ("pa", ctypes.c_uint64),
-        ("bytes", ctypes.c_int64),
-        ("host", ctypes.c_void_p),
-    ]
 
 
 class AiMXModelCall(ctypes.Structure):
@@ -87,20 +74,13 @@ class AiMXDevice:
         self.spec = spec
         self.session = session
         self.base_fpga = spec.runtime_config.base_fpga
+        # unit u는 FPGA base_fpga + u다.
+        self.first_unit = self.base_fpga
         self.library = ctypes.CDLL(_aimx_resident_runtime_path())
         signatures = {
-            "aimx_model_open": ([], ctypes.c_int),
-            "aimx_model_region_create": ([ctypes.c_int, ctypes.c_int64, ctypes.c_int64], ctypes.c_void_p),
-            "aimx_model_region_destroy": ([ctypes.c_void_p], None),
-            "aimx_model_push": ([ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p),
-                                 ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int64)], None),
-            "aimx_model_push_ranges": ([ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p),
-                                        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64)], None),
             "aimx_model_create": ([ctypes.c_int, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
                                    ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_void_p)],
                                   ctypes.c_void_p),
-            "aimx_host_image_create": ([ctypes.c_int64], ctypes.c_void_p),
-            "aimx_host_image_destroy": ([ctypes.c_void_p, ctypes.c_int64], None),
             "aimx_model_destroy": ([ctypes.c_void_p], None),
             "aimx_model_live_bytes": ([ctypes.c_void_p], ctypes.c_int64),
             "aimx_host_cache_clear": ([], None),
@@ -110,15 +90,12 @@ class AiMXDevice:
             function = getattr(self.library, name)
             function.argtypes = arguments
             function.restype = returns
-        self.visible_fpgas = 0
         self.num_units = 0
         # context를 가진 kernel과 그 phase별 목록. slot을 공유하는 다른 layer의 kernel은 없다.
         self.kernels = []
         self.phase_kernels = {}
         # (phase, slot) -> context를 만드는 slot 첫 layer
         self.owners = {}
-        # region handle. free가 context 다음에 해제한다.
-        self.region_handles = []
         # .so 경로 -> Lock. 같은 .so의 호출과 그 호출이 남긴 시간 읽기를 묶어, 그 사이에 background
         # pack 호출이 stub 전역을 지우거나 더하지 못하게 한다.
         self.library_locks = {}
@@ -128,27 +105,11 @@ class AiMXDevice:
         # concat_ms는 요청 경로의 pack 안에서 ConcatenatedWeight(규칙 ②)를 torch.cat으로 만든 시간이다
         # (pack_wall_ms 안). background_concat_ms는 background pack의 같은 시간이다 (요청 경로 밖).
         # pack_wait_ms는 run이 같은 .so를 쓰는 background pack 호출을 기다린 시간이다 (run_wall_ms 밖).
-        self.totals = {"weight_bytes": 0, "invocations": 0, "run_wall_ms": 0.0, "chain_build_ms": 0.0,
-                       "kv_bytes": 0, "kv_layout_check_ms": 0.0, "concat_ms": 0.0,
+        self.totals = {"invocations": 0, "run_wall_ms": 0.0, "chain_build_ms": 0.0,
+                       "kv_layout_check_ms": 0.0, "concat_ms": 0.0,
                        "background_concat_ms": 0.0, "pack_wait_ms": 0.0}
         # "run:mm" 처럼 kernel 이름마다 layer를 합친 호출 수, wall time, native 칸별 시간.
         self.breakdown = {}
-        # (region handle, FPGA, entry offset) -> 다음 push_kv가 보낼 region 안 byte 구간 [first, last)
-        self.kv_spans = {}
-
-    def open(self):
-        if self.visible_fpgas:
-            raise RuntimeError("AiMX device cannot be opened twice")
-        self.visible_fpgas = self.library.aimx_model_open()
-        requested = self.spec.common_profile.num_units
-        if self.base_fpga + requested > self.visible_fpgas:
-            raise ValueError(
-                f"FPGAs {self.base_fpga}..{self.base_fpga + requested - 1} requested, "
-                f"{self.visible_fpgas} visible")
-        self.num_units = requested
-
-    def close(self):
-        """The FPGAs stay open until the process ends; free() has released every context and region."""
 
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs):
         from .driver import _STAGE_NAMES, _build_aimx_model_so
@@ -216,12 +177,6 @@ class AiMXDevice:
     def place(self, kernel):
         """AiMX binds addresses at open, when the regions exist."""
 
-    def region(self, unit, start, bytes):
-        handle = self.library.aimx_model_region_create(self.base_fpga + unit, bytes, self.alignment)
-        self.region_handles.append(handle)
-        region = ctypes.cast(handle, ctypes.POINTER(AiMXModelRegion)).contents
-        return Region(start, bytes, region.va, region.pa, region.host, handle)
-
     def _address(self, entry, fpga, field):
         return self.session.address(entry, fpga - self.base_fpga, field)
 
@@ -244,6 +199,15 @@ class AiMXDevice:
         kernel.offsets = tuple(entry.offset for entry in entries)
         kernel.kv_entry = None if kernel.kv is None else entries[kernel.kv_slot]
         kernel.kv_checked = False
+        if kernel.kv is not None:
+            # cache 항목의 host 열: 이 kernel의 FPGA마다 그 region host shadow 안의 항목 자리
+            import torch
+
+            memory = self.session.memory
+            column = torch.zeros(self.num_units, dtype=torch.int64)
+            for fpga in range(self.base_fpga, self.base_fpga + jobs):
+                column[fpga - self.base_fpga] = self._address(kernel.kv_entry, fpga, "host")
+            memory.hosts[memory.entries[("kv", kernel.kv_entry.layer, kernel.kv_entry.kind)]] = column
         if slot_kernel is kernel:
             kernel.fpgas = (ctypes.c_int * jobs)(*(self.base_fpga + job for job in range(jobs)))
             kernel.contexts = (ctypes.c_void_p * jobs)(*(
@@ -301,34 +265,26 @@ class AiMXDevice:
         kernel.call.upload = upload
         kernel.function(ctypes.byref(kernel.call), *call_arguments)
 
-    def pack(self, key):
-        """Host images of one group's weight range, one per FPGA, for push.
+    def pack(self, key, start, stop):
+        """Host images of the weight table range [start, stop) of one group, one per FPGA, and the
+        host column of its weight entries. A slot's weights never cross a region, so a range
+        that starts at a region start holds every kernel in or out whole.
 
         Pack calls write host memory only, so this may run while other kernels compute.
-        The only group of a phase is packed by push one region at a time instead, so the
-        host holds one region's image, not the group's. Returns (key, [(images {FPGA: image},
-        start, stop)]) or (key, None) for that case.
+        Returns (images {FPGA: image}, bytes) for drop.
         """
-        layout = self.session.memory.phases[key[0]]
-        if layout.groups == 1:
-            return key, None
-        layers = self.session.plans_of_group[key]
-        return key, [self._pack_range(layers, 0, sum(layout.slot_weight_bytes[:len(layers)]))]
+        import torch
 
-    def _pack_range(self, layers, start, stop):
-        """Images of the weight table range [start, stop) of layers, one per FPGA; start is a
-        region start. A slot's weights never cross a region, so a kernel is in or out whole."""
         weight_kernels = []
-        for plan in layers:
+        for plan in self.session.plans_of_group[key]:
             for kernel in plan.kernels:
-                if not any(kernel.weight_mask):
-                    continue
-                entry = next(entry for entry, (kind, _) in zip(kernel.entries, kernel.operands) if kind == WEIGHT)
-                if start <= entry.offset < stop:
-                    weight_kernels.append((kernel, entry))
-        # kernel이 image 안 자기 buffer 자리에 바로 조립한다. 아무도 쓰지 않는 정렬 간격은 0으로 읽힌다.
-        images = {fpga: self.library.aimx_host_image_create(stop - start)
+                for entry, (kind, _) in zip(kernel.entries, kernel.operands):
+                    if kind == WEIGHT and start <= entry.offset < stop:
+                        weight_kernels.append((kernel, entry))
+        # kernel이 image 안 자기 buffer 자리에 바로 조립한다. 아무도 쓰지 않는 정렬 간격은 보내지 않는다.
+        images = {fpga: self.library.pim_device_image_create(stop - start)
                   for fpga in sorted({fpga for kernel, _ in weight_kernels for fpga in kernel.fpgas})}
+        hosts = self.session.memory.hosts
         for kernel, entry in weight_kernels:
             # stub은 weight buffer(VA v)를 host + (v - pack_va)에 쓴다. pack_va를 그 FPGA에서
             # table offset start가 있을 VA로 두면 image 안의 위치가 table offset - start가 된다.
@@ -346,49 +302,18 @@ class AiMXDevice:
                 self.totals["background_concat_ms"] += concat_ms
             with kernel.library_lock:
                 self._call(kernel, matrices, kernel.preparation_output, upload=2)
+            column = torch.zeros(self.num_units, dtype=torch.int64)
+            for fpga in kernel.fpgas:
+                column[fpga - self.base_fpga] = images[fpga] + entry.offset - start
+            hosts[entry] = column
         # 이 thread의 host 조립 buffer를 돌려준다. 다른 thread는 계속 kernel을 실행하고 있을 수 있다.
         self.library.aimx_host_cache_clear_thread()
-        return images, start, stop
-
-    def _push_range(self, images, start, stop):
-        """One transfer per region the range [start, stop) covers, on every FPGA of images."""
-        session = self.session
-        items = [(session.regions[(index, fpga - self.base_fpga)].handle, image + chunk_start - start,
-                  min(chunk_start + size, stop) - chunk_start)
-                 for fpga, image in images.items()
-                 for index, (chunk_start, size) in enumerate(session.chunks) if start <= chunk_start < stop]
-        if not items:
-            return
-        regions, hosts, sizes = zip(*items)
-        self.library.aimx_model_push(
-            len(items), (ctypes.c_void_p * len(items))(*regions),
-            (ctypes.c_void_p * len(items))(*hosts), (ctypes.c_int64 * len(items))(*sizes))
-        self.totals["weight_bytes"] += sum(sizes)
-
-    def _destroy_range(self, images, start, stop):
-        for image in images.values():
-            self.library.aimx_host_image_destroy(image, stop - start)
-
-    def push(self, packed):
-        key, pieces = packed
-        if pieces is not None:
-            for piece in pieces:
-                self._push_range(*piece)
-            return
-        # 유일한 group: region마다 pack → push → 해제. 전송 수는 group을 한 번에 pack할 때와 같다.
-        layers = self.session.plans_of_group[key]
-        weight_bytes = sum(self.session.memory.phases[key[0]].slot_weight_bytes[:len(layers)])
-        for chunk_start, size in self.session.chunks:
-            if chunk_start >= weight_bytes:
-                continue
-            piece = self._pack_range(layers, chunk_start, min(chunk_start + size, weight_bytes))
-            self._push_range(*piece)
-            self._destroy_range(*piece)
+        return images, stop - start
 
     def drop(self, packed):
-        _, pieces = packed
-        for piece in pieces or ():
-            self._destroy_range(*piece)
+        images, bytes = packed
+        for image in images.values():
+            self.library.pim_device_image_destroy(image, bytes)
 
     def _kv_offsets(self, kernel, positions, features):
         """Element offsets in the cache slot, [len(positions), len(features)].
@@ -427,7 +352,7 @@ class AiMXDevice:
         positions = torch.arange(cache.shape[1])
         offsets = self._kv_offsets(
             kernel, positions, torch.arange(kernel.kv_windows[0][1] - kernel.kv_windows[0][0])).flatten()
-        images = [self.library.aimx_host_image_create(entry.bytes) for _ in kernel.fpgas]
+        images = [self.library.pim_device_image_create(entry.bytes) for _ in kernel.fpgas]
         # pack은 VA v의 buffer를 image + (v - pack_va)에 쓴다. cache slot이 image 처음에 온다.
         kernel.pack_hosts = (ctypes.c_void_p * len(images))(*images)
         kernel.pack_vas = (ctypes.c_uint64 * len(images))(
@@ -446,13 +371,14 @@ class AiMXDevice:
             expected = torch.zeros(entry.bytes // 2, dtype=torch.int16)
             expected[offsets] = self._kv_values(kernel, cache, positions, instance).flatten()
             equal = torch.equal(self._int16_view(image, entry.bytes), expected)
-            self.library.aimx_host_image_destroy(image, entry.bytes)
+            self.library.pim_device_image_destroy(image, entry.bytes)
             if not equal:
                 raise ValueError(f"{kernel.name}: the computed cache placement differs from the stub's pack")
         self.totals["kv_layout_check_ms"] += (time.perf_counter_ns() - start) / 1e6
 
     def write_kv(self, kernel, cache, start, stop):
-        """Write positions [start, stop) into the region host shadows and note their byte spans."""
+        """Write positions [start, stop) into the region host shadows; returns the byte span they
+        cover in the cache entry."""
         import torch
 
         if kernel.kv[0] != 1 or kernel.slot_layouts[kernel.kv_slot][6]:
@@ -470,20 +396,9 @@ class AiMXDevice:
             base = entry.offset - region.start
             self._int16_view(region.host + base, entry.bytes)[offsets] = (
                 self._kv_values(kernel, cache, positions, instance).flatten())
-            first, last = base + 2 * offsets.min().item(), base + 2 * (offsets.max().item() + 1)
-            previous = self.kv_spans.get((region.handle, fpga, entry.offset), (first, last))
-            self.kv_spans[(region.handle, fpga, entry.offset)] = (min(previous[0], first), max(previous[1], last))
-
-    def push_kv(self):
-        """Send each entry's changed byte span on every FPGA."""
-        spans = self.kv_spans
-        regions = [handle for handle, _, _ in spans]
-        self.library.aimx_model_push_ranges(
-            len(regions), (ctypes.c_void_p * len(regions))(*regions),
-            (ctypes.c_int64 * len(regions))(*(first for first, _ in spans.values())),
-            (ctypes.c_int64 * len(regions))(*(last - first for first, last in spans.values())))
-        self.totals["kv_bytes"] += sum(last - first for first, last in spans.values())
-        self.kv_spans = {}
+        memory = self.session.memory
+        return [(memory.entries[("kv", entry.layer, entry.kind)],
+                 2 * offsets.min().item(), 2 * (offsets.max().item() + 1))]
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()
@@ -520,17 +435,12 @@ class AiMXDevice:
         self.kernels.clear()
         self.phase_kernels.clear()
         self.owners.clear()
-        # context가 region 안의 buffer를 가리키므로 context를 먼저 해제한다.
-        for handle in self.region_handles:
-            self.library.aimx_model_region_destroy(handle)
-        self.region_handles.clear()
-        self.kv_spans = {}
         self.breakdown = {}
         # kernel 호출이 남긴 host 조립 buffer를 돌려준다. 측정 후보마다 새 DSO가 올라와도 쌓이지 않는다.
         self.library.aimx_host_cache_clear()
 
     def stats(self, native=True):
-        totals = {"visible_fpgas": self.visible_fpgas, "units": self.num_units, **self.totals,
+        totals = {"units": self.num_units, **self.totals,
                   "breakdown": {key: dict(record) for key, record in self.breakdown.items()}}
         if native:
             totals["live_bytes"] = sum(self.library.aimx_model_live_bytes(context)

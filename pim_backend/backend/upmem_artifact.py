@@ -30,9 +30,9 @@ class Binding:
 
 
 class TransferStats(ctypes.Structure):
+    # upmem_resident.h upmem_resident_stats. weight와 cache 전송은 PIMSession이 센다.
     _fields_ = [(name, ctypes.c_uint64) for name in (
-        "weight_bytes", "activation_bytes", "output_bytes", "metadata_bytes",
-        "launches", "program_loads", "activation_hits", "kv_bytes")]
+        "activation_bytes", "output_bytes", "metadata_bytes", "launches", "program_loads", "activation_hits")]
 
 
 def _artifact_bindings(target_ir, arguments, physical_inputs, weight_mask, units, kv_operand):

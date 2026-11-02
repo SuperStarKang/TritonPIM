@@ -43,22 +43,6 @@ struct upmem_model_kernel {
     struct upmem_resident_stats stats;
 };
 
-// 한 layer group의 weight를 MRAM 연속 영역 [base, base + bytes)로 한 번에 보내는 block 표.
-// block은 MRAM 주소 순서이고, DPU마다 kernel pool의 배치된 weight 또는 zeros를 가리킨다.
-struct upmem_model_group {
-    struct dpu_set_t set;
-    uint32_t units;
-    uint32_t capacity;
-    uint32_t blocks;
-    uint32_t base;
-    uint32_t bytes;
-    uint32_t zero_bytes;
-    void **addresses;   // [units * capacity]
-    uint32_t *lengths;  // [capacity], 모든 DPU에서 같다
-    void *zeros;
-    struct upmem_resident_stats stats;
-};
-
 struct upmem_model_kernel *upmem_model_create(
     uint32_t instances, uint32_t batch_size, const uint32_t *partitions,
     const uint32_t *device_mapping, const uint32_t *roles,
@@ -70,11 +54,11 @@ void upmem_model_arguments(struct upmem_model_kernel *kernel, void **arguments,
 int upmem_model_wants(struct upmem_model_kernel *kernel, uint32_t binding, uint32_t job);
 void upmem_model_kv_select(struct upmem_model_kernel *kernel, const uint32_t *jobs, uint32_t count);
 void upmem_model_kv_gather(struct upmem_model_kernel *kernel, uint32_t binding, uint8_t *images);
-void upmem_model_kv_push_region(struct upmem_model_kernel *kernel, uint32_t address,
-                                const uint8_t *images, uint32_t length, uint32_t stride);
 void upmem_model_transfer(struct upmem_model_kernel *kernel, uint32_t binding,
                           int output);
 void upmem_model_metadata(struct upmem_model_kernel *kernel, const char *symbol);
+// memory table host 열: DPU마다 binding의 host 주소 (job이 없는 DPU는 NULL). PACK 뒤에 읽는다.
+void upmem_model_unit_hosts(struct upmem_model_kernel *kernel, uint32_t binding, void **hosts);
 void upmem_model_launch(struct upmem_model_kernel *kernel);
 void upmem_model_stats(struct upmem_model_kernel *kernel,
                        struct upmem_resident_stats *stats);
@@ -82,12 +66,6 @@ void upmem_model_mapping(struct upmem_model_kernel *kernel, uint32_t *mapping);
 void upmem_model_pools_acquire(struct upmem_model_kernel *kernel);
 void upmem_model_pools_release(struct upmem_model_kernel *kernel);
 void upmem_model_close(struct upmem_model_kernel *kernel);
-struct upmem_model_group *upmem_model_group_create(uint32_t capacity, uint32_t zero_bytes);
-void upmem_model_group_add(struct upmem_model_group *group, struct upmem_model_kernel *kernel);
-void upmem_model_group_push(struct upmem_model_group *group);
-void upmem_model_group_stats(struct upmem_model_group *group,
-                             struct upmem_resident_stats *stats);
-void upmem_model_group_close(struct upmem_model_group *group);
 
 #ifdef __cplusplus
 }

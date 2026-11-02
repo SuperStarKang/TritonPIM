@@ -77,7 +77,7 @@ def _build_upmem_runtime() -> str:
     backend_dir = os.path.dirname(os.path.abspath(__file__))
     rt_c = os.path.join(backend_dir, "upmem_runtime.c")
     runtime_sources = ("upmem_runtime.c", "upmem_runtime.h", "upmem_resident.h",
-                       "upmem_model.c", "upmem_model.h")
+                       "upmem_model.c", "upmem_model.h", "pim_device.h")
     key = hashlib.sha256(("upmem_runtime|" + "".join(
         Path(backend_dir, name).read_text() for name in runtime_sources
     )).encode("utf-8")).hexdigest()
@@ -171,7 +171,8 @@ def _build_aimx_resident_runtime(includes, library: str) -> str:
     # header statics. This is build plumbing only; the user controls execution.
     backend_dir = os.path.dirname(os.path.abspath(__file__))
     source = os.path.join(backend_dir, "aimx_resident_runtime.cpp")
-    runtime_h = Path(os.path.join(backend_dir, "aimx_runtime.h")).read_text()
+    runtime_h = (Path(os.path.join(backend_dir, "aimx_runtime.h")).read_text()
+                 + Path(os.path.join(backend_dir, "pim_device.h")).read_text())
     # Rebuilding the vendor library must invalidate cached unresolved/old DSOs.
     key = hashlib.sha256((
         "aimx-resident-v2|" + Path(source).read_text() + runtime_h
@@ -269,7 +270,8 @@ def _build_aimx_model_so(model_src: str, descriptors: str) -> str:
     library = os.path.realpath(os.path.join(includes[1], "..", "lib", "libpim.so"))
     resident_runtime = _build_aimx_resident_runtime(includes, library)
     backend_dir = os.path.dirname(os.path.abspath(__file__))
-    runtime_h = Path(os.path.join(backend_dir, "aimx_runtime.h")).read_text()
+    runtime_h = (Path(os.path.join(backend_dir, "aimx_runtime.h")).read_text()
+                 + Path(os.path.join(backend_dir, "pim_device.h")).read_text())
     key = hashlib.sha256(
         ("aimx-model|" + model_src + descriptors + "|" + "|".join(includes) + "|"
          + runtime_h + f"|resident={resident_runtime}").encode("utf-8")).hexdigest()

@@ -1,13 +1,18 @@
-"""UPMEM device of a PIMSession: the DPU set, kernel programs and MRAM transfers.
+"""UPMEM device of a PIMSession: kernel programs and their generated host code.
 
 Compile time (link, place) builds the model host of every kernel and links its DPU
-program at the MRAM addresses of the memory table without the DPUs. open() allocates
-the DPU set and bind() creates the native kernel handles on it. Every DPU has the same
-MRAM layout, so a region is the table range itself at MRAM_BASE + offset and needs no
-allocation. Programs live in IRAM, so the MRAM table holds no state.
+program at the MRAM addresses of the memory table without the DPUs. The session opens
+the DPU set and its regions through the Device ABI of libupmem_runtime.so (pim_device.h);
+bind() creates the native kernel handles on it. Every DPU has the same MRAM layout, so a
+region is the table range itself at MRAM_BASE + offset and needs no allocation. Programs
+live in IRAM, so the MRAM table holds no state.
+
+pack lays a group's weights out in the kernels' host pools; the host column of a weight
+entry points every DPU at its pool block, so DPUs that hold the same weights share one
+block. The key/value cache has one host copy of the range [kv_base, capacity) per DPU;
+the host column of a cache entry points every DPU into its copy.
 """
 
-from contextlib import ExitStack
 import ctypes
 import hashlib
 from pathlib import Path
@@ -19,7 +24,6 @@ from triton.runtime.cache import get_cache_manager
 
 from .compiler import _run_translate
 from .residency import INPUT as INPUT_KIND, OUTPUT as OUTPUT_KIND, WEIGHT as WEIGHT_KIND, token_rows
-from .runtime import Region, resident_lock
 from .upmem_artifact import (
     INPUT, KV, MRAM_BASE, OUTPUT, WEIGHT, TransferStats, _artifact_bindings, _build_program, _staging_layout,
 )
@@ -71,6 +75,8 @@ def _positions_on_rows(kernel):
 class UPMEMDevice:
     # MRAM symbol은 8 bytes 배수다 (upmem_artifact). region 하나가 MRAM 전체를 덮을 수 있다.
     alignment = 8
+    # DPU 집합은 번호를 골라 잡지 않는다.
+    first_unit = 0
 
     def __init__(self, spec, session):
         from .driver import _build_upmem_runtime
@@ -85,9 +91,6 @@ class UPMEMDevice:
         uint = ctypes.c_uint32
         uints = ctypes.POINTER(uint)
         signatures = {
-            "upmem_session_open": ([uint], None),
-            "upmem_session_close": ([], None),
-            "upmem_session_num_units": ([], uint),
             "upmem_runtime_load": ([ctypes.c_char_p], ctypes.c_int),
             "upmem_model_create": ([uint, uint, uints, uints, uints, uints, uints,
                                     ctypes.POINTER(ctypes.c_uint64), uint, uint, uint], pointer),
@@ -97,55 +100,28 @@ class UPMEMDevice:
             "upmem_model_close": ([pointer], None),
             "upmem_model_pools_acquire": ([pointer], None),
             "upmem_model_pools_release": ([pointer], None),
-            "upmem_model_group_create": ([uint, uint], pointer),
-            "upmem_model_group_add": ([pointer, pointer], None),
-            "upmem_model_group_push": ([pointer], None),
-            "upmem_model_group_stats": ([pointer, ctypes.POINTER(TransferStats)], None),
-            "upmem_model_group_close": ([pointer], None),
+            "upmem_model_unit_hosts": ([pointer, uint, pointer], None),
             "upmem_model_kv_select": ([pointer, uints, uint], None),
             "upmem_model_kv_gather": ([pointer, uint, pointer], None),
-            "upmem_model_kv_push_region": ([pointer, uint, pointer, uint, uint], None),
         }
         for name, (arguments, returns) in signatures.items():
             function = getattr(self.library, name)
             function.argtypes = arguments
             function.restype = returns
         self.num_units = 0
-        self.cleanup = None
         # handle을 가진 kernel
         self.kernels = []
-        # 해제한 kernel handle과 group 표의 native 전송 통계 (release한 모델까지 합친다)
+        # 해제한 kernel handle의 native 전송 통계 (release한 모델까지 합친다)
         self.closed = {name: 0 for name, _ in TransferStats._fields_}
         # program_load_ms는 kernel 실행 전 IRAM program 적재 시간, invoke_ms는 host pool 준비부터
         # 입력 전송·실행·출력 회수까지 native 호출 시간이다. kv_layout_check_ms는 host 배치식을 생성
         # pack과 한 번 대조한 시간이다.
-        self.totals = {"resource_opens": 0, "resource_closes": 0, "program_loads": 0, "device_compiles": 0,
-                       "weight_pushes": 0, "program_load_ms": 0.0, "invoke_ms": 0.0, "kv_layout_check_ms": 0.0}
-        # [DPU, kv_bytes] int8: DPU마다 MRAM [kv_base, capacity)에 있어야 할 bytes. 처음 쓸 때 만든다.
-        self.kv_image = None
-        # 다음 push_kv가 보낼 image 안 byte 구간 [first, last)과 전송에 쓸 kernel handle
-        self.kv_spans = []
-        self.kv_handle = None
-
-    def open(self):
-        if self.cleanup is not None or self.totals["resource_opens"]:
-            raise RuntimeError("UPMEM device cannot be opened twice")
-        with ExitStack() as cleanup:
-            cleanup.enter_context(resident_lock)
-            self.library.upmem_session_open(self.spec.common_profile.num_units)
-            self.num_units = self.library.upmem_session_num_units()
-            self.totals["resource_opens"] += 1
-            cleanup.callback(self._release_resources)
-            self.cleanup = cleanup.pop_all()
-
-    def _release_resources(self):
-        self.library.upmem_session_close()
-        self.totals["resource_closes"] += 1
-
-    def close(self):
-        if self.cleanup is not None:
-            self.cleanup.close()
-            self.cleanup = None
+        self.totals = {"program_loads": 0, "device_compiles": 0, "program_load_ms": 0.0, "invoke_ms": 0.0,
+                       "kv_layout_check_ms": 0.0}
+        # key/value cache의 host 사본: DPU마다 MRAM [kv_base, capacity)에 있어야 할 bytes를 잇달아 둔
+        # pim_device_image와 그 [DPU, kv_bytes] int8 view. 처음 쓸 때 만든다.
+        self.kv_shadow = None
+        self.kv_view = None
 
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs):
         config = kernel.config
@@ -177,9 +153,6 @@ class UPMEMDevice:
                             for binding, entry in zip(kernel.bindings, kernel.entries)}
         kernel.program = _build_program(kernel.bundle, kernel.addresses, stats=self.totals)
 
-    def region(self, unit, start, bytes):
-        return Region(start, bytes, MRAM_BASE + start, MRAM_BASE + start)
-
     def bind(self, plan, kernel):
         import torch
 
@@ -197,6 +170,10 @@ class UPMEMDevice:
             (uint * 3)(*(binding.size for binding in kernel.bindings)),
             pool_bytes, pool_count, metadata_bytes, len(kernel.scalar_arguments),
         )
+        # 처음 묶는 kernel의 program을 적재해 둔다. 전송은 늘 program이 적재된 DPU에 한다
+        # (이전에는 group 전송 직전에 그 group 첫 kernel의 program을 적재했다).
+        if not self.kernels:
+            self._load_program(kernel)
         self.kernels.append(kernel)
         kernel.arguments = (ctypes.c_void_p * (kernel.instance_count * len(kernel.scalar_arguments)))()
         kernel.physical_mapping = (uint * self.num_units)()
@@ -210,44 +187,35 @@ class UPMEMDevice:
     def load_state(self, phase):
         """UPMEM keeps no state in MRAM; run() loads each kernel's program."""
 
-    def pack(self, key):
-        """Lay the group's weights out in the kernel pools and build its block table.
+    def pack(self, key, start, stop):
+        """Lay the weights of the group's kernels in the table range [start, stop) out in their pools
+        and fill the host column of their weight entries.
 
         PACK calls only fill host pools (no DPU access), so this may run while DPUs compute.
-        The table covers the group's weights, which are contiguous in MRAM.
+        Returns the kernels whose pools hold the layout, for drop.
         """
-        plans = self.session.plans_of_group[key]
-        kernels = [kernel for plan in plans for kernel in plan.kernels if any(kernel.weight_mask)]
-        if not kernels:
-            return None
-        sizes = [binding.size for kernel in kernels for binding in kernel.bindings
-                 if binding.role == WEIGHT]
-        table = self.library.upmem_model_group_create(len(sizes), max(sizes))
-        for kernel in kernels:
-            self.library.upmem_model_pools_acquire(kernel.handle)
-            self._invoke(kernel, kernel.preparation_matrices, kernel.preparation_output,
-                         upload_weights=PACK)
-            self.library.upmem_model_group_add(table, kernel.handle)
-        return table, kernels, plans[0].kernels[0]
+        import torch
 
-    def push(self, packed):
-        if packed is None:
-            return
-        table, _, first = packed
-        self._load_program(first)
-        self.library.upmem_model_group_push(table)
-        self.totals["weight_pushes"] += 1
+        hosts = self.session.memory.hosts
+        kernels = []
+        for plan in self.session.plans_of_group[key]:
+            for kernel in plan.kernels:
+                weights = [(index, entry) for index, (binding, entry) in enumerate(zip(kernel.bindings, kernel.entries))
+                           if binding.role == WEIGHT and start <= entry.offset < stop]
+                if not weights:
+                    continue
+                self.library.upmem_model_pools_acquire(kernel.handle)
+                self._invoke(kernel, kernel.preparation_matrices, kernel.preparation_output,
+                             upload_weights=PACK)
+                for index, entry in weights:
+                    column = torch.zeros(self.num_units, dtype=torch.int64)
+                    self.library.upmem_model_unit_hosts(kernel.handle, index, column.data_ptr())
+                    hosts[entry] = column
+                kernels.append(kernel)
+        return kernels
 
     def drop(self, packed):
-        if packed is None:
-            return
-        table, kernels, _ = packed
-        stats = TransferStats()
-        self.library.upmem_model_group_stats(table, ctypes.byref(stats))
-        for name in self.closed:
-            self.closed[name] += getattr(stats, name)
-        self.library.upmem_model_group_close(table)
-        for kernel in kernels:
+        for kernel in packed:
             self.library.upmem_model_pools_release(kernel.handle)
 
     def _load_program(self, kernel):
@@ -352,42 +320,43 @@ class UPMEMDevice:
             raise ValueError(f"{kernel.name}: the host cache layout differs from the generated pack")
         self.totals["kv_layout_check_ms"] += (time.perf_counter_ns() - start) / 1e6
 
+    def _kv_shadow(self):
+        """[DPU, kv_bytes] int8 view of the cache's host copy; the first call creates it and points
+        the host column of every cache entry into it."""
+        import torch
+
+        if self.kv_view is None:
+            memory = self.session.memory
+            size = self.num_units * memory.kv_bytes
+            self.kv_shadow = self.library.pim_device_image_create(size)
+            self.kv_view = torch.frombuffer((ctypes.c_int8 * size).from_address(self.kv_shadow),
+                                            dtype=torch.int8).view(self.num_units, memory.kv_bytes)
+            rows = torch.arange(self.num_units, dtype=torch.int64) * memory.kv_bytes + self.kv_shadow
+            for key, entry in memory.entries.items():
+                if key[0] == "kv":
+                    memory.hosts[entry] = rows + (entry.offset - memory.kv_base)
+        return self.kv_view
+
     def write_kv(self, kernel, cache, start, stop):
-        """Write positions [start, stop) into the host image of the cache and note their byte span."""
+        """Write positions [start, stop) into the cache's host copy; returns the written byte span
+        of the cache entry."""
         import torch
 
         memory = self.session.memory
-        if self.kv_image is None:
-            self.kv_image = torch.zeros((self.num_units, memory.kv_bytes), dtype=torch.int8)
+        view = self._kv_shadow()
         if not kernel.kv_checked:
             self._check_kv_layout(kernel, cache)
             kernel.kv_checked = True
-        binding, = [binding for binding in kernel.bindings if binding.role == KV]
-        # 이 kernel의 cache slot이 image 안에서 시작하는 byte
-        base = kernel.addresses[binding.symbol] - MRAM_BASE - memory.kv_base
+        operand = next(entry for binding, entry in zip(kernel.bindings, kernel.entries) if binding.role == KV)
+        entry = memory.entries[("kv", operand.layer, operand.kind)]
+        # 이 kernel의 cache slot이 host 사본 안에서 시작하는 byte
+        base = entry.offset - memory.kv_base
         slot_bytes = self._kv_bytes(kernel, start, stop)
         images = self._kv_images(kernel, cache, slot_bytes)
         # job이 없는 DPU(mapping = UINT32_MAX)는 이 kernel의 cache를 읽지 않으므로 그 행은 그대로 둔다
         units = torch.nonzero(kernel.kv_jobs < len(images)).flatten()
-        self.kv_image[units[:, None], base + slot_bytes] = images[kernel.kv_jobs[units]]
-        self.kv_spans.append((base + slot_bytes.min().item(), base + slot_bytes.max().item() + 1))
-        self.kv_handle = kernel.handle
-
-    def push_kv(self):
-        """Send the written byte spans of the cache image, each to every DPU at the same MRAM offset."""
-        memory = self.session.memory
-        merged = []
-        # 겹치거나 맞닿은 구간은 한 번에 보낸다.
-        for first, last in sorted(self.kv_spans):
-            if merged and first <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], last))
-            else:
-                merged.append((first, last))
-        for first, last in merged:
-            self.library.upmem_model_kv_push_region(
-                self.kv_handle, MRAM_BASE + memory.kv_base + first, self.kv_image.data_ptr() + first,
-                last - first, memory.kv_bytes)
-        self.kv_spans = []
+        view[units[:, None], base + slot_bytes] = images[kernel.kv_jobs[units]]
+        return [(entry, slot_bytes.min().item(), slot_bytes.max().item() + 1)]
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()
@@ -422,9 +391,10 @@ class UPMEMDevice:
         for kernel in self.kernels:
             self.library.upmem_model_close(kernel.handle)
         self.kernels.clear()
-        self.kv_image = None
-        self.kv_spans = []
-        self.kv_handle = None
+        if self.kv_shadow is not None:
+            self.kv_view = None
+            self.library.pim_device_image_destroy(self.kv_shadow, self.num_units * self.session.memory.kv_bytes)
+            self.kv_shadow = None
 
     def stats(self, native=True):
         # program_loads는 native 계수가 아니라 Python 계수(실제로 적재한 횟수)를 쓴다.

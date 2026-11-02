@@ -158,23 +158,31 @@ Target runtime option만 `PIMOptions`와 `<Target>RuntimeConfig`에 추가한다
 `PIMSession` 모델 경로를 쓰려면 `pim_backend/backend/<target>_device.py`에 Device class를 두고
 `pim_backend/backend/runtime.py`의 `DEVICES`에 `{target: (module, class)}`로 등록한다. 등록이 없으면
 `create_device`가 `NotImplementedError`를 낸다. 모델 소유와 실행 순서(memory table, region 분할, layer group,
-phase state, key/value cache 대기열, 통계)는 `PIMSession`이 맡고, Device는 `runtime.Device` 계약의 target 고유
+phase state, key/value cache 대기열, 전송, 통계)는 `PIMSession`이 맡고, Device는 `runtime.Device` 계약의 target 고유
 부분만 구현한다.
 
-| 멤버 | 시점 | 역할 |
+target의 native runtime은 Device ABI([pim_device.h](../pim_backend/backend/pim_device.h))의 함수 7개를 같은 이름으로
+구현한다. Session이 `device.library`로 직접 부른다.
+
+| Device ABI 함수 | 시점 | 역할 |
 |---|---|---|
-| `alignment`, `region_limit` | compile time | operand bytes를 올릴 배수, region 하나의 bytes 상한 |
-| `open()`, `close()`, `num_units` | session 진입 / 종료 | unit 할당·해제 |
+| `pim_device_open(first, units)` / `pim_device_close()` | session 진입 / 종료 | unit 할당·해제 (unit u = 장치 first + u) |
+| `pim_device_region_create(unit, start, bytes, alignment, &va, &pa, &host)` / `_destroy` | session 진입 / 해제 | table 범위 하나의 장치 메모리와 host shadow |
+| `pim_device_image_create(bytes)` / `_destroy` | pack, cache 첫 쓰기 | host 배치 buffer |
+| `pim_device_push(rows, count)` | group 진입, cache flush | memory table 항목을 host 열(unit별 host 주소)에서 읽어 전송, 보낸 bytes 반환 |
+
+| Device 멤버 | 시점 | 역할 |
+|---|---|---|
+| `alignment`, `region_limit`, `first_unit`, `library` | compile time | operand bytes를 올릴 배수, region 하나의 bytes 상한, unit 0의 장치 번호, Device ABI를 구현한 native runtime |
 | `link(kernel, bundle, entry, launcher, arguments, physical_inputs)` | kernel compile | 생성 코드 적재, `kernel.operands`(종류, bytes) 설정 |
 | `place(kernel)` | compile time | `kernel.entries`로 open 전에 정할 것 (UPMEM: program link) |
-| `region(unit, start, bytes)` | session 진입 | table 범위 하나의 장치 메모리 (`Region`: va, pa, host, handle) |
 | `bind(plan, kernel)` | session 진입 | table 주소에 kernel handle/context 생성 |
 | `load_state(phase)` | phase 진입 | phase의 kernel이 장치에 두는 state (AiMX descriptor chain) |
-| `pack(key)`, `push(packed)`, `drop(packed)` | layer group 진입 | group weight의 host 배치, 업로드, 해제 (`GroupLoader` callback) |
-| `write_kv(kernel, cache, start, stop)`, `push_kv()` | cache kernel 실행 직전 | 대기 위치를 host image에 쓰고 바뀐 구간 전송 |
+| `pack(key, start, stop)`, `drop(packed)` | layer group 진입 | table 범위 안 group weight의 host 배치와 host 열 채우기, 해제 |
+| `write_kv(kernel, cache, start, stop)` | cache kernel 실행 직전 | 대기 위치를 cache의 host 사본에 쓰고 (cache 항목, first, last) 구간 반환 |
 | `run(kernel, matrices, output)` | 실행 | kernel 호출 하나, 시간(ms) dict 반환 |
 | `exit_layer(plan)` | layer 끝 | layer 뒤 해제 (UPMEM host pool) |
-| `free()` | release / close | bind한 kernel과 region 해제, unit 유지 |
+| `free()` | release / close | bind한 kernel 해제, unit 유지 |
 | `stats(native)` | 언제든 | device 통계. `native=False`는 Python 계수만 |
 
 `PIMKernel`은 compile 때 `session.compile_invocation(kernel, physical_inputs)` 안에서 Triton kernel을 실행한다.

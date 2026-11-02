@@ -29,9 +29,14 @@ and output scratch. The weights of one
 group are therefore one contiguous range, so a group upload is one transfer per
 unit. Every kernel uses the scratch from its start, so each scratch part is as
 large as its largest kernel.
+
+The table also has a host column (MemoryTable.hosts): for an entry whose bytes are on the
+host, the address of those bytes on every unit. Units that receive the same bytes share
+one address. A transfer is a run of entries (or part of one) read with their host column
+(PIMSession._push, pim_device.h).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 WEIGHT = "weight"
@@ -163,6 +168,10 @@ class MemoryTable:
     entries: dict
     # True면 모든 layer가 slot 하나를 나눠 쓰고 layer에 들어갈 때마다 weight를 올린다 (상주 없음).
     shared_slot: bool = False
+    # host 열: MemoryEntry -> unit별 host 주소 (int64 tensor [units], 0이면 그 unit은 항목을 쓰지 않는다).
+    # 위 열들은 compile 때 정해지고, 이 열만 실행 중에 채운다. weight는 pack이 채우고 전송 뒤 비우며,
+    # key/value cache와 state는 host 사본이 있는 동안 남는다. 장치로 보내는 내용은 이 열이 가리킨다.
+    hosts: dict = field(default_factory=dict)
 
 
 def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot):

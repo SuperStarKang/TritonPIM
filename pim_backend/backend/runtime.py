@@ -4,9 +4,11 @@ PIMSession owns the whole model. At compile time it builds the LayerPlans of eve
 phase, plans one memory table for all units and cuts it into regions; at open it
 allocates the units and the regions and binds every kernel at its table addresses;
 at run time it enters phases and layer groups, queues and flushes key/value cache
-writes and runs the kernels. A Device does only what differs between targets:
-allocating units and regions, transferring bytes and calling the generated code of
-a kernel.
+writes and runs the kernels. Every transfer is a run of memory-table entries read with
+the table's host column, sent by the Device ABI (pim_device.h) that every target's
+native runtime implements under the same names; the session calls it itself. A Device
+does only what differs between targets: the generated code of a kernel (link, bind,
+pack, run) and its counters.
 """
 
 from bisect import bisect_right
@@ -46,45 +48,74 @@ class Region:
 
 
 class Device(Protocol):
-    """Target part of a PIMSession.
+    """Target part of a PIMSession: the generated code of its kernels.
 
     alignment rounds every operand's bytes in the memory table; region_limit bounds the
-    bytes of one region. num_units is set by open().
+    bytes of one region; first_unit is the device number of unit 0. library is the
+    target's native runtime; it implements the Device ABI (pim_device.h), which the
+    session calls itself to open the units, create the regions and host images and push
+    memory-table entries. The session sets num_units when it opens.
 
-      open / close                 allocate and release the units
       link(kernel, ...)            compile: load the kernel's generated code, set kernel.operands
       place(kernel)                compile: what the target fixes from kernel.entries before open
-      region(unit, start, bytes)   open: the device memory of one table range
       bind(plan, kernel)           open: the kernel's native handle at its table addresses
       load_state(phase)            entering a phase: the state its kernels keep on the device
-      pack / push / drop           a layer group's weights (GroupLoader callbacks)
-      write_kv / push_kv           cache positions into the host image, then to the device
+      pack(key, start, stop)       lay the weights of layer group key in the table range
+                                   [start, stop) out on the host and fill their host column;
+                                   touches no device (it may run while kernels compute)
+      drop(packed)                 release what pack laid out
+      write_kv(kernel, cache, start, stop)
+                                   cache positions [start, stop) into the host copy of the
+                                   kernel's cache entry, whose host column is set; returns
+                                   [(entry, first, last)], the byte spans written in the entry
       run(kernel, ...)             one kernel call; returns its times in ms
       exit_layer(plan)             after the layer's last kernel of a request step
-      free()                       release the bound kernels and regions, keep the units
+      free()                       release the bound kernels, keep the units
       stats(native)                counters; native=False reads Python counters only
     """
 
     alignment: int
     region_limit: int
+    first_unit: int
+    library: ctypes.CDLL
     num_units: int
 
-    def open(self): ...
-    def close(self): ...
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs): ...
     def place(self, kernel): ...
-    def region(self, unit, start, bytes) -> Region: ...
     def bind(self, plan, kernel): ...
     def load_state(self, phase): ...
-    def pack(self, key): ...
-    def push(self, packed): ...
+    def pack(self, key, start, stop): ...
     def drop(self, packed): ...
-    def write_kv(self, kernel, cache, start, stop): ...
-    def push_kv(self): ...
+    def write_kv(self, kernel, cache, start, stop) -> list: ...
     def run(self, kernel, matrices, output) -> dict: ...
     def exit_layer(self, plan): ...
     def free(self): ...
     def stats(self, native=True) -> dict: ...
+
+
+class DeviceRow(ctypes.Structure):
+    # pim_device.h의 pim_device_row와 같은 배치
+    _fields_ = [("offset", ctypes.c_uint64), ("start", ctypes.c_uint64), ("bytes", ctypes.c_uint64),
+                ("hosts", ctypes.c_void_p)]
+
+
+def device_functions(library):
+    """Declare the Device ABI (pim_device.h) on a target's native runtime."""
+    uint32, uint64, pointer = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_void_p
+    signatures = {
+        "pim_device_open": ([uint32, uint32], uint32),
+        "pim_device_close": ([], None),
+        "pim_device_region_create": ([uint32, uint64, uint64, uint64, ctypes.POINTER(uint64),
+                                      ctypes.POINTER(uint64), ctypes.POINTER(pointer)], pointer),
+        "pim_device_region_destroy": ([pointer], None),
+        "pim_device_image_create": ([uint64], pointer),
+        "pim_device_image_destroy": ([pointer, uint64], None),
+        "pim_device_push": ([ctypes.POINTER(DeviceRow), ctypes.c_size_t], uint64),
+    }
+    for name, (arguments, returns) in signatures.items():
+        function = getattr(library, name)
+        function.argtypes = arguments
+        function.restype = returns
 
 
 # target 이름 -> (module, Device class)
@@ -96,7 +127,9 @@ def create_device(spec, session) -> Device:
     if target not in DEVICES:
         raise NotImplementedError(f"{target}: the model path has no device")
     module, name = DEVICES[target]
-    return getattr(importlib.import_module(module, __package__), name)(spec, session)
+    device = getattr(importlib.import_module(module, __package__), name)(spec, session)
+    device_functions(device.library)
+    return device
 
 
 # GroupLoader가 누적하는 통계 이름. session이 통계를 합칠 때도 같은 이름을 쓴다.
@@ -291,7 +324,10 @@ class PIMSession:
         # (kernel 이름, (M, N, K)) -> 호출 수와 ms 항목. 같은 이름·shape의 layer들이 합쳐진다.
         self.kernel_times = {}
         # release한 모델까지 합친 통계. kv_push_ms는 대기 위치를 반영하고 보낸 시간이다.
-        self.totals = {"kv_push_ms": 0.0, **dict.fromkeys(GROUP_LOAD_STATS, 0)}
+        # weight_bytes와 kv_bytes는 pim_device_push가 보낸 bytes(unit 합), weight_pushes는 group 업로드
+        # 수, resource_opens/closes는 장치를 열고 닫은 수다.
+        self.totals = {"kv_push_ms": 0.0, "weight_bytes": 0, "kv_bytes": 0, "weight_pushes": 0,
+                       "resource_opens": 0, "resource_closes": 0, **dict.fromkeys(GROUP_LOAD_STATS, 0)}
         self.kv_table = {}
 
     def _all_plans(self):
@@ -304,8 +340,12 @@ class PIMSession:
         if self.device is None:
             self.device = create_device(self.spec, self)
         with ExitStack() as cleanup:
-            self.device.open()
-            cleanup.callback(self.device.close)
+            # 직접 launch(driver.PIMLauncher)가 session이 연 장치를 함께 쓰지 않게 한다.
+            cleanup.enter_context(resident_lock)
+            self.device.num_units = self.device.library.pim_device_open(
+                self.device.first_unit, self.spec.common_profile.num_units)
+            self.totals["resource_opens"] += 1
+            cleanup.callback(self._close_device)
             # 장치를 놓기 전에 kernel과 region을 먼저 해제한다.
             cleanup.callback(self._free_model)
             if self.state == "compiled":
@@ -438,7 +478,7 @@ class PIMSession:
                 "bytes_per_unit": memory.bytes_per_unit,
             }
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
-        self.loader = GroupLoader(group_order(memory), self.device.pack, self.device.push, self.device.drop,
+        self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group, self._drop_group,
                                   prefetch=not memory.shared_slot, keep=keep_packed)
         self.chunks = self._chunks()
 
@@ -485,9 +525,14 @@ class PIMSession:
 
     def _bind(self):
         """Open: allocate the regions on every unit, bind every kernel, load the first phase's state."""
-        self.regions = {(index, unit): self.device.region(unit, start, size)
-                        for unit in range(self.device.num_units)
-                        for index, (start, size) in enumerate(self.chunks)}
+        library = self.device.library
+        self.regions = {}
+        for unit in range(self.device.num_units):
+            for index, (start, size) in enumerate(self.chunks):
+                va, pa, host = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_void_p()
+                handle = library.pim_device_region_create(unit, start, size, self.device.alignment,
+                                                         ctypes.byref(va), ctypes.byref(pa), ctypes.byref(host))
+                self.regions[(index, unit)] = Region(start, size, va.value, pa.value, host.value, handle)
         for plan in self._all_plans():
             for kernel in plan.kernels:
                 self.device.bind(plan, kernel)
@@ -531,6 +576,81 @@ class PIMSession:
         """Upload the layer's group when it changes (the pack usually finished during the previous group)."""
         self.loader.enter((plan.phase, self.memory.phases[plan.phase].group_of_layer[plan.index]))
 
+    def _weight_entries(self, key, start, stop):
+        """The WEIGHT entries of layer group key in the table range [start, stop), by offset."""
+        phase, group = key
+        return sorted({entry for entry in self.memory.entries.values()
+                       if entry.kind == WEIGHT and entry.phase == phase and entry.group == group
+                       and start <= entry.offset < stop}, key=lambda entry: entry.offset)
+
+    def _pack_group(self, key):
+        """GroupLoader pack: lay a group's weights out on the host and fill their host column.
+
+        It may run on a background thread while kernels compute; it never touches the device.
+        A phase's only group that spans several regions holds every layer's weights, so
+        _push_group packs it one region at a time instead and the host holds one region of
+        it, not the whole phase. A group within one region is packed whole.
+        """
+        entries = self._weight_entries(key, 0, self.memory.capacity_bytes)
+        if not entries:
+            return key, []
+        start, stop = entries[0].offset, entries[-1].offset + entries[-1].bytes
+        if (self.memory.phases[key[0]].groups == 1
+                and not any(chunk <= start and stop <= chunk + size for chunk, size in self.chunks)):
+            return key, None
+        return key, [(start, stop, self.device.pack(key, start, stop))]
+
+    def _push_group(self, packed):
+        """GroupLoader push: send a group's weight entries with their host column."""
+        key, pieces = packed
+        if pieces is None:
+            # 유일한 group: region마다 pack → push → 해제. weight 항목은 region을 넘지 않는다.
+            pushed = False
+            for chunk_start, size in self.chunks:
+                if not self._weight_entries(key, chunk_start, chunk_start + size):
+                    continue
+                piece = (chunk_start, chunk_start + size, self.device.pack(key, chunk_start, chunk_start + size))
+                self._push_piece(key, piece)
+                self._drop_piece(key, piece)
+                pushed = True
+        else:
+            for piece in pieces:
+                self._push_piece(key, piece)
+            pushed = bool(pieces)
+        if pushed:
+            self.totals["weight_pushes"] += 1
+
+    def _push_piece(self, key, piece):
+        start, stop, _ = piece
+        self.totals["weight_bytes"] += self._push(
+            [(entry, 0, entry.bytes) for entry in self._weight_entries(key, start, stop)])
+
+    def _drop_group(self, packed):
+        """GroupLoader release: free the host layout of a pushed (or prefetched, unused) group."""
+        key, pieces = packed
+        for piece in pieces or ():
+            self._drop_piece(key, piece)
+
+    def _drop_piece(self, key, piece):
+        start, stop, device_packed = piece
+        self.device.drop(device_packed)
+        for entry in self._weight_entries(key, start, stop):
+            del self.memory.hosts[entry]
+
+    def _push(self, rows):
+        """Send rows (entry, start, bytes): bytes [start, start + bytes) of a memory-table entry on
+        every unit, read from the entry's host column. Returns the bytes sent (unit sum)."""
+        if not rows:
+            return 0
+        units = self.device.num_units
+        array = (DeviceRow * len(rows))()
+        for row, (entry, start, size) in zip(array, rows):
+            hosts = self.memory.hosts[entry]
+            if hosts.numel() != units:
+                raise ValueError(f"host column of {entry} has {hosts.numel()} units; the session has {units}")
+            row.offset, row.start, row.bytes, row.hosts = entry.offset, start, size, hosts.data_ptr()
+        return self.device.library.pim_device_push(array, len(rows))
+
     def write_kv(self, layer, kind, cache, start, stop):
         """Queue positions [start, stop) of a host cache for the device region of (layer, kind).
 
@@ -568,13 +688,19 @@ class PIMSession:
         times = self.kernel_times.setdefault((kernel.name, tuple(kernel.shape)),
                                              {"calls": 0, "invoke_ms": 0.0, "kv_push_ms": 0.0})
         if kernel.kv is not None and self.kv_pending:
-            # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 보낸다.
+            # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 host 사본에 쓰고
+            # cache 항목마다 바뀐 byte 구간을 보낸다.
             start = time.perf_counter_ns()
+            spans = {}
             for pending, writes in self.kv_pending.items():
                 for cache, write_start, write_stop in writes:
-                    self.device.write_kv(pending, cache, write_start, write_stop)
+                    for entry, first, last in self.device.write_kv(pending, cache, write_start, write_stop):
+                        previous = spans.get(entry, (first, last))
+                        spans[entry] = (min(previous[0], first), max(previous[1], last))
             self.kv_pending.clear()
-            self.device.push_kv()
+            self.totals["kv_bytes"] += self._push(sorted(
+                ((entry, first, last - first) for entry, (first, last) in spans.items()),
+                key=lambda row: row[0].offset + row[1]))
             push_ms = (time.perf_counter_ns() - start) / 1e6
             self.totals["kv_push_ms"] += push_ms
             times["kv_push_ms"] += push_ms
@@ -594,6 +720,9 @@ class PIMSession:
             for name, value in self.loader.totals.items():
                 self.totals[name] += value
         self.device.free()
+        # context가 region 안의 buffer를 가리키므로 kernel을 먼저 해제한다.
+        for region in self.regions.values():
+            self.device.library.pim_device_region_destroy(region.handle)
         self.plans = {}
         self.memory = None
         self.plans_of_group = {}
@@ -646,6 +775,10 @@ class PIMSession:
                  "offset": entry.offset, "bytes": entry.bytes, "address": self.address(entry, unit, "pa")}
                 for unit in (range(self.device.num_units) if units is None else units)
                 for entry in self.memory.entries.values()]
+
+    def _close_device(self):
+        self.device.library.pim_device_close()
+        self.totals["resource_closes"] += 1
 
     def stats(self, native=True):
         """Counters of the session and its device; native=False reads no native statistics."""
