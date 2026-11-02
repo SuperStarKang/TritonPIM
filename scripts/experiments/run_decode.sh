@@ -12,8 +12,9 @@
 #   --variant V[,V...]   상주(S)·FX packing(P) 구성 base, S, P, all (all, experiment_common.VARIANTS)
 #   --keep-packed        pack한 weight group image를 host에 보관해 첫 step만 pack한다 (weight group이 둘 이상일 때)
 #   --no-concat          weight를 이어 붙이지 않는다 (FX packing 규칙 ②)
+#   --no-prefetch        다음 weight group을 앞 group(또는 앞 phase) 실행 중에 미리 pack하지 않고, 들어갈 때 pack한다
 #   --tag T              결과 폴더 이름 끝에 붙인다
-# 결과: $ROOT/results/decode/<model>/f<N>[_fpga<B>][_<variant>][_keep][_noconcat][_<tag>]/s<seq>/
+# 결과: $ROOT/results/decode/<model>/f<N>[_fpga<B>][_<variant>][_keep][_noconcat][_noprefetch][_<tag>]/s<seq>/
 #       base-fpga 0과 variant all은 이름에 넣지 않는다.
 #   step_breakdown.csv(mean_after_first 행의 step_ms), gemm.csv, attention.csv, autotune_cache.json, log.txt
 # --keep-packed의 Llama-2는 BF16으로 저장한 checkpoint 사본($MODELS_DIR/Llama-2-7b-hf-bf16)이 있어야 한다.
@@ -24,7 +25,7 @@
 set -eo pipefail
 usage() {
   echo "usage: $0 --fpgas N[,N...] [--seq S[,S...]] [--models M[,M...]] [--base-fpga B] [--new-tokens T]" \
-       "[--steps N] [--variant V[,V...]] [--keep-packed] [--no-concat] [--tag T]" >&2
+       "[--steps N] [--variant V[,V...]] [--keep-packed] [--no-concat] [--no-prefetch] [--tag T]" >&2
   exit 1
 }
 fpgas_list=
@@ -36,11 +37,13 @@ steps=0
 variants=all
 keep_packed=
 no_concat=
+no_prefetch=
 tag=
 while [ $# -gt 0 ]; do
   case $1 in
     --keep-packed) keep_packed=$1; shift; continue ;;
     --no-concat) no_concat=$1; shift; continue ;;
+    --no-prefetch) no_prefetch=$1; shift; continue ;;
     --fpgas) fpgas_list=${2:?$1 needs a value} ;;
     --seq) seqs=${2:?$1 needs a value} ;;
     --models) models=${2:?$1 needs a value} ;;
@@ -82,11 +85,12 @@ for fpgas in ${fpgas_list//,/ }; do
         [ $variant = all ] || name=${name}_$variant
         [ -z "$keep_packed" ] || name=${name}_keep
         [ -z "$no_concat" ] || name=${name}_noconcat
+        [ -z "$no_prefetch" ] || name=${name}_noprefetch
         [ -z "$tag" ] || name=${name}_$tag
         out=$ROOT/results/decode/$model/$name/s$seq
         mkdir -p $out
         python $EXAMPLES/aimx/e2e/benchmark_decode.py --fpgas $fpgas --base-fpga $base_fpga \
-          --prompt-tokens $seq --new-tokens $new_tokens --steps $steps --variant $variant $keep_packed $no_concat \
+          --prompt-tokens $seq --new-tokens $new_tokens --steps $steps --variant $variant $keep_packed $no_concat $no_prefetch \
           --checkpoint $MODELS_DIR/$checkpoint --prompt-file $EXAMPLES/upmem/e2e/prompt.txt \
           --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
       done

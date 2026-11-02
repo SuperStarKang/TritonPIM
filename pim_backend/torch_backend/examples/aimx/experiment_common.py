@@ -44,7 +44,7 @@ def analytical_config(problem, spec, space):
     raise ValueError(f"({problem.M},{problem.N},{problem.K}): no heuristic seed passes the constraints")
 
 
-def compile_session(layers, example_inputs, args, *, stationary=True, packing=True):
+def compile_session(layers, example_inputs, args, *, stationary=True, packing=True, prefetch=True):
     """compile_model on the experiment's FPGAs: the unopened session and its config report."""
     compiled = compile_model(
         {"prefill": (layers, example_inputs)}, target="aimx", units=args.fpgas,
@@ -52,7 +52,7 @@ def compile_session(layers, example_inputs, args, *, stationary=True, packing=Tr
         repeats={"prefill": 3},
         runtime_options={"base_fpga": args.base_fpga},
         cache_path=args.cache, max_benchmarks=args.max_benchmarks,
-        stationary=stationary, packing=packing,
+        stationary=stationary, packing=packing, prefetch=prefetch,
     )
     return compiled.session, compiled.report
 

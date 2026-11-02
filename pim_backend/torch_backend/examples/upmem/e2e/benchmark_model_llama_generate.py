@@ -109,6 +109,8 @@ def main():
                         help="weight and cache residency (S) and FX packing (P): base, S, P or all")
     parser.add_argument("--config-source", choices=("autotune", "analytical"), default="autotune",
                         help="autotune: measured search per kernel class; analytical: analytical_configs.py")
+    parser.add_argument("--no-prefetch", action="store_true",
+                        help="pack every weight group when it is entered, not while the previous group computes")
     args = parser.parse_args()
     stationary, packing = VARIANTS[args.variant]
     logging.basicConfig(level=logging.INFO)
@@ -145,7 +147,7 @@ def main():
                              "local_capacity_limit_bytes": args.local_capacity_limit_bytes},
             cache_path=args.cache,
             max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
-            stationary=stationary, packing=packing,
+            stationary=stationary, packing=packing, prefetch=not args.no_prefetch,
             configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
         )
         compile_report = compiled.report

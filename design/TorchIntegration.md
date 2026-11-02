@@ -311,6 +311,7 @@ run_model(phase) — phase가 바뀌면 device.load_state(phase), 그 뒤 layer�
       UPMEM: 이어진 항목을 dpu_push_sg_xfer_symbol 1회로
       AiMX : FPGA마다 thread, 장치·host 모두 이어진 항목은 copy 1회 (정렬 간격은 보내지 않음)
     groups = 1이고 weight가 region 여러 개에 걸치면: pack을 push로 미뤄 region 하나씩 pack → push → 해제
+    prefetch=False: background pack 없이 group마다 들어갈 때 pack
   kernel 실행
   exit_layer: AiMX 없음, UPMEM은 그 layer kernel의 host pool 해제
 

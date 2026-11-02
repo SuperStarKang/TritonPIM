@@ -143,6 +143,9 @@ layer마다 `enter_layer` → `plan.run_model` → `device.exit_layer` 순서이
   `_push_group`이 region마다 pack → push → 해제한다. host는 그 phase 전체가 아니라 region 하나의 배치만 갖는다.
   region 하나에 들어가는 group(UPMEM은 region이 MRAM 전체라 늘 그렇다)은 전체를 pack하므로, 다음 phase의
   group도 앞 phase가 실행되는 동안 background에서 pack된다.
+- `compile(..., prefetch=False)`(`compile_model(prefetch=False)`, 실험 스크립트 `--no-prefetch`)는 background
+  pack을 끈다. 모든 group을 들어갈 때 pack하므로 pack 시간이 요청 경로에 더해진다(`pack_wall_ms`). 켜면
+  host가 group 두 개(실행 중인 group과 다음 group)의 배치를 함께 가질 수 있다.
 - pack은 host 메모리만 쓰므로 앞 group 실행과 겹친다. push(장치 전송)는 같은 장치의 PIM 연산과 겹칠 수 없다.
 
 **예시**

@@ -60,6 +60,8 @@ def main():
                         help="base | S (weights resident) | P (FX packing) | all")
     parser.add_argument("--repeat", type=int, default=3, help="requests after the first")
     parser.add_argument("--report-dir", type=Path, default=None)
+    parser.add_argument("--no-prefetch", action="store_true",
+                        help="pack every weight group when it is entered, not while the previous group computes")
     args = parser.parse_args()
     report_dir = args.report_dir or Path(__file__).resolve().with_name(
         f"report_{args.checkpoint.name}_l{args.layers}_s{args.seq}_{args.kv}"
@@ -96,7 +98,7 @@ def main():
         stationary, packing = VARIANTS[args.variant]
         session, config_report = compile_session(
             blocks, (torch.zeros(1, args.seq, model.config.hidden_size),), args,
-            stationary=stationary, packing=packing)
+            stationary=stationary, packing=packing, prefetch=not args.no_prefetch)
         compile_ms = (time.perf_counter_ns() - start) / 1e6
         # plan이 필요한 weight를 직접 참조한다. packing으로 대체된 원본(q/k/v, gate/up)을 해제한다.
         del blocks

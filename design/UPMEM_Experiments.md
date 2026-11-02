@@ -152,6 +152,7 @@ $E/run_upmem_prefill.sh --units 2048 --config-source analytical                 
 | `--steps N` (decode) | `_steps<N>` (0 = 전부 생략) |
 | `--max-benchmarks B` | `_b<B>` (20 생략) |
 | `--config-source analytical` | `_analytical` |
+| `--no-prefetch` (다음 group·phase의 weight를 미리 pack하지 않음) | `_noprefetch` |
 | `--tag T` | `_<T>` |
 
 `summarize_compare.py`는 이전 배치(`e2e/compare/<model>_s<seq>_{prefill,decode}/`)를 읽는다. 새 결과 위치를

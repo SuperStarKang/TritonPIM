@@ -620,7 +620,7 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
 def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtime_options=None,
                   cache_path=DEFAULT_CACHE_PATH, max_benchmarks=20, max_generations=10,
                   warmup=1, repeat=3, seed=0, packing=True, stationary=True, concat=True,
-                  keep_packed=False, configs=None):
+                  keep_packed=False, prefetch=True, configs=None):
     """Compile time of a model whose layers share one structure in every phase; the session runs it.
 
     phases maps each phase name, in execution order, to (layers, example_inputs). kv_inputs
@@ -646,7 +646,9 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     weights (fx_packing rule (2)): when the weights are uploaded at every run (more groups than
     one), concatenated weights are rebuilt with torch.cat at every upload. keep_packed keeps
     the host image of every layer group once packed, so a group entered again is only
-    uploaded (PIMSession.compile); the host holds the phase's weight bytes. configs maps a
+    uploaded (PIMSession.compile); the host holds the phase's weight bytes. prefetch False
+    packs every layer group when it is entered instead of while the previous group (or the
+    previous phase) computes (PIMSession.compile). configs maps a
     kernel class label (KernelKey.label) to the config of that class: step 2 then measures
     that config once instead of tuning, and a class missing from it raises KeyError.
     """
@@ -689,7 +691,7 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     torch._dynamo.reset()
     session.compile({phase: (layers, example_inputs, configure_with(choices[phase]))
                      for phase, (layers, example_inputs) in phases.items()}, kv_inputs=kv_inputs,
-                    packing=packing, stationary=stationary, keep_packed=keep_packed)
+                    packing=packing, stationary=stationary, keep_packed=keep_packed, prefetch=prefetch)
     for phase, plans in session.plans.items():
         classes = choices[phase]["classes"]
         # packing 판단을 반영한 layer가 측정한 class와 같은 kernel들로 나뉘었는지 확인한다.
@@ -750,6 +752,7 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     report = {
         "target": target, "units": units, "spec": asdict(spec),
         "packing": packing, "stationary": stationary, "concat": concat, "keep_packed": keep_packed,
+        "prefetch": prefetch,
         "fixed_configs": configs is not None,
         "memory": {"kv_bytes": memory.kv_bytes, "kv_base": memory.kv_base, "kv_bytes_bound": kv_bytes,
                    "phase_capacity_bytes": capacity_bytes,

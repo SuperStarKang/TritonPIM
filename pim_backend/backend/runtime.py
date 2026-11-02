@@ -368,7 +368,8 @@ class PIMSession:
         self.open_ms = (time.perf_counter_ns() - start) / 1e6
         return self
 
-    def compile(self, phases, *, kv_inputs=None, packing=True, stationary=True, keep_packed=False):
+    def compile(self, phases, *, kv_inputs=None, packing=True, stationary=True, keep_packed=False,
+                prefetch=True):
         """Compile time: prepare the Torch blocks of every phase without allocating device resources.
 
         phases maps each phase name, in execution order, to (layers, example_inputs,
@@ -381,13 +382,15 @@ class PIMSession:
         layers of a phase in one slot, so every layer uploads its weights when it is entered,
         and the cache must stay on the host (no kv_inputs). keep_packed keeps the host image
         of every layer group once packed, so a group entered again is only uploaded
-        (GroupLoader keep). The session keeps the compiled plans; entering it allocates the
-        units, checks their count against the spec and binds the compiled kernels.
+        (GroupLoader keep). prefetch False packs every layer group when it is entered instead
+        of while the previous group computes (GroupLoader prefetch). The session keeps the
+        compiled plans; entering it allocates the units, checks their count against the spec
+        and binds the compiled kernels.
         """
         if self.state != "new" or self.device is not None:
             raise RuntimeError("compile a PIMSession once, before opening it")
         self.device = create_device(self.spec, self)
-        self._build(phases, kv_inputs, packing, stationary, keep_packed)
+        self._build(phases, kv_inputs, packing, stationary, keep_packed, prefetch)
         self.state = "compiled"
         return self.plans
 
@@ -399,11 +402,11 @@ class PIMSession:
         kv_inputs is as in compile().
         """
         self._check_owner()
-        self._build(phases, kv_inputs, True, True, False)
+        self._build(phases, kv_inputs, True, True, False, True)
         self._bind()
         return self.plans
 
-    def _build(self, phases, kv_inputs, packing, stationary, keep_packed):
+    def _build(self, phases, kv_inputs, packing, stationary, keep_packed, prefetch):
         """Export, configure, compile and place the layers of every phase; no device access."""
         if not stationary and kv_inputs is not None:
             raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
@@ -442,7 +445,7 @@ class PIMSession:
             UnitResources(profile.num_units, profile.banks_per_unit * profile.bank_capacity_limit_bytes),
             {phase: self.requirements(plans) for phase, plans in self.plans.items()},
             shared_slot=not stationary)
-        self._place(keep_packed)
+        self._place(keep_packed, prefetch)
 
     def requirements(self, plans):
         """Per-unit bytes of every kernel operand, rounded up to the device alignment."""
@@ -454,7 +457,7 @@ class PIMSession:
             for plan in plans for kernel in plan.kernels
         ]
 
-    def _place(self, keep_packed):
+    def _place(self, keep_packed, prefetch):
         """Compile time: table entries of every kernel, layer groups, regions."""
         memory = self.memory
         for plan in self._all_plans():
@@ -479,7 +482,7 @@ class PIMSession:
             }
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
         self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group, self._drop_group,
-                                  prefetch=not memory.shared_slot, keep=keep_packed)
+                                  prefetch=prefetch and not memory.shared_slot, keep=keep_packed)
         self.chunks = self._chunks()
 
     def _chunks(self):

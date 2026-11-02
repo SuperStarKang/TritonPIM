@@ -87,6 +87,8 @@ def main():
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
                         help="base | S (weights and key/value cache resident) | P (FX packing) | all")
+    parser.add_argument("--no-prefetch", action="store_true",
+                        help="pack every weight group when it is entered, not while the previous group computes")
     args = parser.parse_args()
     if args.new_tokens < 3:
         parser.error("--new-tokens must include at least two decode steps: the first is reported apart")
@@ -133,6 +135,7 @@ def main():
         runtime_options={"base_fpga": args.base_fpga},
         cache_path=args.cache, max_benchmarks=args.max_benchmarks,
         stationary=stationary, packing=packing, concat=not args.no_concat, keep_packed=args.keep_packed,
+        prefetch=not args.no_prefetch,
     )
     memory = compiled.session.memory
     print(f"kv_bytes_per_fpga={memory.kv_bytes} bytes_per_fpga={memory.bytes_per_unit} "

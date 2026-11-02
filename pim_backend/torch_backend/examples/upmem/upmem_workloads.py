@@ -247,6 +247,7 @@ def run_llama(args, inductor_overrides, runtime_options):
         runtime_options=options, cache_path=args.cache,
         max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
         stationary=stationary, packing=packing, repeats={"prefill": args.prefill_repeats},
+        prefetch=not args.no_prefetch,
         configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
     )
     compile_ms = (time.perf_counter_ns() - compile_start) / 1e6
@@ -348,6 +349,8 @@ def main(description, inductor_overrides, runtime_options):
     parser.add_argument("--max-generations", type=int, default=10)
     # config 선택에서 한 번 올린 weight를 쓰는 prefill 실행 횟수 (resident R·E + U, reloaded R·(E + U))
     parser.add_argument("--prefill-repeats", type=int, default=1)
+    parser.add_argument("--no-prefetch", action="store_true",
+                        help="pack every weight group when it is entered, not while the previous group computes")
     args = parser.parse_args()
     if args.repeat < 2:
         parser.error("--repeat must be at least 2: one cold and one warm request")

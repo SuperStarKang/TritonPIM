@@ -48,7 +48,7 @@ AiMX SW 경로). `scripts/experiments/*.sh`는 이 파일을 직접 불러오며
 | 8 | ablation: 상주(S)와 FX packing(P) | `run_prefill.sh` / `run_decode.sh --fpgas <N,…> --variant base,S,P,all` | 구성 base/S/P/all × 모델 × 길이 | `<phase>/<model>/f<N>_<variant>/s<seq>/` (`all`은 `f<N>`) |
 
 `run_prefill.sh`와 `run_decode.sh`의 옵션(`--base-fpga`, `--repeat`, `--new-tokens`, `--steps`, `--keep-packed`,
-`--no-concat`, `--tag`)과 결과 폴더 이름 규칙은 [scripts/README.md](../scripts/README.md)와 각 스크립트 머리 주석에 있다.
+`--no-concat`, `--no-prefetch`, `--tag`)과 결과 폴더 이름 규칙은 [scripts/README.md](../scripts/README.md)와 각 스크립트 머리 주석에 있다.
 
 모든 실험이 결과 폴더에 `autotune_cache.json`과 `log.txt`를 함께 둔다.
 

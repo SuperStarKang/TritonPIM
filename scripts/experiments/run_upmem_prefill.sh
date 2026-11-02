@@ -15,8 +15,9 @@
 #                          (2048 DPU, 1024 token + 128 생성 기준)를 측정 없이 쓴다
 #   --triton-cache DIR     env.sh의 TRITON_ALWAYS_COMPILE=1을 끄고 DIR을 Triton kernel cache로 쓴다. pim backend
 #                          cache key는 lowering 변경을 반영하지 않으므로 지금 빌드로 compile한 kernel만 있는 DIR을 준다
+#   --no-prefetch          다음 weight group을 앞 group(또는 앞 phase) 실행 중에 미리 pack하지 않고, 들어갈 때 pack한다
 #   --tag T                결과 폴더 이름 끝에 붙인다
-# 결과: $ROOT/results/upmem/prefill/<model>/d<N>[_<variant>][_r<R>][_b<B>][_analytical][_<tag>]/s<seq>/
+# 결과: $ROOT/results/upmem/prefill/<model>/d<N>[_<variant>][_r<R>][_b<B>][_analytical][_noprefetch][_<tag>]/s<seq>/
 #       variant all, prefill-repeats 1, max-benchmarks 20, autotune은 이름에 넣지 않는다.
 #   report.json, forward_breakdown.csv(warm_mean 행의 first_token_ms), gemm.csv, autotune_cache.json, log.txt
 # 예:
@@ -26,7 +27,8 @@
 set -eo pipefail
 usage() {
   echo "usage: $0 --units N[,N...] [--seq S[,S...]] [--models M[,M...]] [--variant V[,V...]] [--repeat R]" \
-       "[--prefill-repeats R] [--max-benchmarks B] [--config-source C] [--triton-cache DIR] [--tag T]" >&2
+       "[--prefill-repeats R] [--max-benchmarks B] [--config-source C] [--triton-cache DIR] [--no-prefetch]" \
+       "[--tag T]" >&2
   exit 1
 }
 units_list=
@@ -38,9 +40,11 @@ prefill_repeats=1
 max_benchmarks=20
 config_source=autotune
 triton_cache=
+no_prefetch=
 tag=
 while [ $# -gt 0 ]; do
   case $1 in
+    --no-prefetch) no_prefetch=$1; shift; continue ;;
     --units) units_list=${2:?$1 needs a value} ;;
     --seq) seqs=${2:?$1 needs a value} ;;
     --models) models=${2:?$1 needs a value} ;;
@@ -82,12 +86,13 @@ for units in ${units_list//,/ }; do
         [ $prefill_repeats = 1 ] || name=${name}_r$prefill_repeats
         [ $max_benchmarks = 20 ] || name=${name}_b$max_benchmarks
         [ $config_source = autotune ] || name=${name}_$config_source
+        [ -z "$no_prefetch" ] || name=${name}_noprefetch
         [ -z "$tag" ] || name=${name}_$tag
         out=$ROOT/results/upmem/prefill/$model/$name/s$seq
         mkdir -p $out
         $UPMEM/cmd.sh $UPMEM/run_upmem.py llama --units $units --seq $seq --repeat $((repeat + 1)) \
           --variant $variant --prefill-repeats $prefill_repeats --max-benchmarks $max_benchmarks \
-          --config-source $config_source \
+          --config-source $config_source $no_prefetch \
           --checkpoint $MODELS_DIR/$checkpoint --prompt-file $UPMEM/e2e/prompt.txt \
           --local-capacity-limit-bytes $LOCAL_CAPACITY_LIMIT_BYTES \
           --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
