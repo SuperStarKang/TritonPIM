@@ -385,46 +385,64 @@ def stage_config_space(key, spec):
     return build_config_space(problem, spec, **overrides)
 
 
-def tune_stage_class(stage_class, spec, *, cache_path, search_budget, warmup, repeat, seed):
-    """Measured candidates of one class that satisfy the model-stage constraints."""
+def tune_stage_class(stage_class, spec, *, cache_path, search_budget, warmup, repeat, seed, fixed=None):
+    """Measured candidates of one class that satisfy the model-stage constraints.
+
+    fixed is a config given for the class: nothing is searched, and that config, measured
+    once (or read from the cache), is the only candidate.
+    """
     key = stage_class.key
     problem = key.problem
     # 이 class가 compile될 target(AiMX GEMM batch)으로 탐색하고 기록한다 (select_layer_config와 같은 key).
     spec = target_model(spec).stage_target(problem)
     constraint = stage_constraint(key, max_stage_rounds(problem, spec), spec)
     cache = PIMConfigCache(cache_path, template_version=cache_version(key))
-    # packing member의 config를 넓힌 후보, 같은 context의 비슷한 shape config를 이 shape에 맞춘 후보
-    # cache stage는 상주 cache에 padding이 없는 config가 있어야 한다(stage_constraint). target이 하나를 낸다.
-    resident = target_model(spec).resident_operand_config(problem) if key.has_kv else None
-    initial = tuple({config.key(): config for config in (
-        widened_configs(stage_class, spec, cache_path) + fitted_configs(key, spec, cache)
-        + (() if resident is None else (resident,)))}.values())
+    # cache에는 다른 제약으로 잰 기록도 있을 수 있으므로 지금 제약으로 다시 거른다.
+    engine = ConstraintEngine(problem, spec, constraint=constraint)
+    if fixed is not None:
+        reason = engine.check(fixed)
+        if reason is not None:
+            raise ValueError(f"{key.label()}: config {fixed.key()} violates the model-stage constraints: {reason}")
+        print(f"[model compile] fixed {key.label()} config={fixed.key()}", flush=True)
+        # select_configs가 packing과 memory plan을 고르려면 이 config의 E, U, footprint가 필요하다.
+        if fixed.key() not in cache.measured_results(problem, spec):
+            with StageMeasurer(stage_class, spec, warmup=warmup, repeat=repeat) as measurer:
+                record = TuningRecord(fixed, None, measurer.measure(fixed))
+            cache.store(problem, spec, record, [record])
+    else:
+        # packing member의 config를 넓힌 후보, 같은 context의 비슷한 shape config를 이 shape에 맞춘 후보
+        # cache stage는 상주 cache에 padding이 없는 config가 있어야 한다(stage_constraint). target이 하나를 낸다.
+        resident = target_model(spec).resident_operand_config(problem) if key.has_kv else None
+        initial = tuple({config.key(): config for config in (
+            widened_configs(stage_class, spec, cache_path) + fitted_configs(key, spec, cache)
+            + (() if resident is None else (resident,)))}.values())
 
-    print(f"[model compile] tune {key.label()} initial={[config.key() for config in initial]}", flush=True)
-    # cache에 있는 후보만 쓰면 측정 프로세스를 띄우지 않는다(measure가 처음 불릴 때 띄운다).
-    with StageMeasurer(stage_class, spec, warmup=warmup, repeat=repeat) as measurer:
-        tune(problem, spec, lambda problem, target, config: measurer.measure(config),
-             space=stage_config_space(key, spec), cache=cache, budget=search_budget, seed=seed,
-             verbose=True, constraint=constraint, initial=initial,
-             # weight class는 select_configs가 E와 함께 보는 slot bytes(weight + state)의 Pareto front도 탐색한다
-             secondary=(lambda record: sum(record.result.physical_allocations[0][:2]))
-             if key.has_weights else None)
-        # cache에는 다른 제약으로 잰 기록도 있을 수 있으므로 지금 제약으로 다시 거른다.
-        engine = ConstraintEngine(problem, spec, constraint=constraint)
-        # cache hit이면 tune은 탐색하지 않는다. 아직 재지 않은 initial 후보는 여기서 재서 기록에 더한다.
-        measured = cache.measured_results(problem, spec)
-        added = [TuningRecord(config, None, measurer.measure(config))
-                 for config in initial if config.key() not in measured and engine.valid(config)]
-    if added:
-        config, result = cache.lookup_result(problem, spec)
-        best = min([TuningRecord(config, None, result)] + [record for record in added if record.result.ok],
-                   key=lambda record: record.result.total_ms)
-        cache.store(problem, spec, best, added)
+        print(f"[model compile] tune {key.label()} initial={[config.key() for config in initial]}", flush=True)
+        # cache에 있는 후보만 쓰면 측정 프로세스를 띄우지 않는다(measure가 처음 불릴 때 띄운다).
+        with StageMeasurer(stage_class, spec, warmup=warmup, repeat=repeat) as measurer:
+            tune(problem, spec, lambda problem, target, config: measurer.measure(config),
+                 space=stage_config_space(key, spec), cache=cache, budget=search_budget, seed=seed,
+                 verbose=True, constraint=constraint, initial=initial,
+                 # weight class는 select_configs가 E와 함께 보는 slot bytes(weight + state)의 Pareto front도 탐색한다
+                 secondary=(lambda record: sum(record.result.physical_allocations[0][:2]))
+                 if key.has_weights else None)
+            # cache hit이면 tune은 탐색하지 않는다. 아직 재지 않은 initial 후보는 여기서 재서 기록에 더한다.
+            measured = cache.measured_results(problem, spec)
+            added = [TuningRecord(config, None, measurer.measure(config))
+                     for config in initial if config.key() not in measured and engine.valid(config)]
+        if added:
+            config, result = cache.lookup_result(problem, spec)
+            best = min([TuningRecord(config, None, result)] + [record for record in added if record.result.ok],
+                       key=lambda record: record.result.total_ms)
+            cache.store(problem, spec, best, added)
     candidates = []
     for values, record in cache.measured_results(problem, spec).items():
         config = PIMConfig(*values)
         # 측정 프로세스가 실패한 후보(correctness=False)는 고르지 않는다.
         if record["correctness"] is False or not engine.valid(config):
+            continue
+        # config가 정해져 있으면 cache의 다른 기록은 후보가 아니다.
+        if fixed is not None and config != fixed:
             continue
         timings = dict(record["timings"])
         allocations = record["physical_allocations"][0]
@@ -442,10 +460,11 @@ class CompiledModel:
 
 
 def tune_phase(phase, layers, example_inputs, spec, kv, *, cache_path, search_budget, warmup, repeat,
-               seed, packing):
+               seed, packing, configs):
     """Stage classes of the first layer of one phase and the measured candidates of every class.
 
-    kv is the first layer's {KEY/VALUE: cache input} or None (build_layer_plan).
+    kv is the first layer's {KEY/VALUE: cache input} or None (build_layer_plan). configs maps
+    a class label to its fixed config (tune_stage_class), or is None to tune every class.
     """
     start = time.perf_counter_ns()
     classes, assignment = analyze_layer(layers[0], example_inputs, spec, kv, packing)
@@ -459,7 +478,8 @@ def tune_phase(phase, layers, example_inputs, spec, kv, *, cache_path, search_bu
         if stage_class.key not in candidates:
             candidates[stage_class.key] = tune_stage_class(
                 stage_class, spec, cache_path=cache_path, search_budget=search_budget,
-                warmup=warmup, repeat=repeat, seed=seed)
+                warmup=warmup, repeat=repeat, seed=seed,
+                fixed=None if configs is None else configs[stage_class.key.label()])
 
     members = {}
     for stage_class in classes:
@@ -602,7 +622,7 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
 def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtime_options=None,
                   cache_path=DEFAULT_CACHE_PATH, max_benchmarks=20, max_generations=10,
                   warmup=1, repeat=3, seed=0, packing=True, stationary=True, concat=True,
-                  keep_packed=False):
+                  keep_packed=False, configs=None):
     """Compile time of a model whose layers share one structure in every phase; the session runs it.
 
     phases maps each phase name, in execution order, to (layers, example_inputs). kv_inputs
@@ -628,7 +648,9 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     weights (fx_packing rule (2)): when the weights are uploaded at every run (more groups than
     one), concatenated weights are rebuilt with torch.cat at every upload. keep_packed keeps
     the host image of every layer group once packed, so a group entered again is only
-    uploaded (PIMSession.compile); the host holds the phase's weight bytes.
+    uploaded (PIMSession.compile); the host holds the phase's weight bytes. configs maps a
+    stage class label (StageKey.label) to the config of that class: step 2 then measures
+    that config once instead of tuning, and a class missing from it raises KeyError.
     """
     if not stationary and kv_inputs is not None:
         raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
@@ -639,7 +661,7 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
                                None if kv_inputs is None or phase not in kv_inputs
                                else kv_inputs[phase](0, example_inputs),
                                cache_path=cache_path, search_budget=search_budget,
-                               warmup=warmup, repeat=repeat, seed=seed, packing=packing)
+                               warmup=warmup, repeat=repeat, seed=seed, packing=packing, configs=configs)
              for phase, (layers, example_inputs) in phases.items()}
     kv_bounds = {phase: kv_bytes_bound(tuned[phase], len(tuple(layers))) for phase, (layers, _) in phases.items()}
     kv_bytes = max(kv_bounds.values())
@@ -730,6 +752,7 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     report = {
         "target": target, "units": units, "spec": asdict(spec),
         "packing": packing, "stationary": stationary, "concat": concat, "keep_packed": keep_packed,
+        "fixed_configs": configs is not None,
         "memory": {"kv_bytes": memory.kv_bytes, "kv_base": memory.kv_base, "kv_bytes_bound": kv_bytes,
                    "phase_capacity_bytes": capacity_bytes,
                    "kv_regions": [{"layer": entry.layer, "kind": entry.kind, "offset": entry.offset,
