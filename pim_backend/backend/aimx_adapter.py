@@ -1,6 +1,6 @@
 """AiMX resources for the PIMSession model path.
 
-The adapter reports real FPGA resources and per-stage needs to the common
+The adapter reports real FPGA resources and per-kernel needs to the common
 memory plan; its slots decide what stays on the FPGAs.
 """
 
@@ -68,7 +68,7 @@ class AiMXAdapter:
         self.model = AiMXModelRuntime(self)
 
     def end_model(self):
-        # FPGA는 열어 둔 채 stage context만 해제한다.
+        # FPGA는 열어 둔 채 kernel context만 해제한다.
         self.model.close()
         self.model = None
 

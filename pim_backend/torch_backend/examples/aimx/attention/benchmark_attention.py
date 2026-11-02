@@ -19,7 +19,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
-    add_device_arguments, compile_session, memory_record, print_request, request_breakdown, stage_records,
+    add_device_arguments, compile_session, memory_record, print_request, request_breakdown, kernel_records,
 )
 from llama_workloads import (
     KV_MODES, SEQUENCE, CheckpointRMSNorm, LlamaAimxAttention, load_llama, position_embeddings, prompt_ids,
@@ -64,15 +64,15 @@ def main():
         session, config_report = compile_session([block], (torch.zeros(1, SEQUENCE, model.config.hidden_size),), args)
         compile_ms = (time.perf_counter_ns() - start) / 1e6
         plan, = session.plans["prefill"]
-        stages = stage_records(plan)
-        weight_stages = {stage["name"] for stage in stages if stage["kind"] == "weight"}
+        kernels = kernel_records(plan)
+        weight_kernels = {kernel["name"] for kernel in kernels if kernel["kind"] == "weight"}
         print(f"compile_ms={compile_ms:.1f} slots={session.memory.phases['prefill'].slots} "
               f"groups={session.memory.phases['prefill'].groups} "
               f"bytes_per_fpga={session.memory.bytes_per_unit}", flush=True)
-        for stage in stages:
-            print(f"  stage={stage['name']} kind={stage['kind']} mnk={tuple(stage['mnk'])} "
-                  f"instances={stage['instances']} p_b={stage['p_b']} batch_rounds={stage['batch_rounds']} "
-                  f"config={tuple(stage['config'].values())}", flush=True)
+        for kernel in kernels:
+            print(f"  kernel={kernel['name']} kind={kernel['kind']} mnk={tuple(kernel['mnk'])} "
+                  f"instances={kernel['instances']} p_b={kernel['p_b']} batch_rounds={kernel['batch_rounds']} "
+                  f"config={tuple(kernel['config'].values())}", flush=True)
 
         calls = []
         with session:
@@ -83,7 +83,7 @@ def main():
                     output = session.run_model("prefill", normalized)
                     attention_ms = (time.perf_counter_ns() - start) / 1e6
                     call = {"phase": phase,
-                            **request_breakdown(before, session.stats(), weight_stages, attention_ms),
+                            **request_breakdown(before, session.stats(), weight_kernels, attention_ms),
                             "cosine": torch.nn.functional.cosine_similarity(
                                 output.flatten().double(), reference.flatten().double(), dim=0).item()}
                     calls.append(call)
@@ -102,8 +102,8 @@ def main():
         "weight_operations": 2 * SEQUENCE * model.config.hidden_size * (block.heads + 2 * block.kv_heads) * block.head_dim,
         # QK^T와 PV의 유효 연산 수는 묶음과 무관하다. executed_operations와 비교하면 0 블록 계산량이 나온다.
         "useful_activation_operations": 2 * (2 * SEQUENCE * SEQUENCE * block.head_dim * block.heads),
-        "executed_activation_operations": sum(stage["executed_operations"] for stage in stages
-                                              if stage["kind"] == "activation"),
+        "executed_activation_operations": sum(kernel["executed_operations"] for kernel in kernels
+                                              if kernel["kind"] == "activation"),
     }
     print(f"summary attention_ms={summary['attention_ms']:.1f} " + " ".join(
         f"{name}={value:.1f}" for name, value in summary["kinds"].items()), flush=True)
@@ -114,7 +114,7 @@ def main():
         "qk_heads": args.qk_heads, "pv_heads": args.pv_heads, "kv": args.kv,
         "compile_ms": compile_ms, "session_open_ms": session.open_ms, "session_close_ms": session.close_ms,
         "memory": memory_record(session.memory),
-        "config_report": config_report, "memory_table": memory_table, "stages": stages,
+        "config_report": config_report, "memory_table": memory_table, "kernels": kernels,
         "calls": calls, "summary": summary,
     }
     (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

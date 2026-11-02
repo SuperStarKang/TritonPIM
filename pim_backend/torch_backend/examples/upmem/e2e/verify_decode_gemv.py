@@ -52,7 +52,7 @@ def main():
     parser.add_argument("--heads", type=int, default=32)
     parser.add_argument("--positions", type=int, default=1152, help="key/value cache token positions")
     parser.add_argument("--cache", default=DEFAULT_CACHE_PATH)
-    parser.add_argument("--max-benchmarks", type=int, default=20, help="per stage class")
+    parser.add_argument("--max-benchmarks", type=int, default=20, help="per kernel class")
     parser.add_argument("--max-generations", type=int, default=10)
     parser.add_argument("--local-capacity-limit-bytes", type=int, required=True,
                         help="WRAM bytes per DPU for Block Group buffers; the rest holds tasklet stacks")
@@ -76,10 +76,10 @@ def main():
         )
         session = compiled.session
         plan, = session.plans["decode"]
-        for stage in plan.stages:
-            config = stage.config
-            print(f"stage={stage.name} mnk={tuple(stage.shape)} instances={stage.instance_count} "
-                  f"p_b={stage.p_b} weight_mask={stage.weight_mask} "
+        for kernel in plan.kernels:
+            config = kernel.config
+            print(f"kernel={kernel.name} mnk={tuple(kernel.shape)} instances={kernel.instance_count} "
+                  f"p_b={kernel.p_b} weight_mask={kernel.weight_mask} "
                   f"P=({config.p_m},{config.p_n},{config.p_k})", flush=True)
         with session:
             outputs = session.run_model("decode", *inputs)

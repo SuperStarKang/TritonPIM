@@ -71,7 +71,7 @@ def main():
         plans = session.plans["prefill"]
         memory = session.memory
         prefill = memory.phases["prefill"]
-        print(f"compile_ms={compile_ms:.1f} layers={len(plans)} stages/layer={len(plans[0].stages)} "
+        print(f"compile_ms={compile_ms:.1f} layers={len(plans)} kernels/layer={len(plans[0].kernels)} "
               f"slots={prefill.slots} groups={prefill.groups} bytes_per_fpga={memory.bytes_per_unit} "
               f"capacity={memory.capacity_bytes}", flush=True)
 
@@ -95,7 +95,7 @@ def main():
                     breakdown = {key: {field: value - before["breakdown"][key][field]
                                        for field, value in record.items() if field != "jobs"}
                                  for key, record in after["breakdown"].items()}
-                    # stage를 합친 호출 종류별 합계. other = wall - native 합 (omp, lock, ctypes 등).
+                    # kernel을 합친 호출 종류별 합계. other = wall - native 합 (omp, lock, ctypes 등).
                     phases = {}
                     for kind in ("upload", "run"):
                         records = [record for key, record in breakdown.items()
@@ -148,8 +148,8 @@ def main():
                       "token_text": tokenizer.decode([reference_token])},
         "compile_ms": compile_ms, "config_report": config_report, "session_open_ms": session.open_ms, "session_close_ms": session.close_ms,
         "memory": memory_record(memory),
-        "stages": [{"name": stage.name, "mnk": list(stage.shape), "instances": stage.instance_count,
-                    "batch_rounds": stage.batch_rounds} for stage in plans[0].stages],
+        "kernels": [{"name": kernel.name, "mnk": list(kernel.shape), "instances": kernel.instance_count,
+                    "batch_rounds": kernel.batch_rounds} for kernel in plans[0].kernels],
         "calls": calls, "session_totals": session_totals,
     }
     (args.report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

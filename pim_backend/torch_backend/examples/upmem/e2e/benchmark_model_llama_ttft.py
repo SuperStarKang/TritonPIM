@@ -2,8 +2,8 @@
 
 Run 1024 tokens, every layer, 2048 DPUs and 16 tasklets. --kv share|repeat as
 e2e/llama_workloads.py. compile_model tunes every
-stage class of the first layer, compiles all layers and plans the MRAM slots
-before the DPUs are opened. No stage reads a device key/value cache here, so the
+kernel class of the first layer, compiles all layers and plans the MRAM slots
+before the DPUs are opened. No kernel reads a device key/value cache here, so the
 memory table reserves none; the cache stays on the CPU. Two
 identical requests follow: cold TTFT includes
 one weight push per layer group; warm TTFT pushes again only when there is more
@@ -49,7 +49,7 @@ def main():
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--kv", choices=KV_MODES, default="share", help="how a query head reads its KV head")
     parser.add_argument("--cache", default=DEFAULT_CACHE_PATH)
-    parser.add_argument("--max-benchmarks", type=int, default=20, help="per stage class")
+    parser.add_argument("--max-benchmarks", type=int, default=20, help="per kernel class")
     parser.add_argument("--max-generations", type=int, default=10)
     parser.add_argument("--local-capacity-limit-bytes", type=int, required=True,
                         help="WRAM bytes per DPU for Block Group buffers; the rest holds tasklet stacks")
@@ -98,9 +98,9 @@ def main():
               f"bytes_per_unit={memory.bytes_per_unit} capacity={memory.capacity_bytes} "
               f"tuning_ms={compile_report['phases']['prefill']['tuning_ms']:.1f} "
               f"compile_ms={compile_report['compile_ms']:.1f}", flush=True)
-        for stage_class in compile_report["phases"]["prefill"]["stage_classes"]:
-            selected = stage_class["selected"]
-            print(f"  {stage_class['label']}: measured={stage_class['measured']} "
+        for kernel_class in compile_report["phases"]["prefill"]["kernel_classes"]:
+            selected = kernel_class["selected"]
+            print(f"  {kernel_class['label']}: measured={kernel_class['measured']} "
                   f"E_ms={selected['execution_ms']:.3f} U_ms={selected['first_upload_ms']:.3f} "
                   f"config={tuple(selected['config'].values())}", flush=True)
 
@@ -109,22 +109,22 @@ def main():
             plans = session.plans["prefill"]
             layer_plans = []
             for plan in plans:
-                stages = [{
-                    "name": stage.name,
-                    "mnk": list(stage.shape),
-                    "instances": stage.instance_count,
-                    "p_b": stage.p_b,
-                    "batch_rounds": stage.batch_rounds,
-                    "mnk_rounds": list(stage.mnk_rounds),
-                    "execution_extent": list(stage.config.execution_extent),
-                    "config": asdict(stage.config),
-                    "expected_launches": stage.batch_rounds * math.prod(stage.mnk_rounds),
-                    "program": stage.program,
-                } for stage in plan.stages]
+                kernels = [{
+                    "name": kernel.name,
+                    "mnk": list(kernel.shape),
+                    "instances": kernel.instance_count,
+                    "p_b": kernel.p_b,
+                    "batch_rounds": kernel.batch_rounds,
+                    "mnk_rounds": list(kernel.mnk_rounds),
+                    "execution_extent": list(kernel.config.execution_extent),
+                    "config": asdict(kernel.config),
+                    "expected_launches": kernel.batch_rounds * math.prod(kernel.mnk_rounds),
+                    "program": kernel.program,
+                } for kernel in plan.kernels]
                 layer_plans.append({
-                    "layer": plan.index, "stages": stages,
-                    "expected_launches": sum(stage["expected_launches"] for stage in stages),
-                    # group 전송은 모든 DPU에 slot 크기만큼 보낸다(stage에 참여하지 않는 DPU에는 0).
+                    "layer": plan.index, "kernels": kernels,
+                    "expected_launches": sum(kernel["expected_launches"] for kernel in kernels),
+                    # group 전송은 모든 DPU에 slot 크기만큼 보낸다(kernel에 참여하지 않는 DPU에는 0).
                     "upload_bytes": session.num_units * plan.weight_bytes_per_unit,
                     "memory": plan.backend_plan,
                 })

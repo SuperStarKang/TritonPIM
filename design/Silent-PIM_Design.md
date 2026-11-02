@@ -489,8 +489,8 @@ stub은 `-O3`로 빌드한다.
 | region | table을 조각 경계에서 잘라 region 하나 ≤ 1023 × 2 MiB(`MAX_REGION_BYTES`). region = FPGA마다 `pim_malloc` 하나 + 같은 크기의 host shadow. cache 항목은 별도 region에 묶는다 |
 | 정렬 | operand 크기를 256 KiB(`OPERAND_ALIGNMENT`)로 올려 모든 offset을 정렬한다 |
 | context | `aimx_model_create`가 slot마다 buffer를 table 주소(va), 용량, host shadow 위치에 놓는다 |
-| slot 공유 | slot을 공유하는 layer들은 그 slot 첫 layer의 context·descriptor chain을 함께 쓴다. `_create_stage`는 `slot_bytes`, table 종류, offset, job 수가 같아야 한다 |
-| chain | 물리 주소를 담으므로 slot마다 하나. `bind`에서 slot owner stage마다 `upload=3`으로 한 번 만들어 올린다(`chain_build_ms`) |
+| slot 공유 | slot을 공유하는 layer들은 그 slot 첫 layer의 context·descriptor chain을 함께 쓴다. `_create_kernel`은 `slot_bytes`, table 종류, offset, job 수가 같아야 한다 |
+| chain | 물리 주소를 담으므로 slot마다 하나. `bind`에서 slot owner kernel마다 `upload=3`으로 한 번 만들어 올린다(`chain_build_ms`) |
 
 resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`select_layer_config`).
 여러 round가 같은 buffer에 다른 weight tile을 올리면 상주가 성립하지 않기 때문이다.
@@ -505,20 +505,20 @@ resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`se
 
 ### 8.4 key/value cache 상주
 
-host cache는 layer마다 `[kv_heads, positions, head_dim]`이다. cache stage의 B는 token-row view
-`[positions, kv_heads × head_dim]`의 열 window(연속된 KV head를 열로 이어 붙인 것, `stage.kv_windows`,
+host cache는 layer마다 `[kv_heads, positions, head_dim]`이다. cache kernel의 B는 token-row view
+`[positions, kv_heads × head_dim]`의 열 window(연속된 KV head를 열로 이어 붙인 것, `kernel.kv_windows`,
 `residency.token_rows`)이거나 그 전치(QK의 B = Kᵀ)다.
 
 | 항목 | 내용 |
 | --- | --- |
-| 실행 | cache stage는 `devices = 1`, batch round 1회여야 한다(`_create_stage`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
-| 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 stage하지 않는다 |
+| 실행 | cache kernel은 `devices = 1`, batch round 1회여야 한다(`_create_kernel`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
+| 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 kernel하지 않는다 |
 | 배치 | B 행 r, 열 c는 panel `(r // ur, c // uc)`(row-major), panel 안 `(r % ur, c % uc)`(`_kv_offsets`, `pim_model_slot_layout`) |
-| 쓰기 | `write_kv`는 B operand이고 stage layout이 비전치인 cache만 받는다. 위치를 대기열에 넣고, 다음 cache stage 실행 직전(`_push_kv`)에 region host shadow에 bf16으로 조립한 뒤 (항목, FPGA)마다 바뀐 byte 구간 `[최소 offset, 최대 offset]` 하나를 `aimx_model_push_ranges`로 보낸다 |
-| 대조 | stage의 첫 push에서 cache 전체를 stub pack(upload 2)으로 조립한 결과와 계산한 배치를 비교한다(`_check_kv_layout`) |
+| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. 위치를 대기열에 넣고, 다음 cache kernel 실행 직전(`_push_kv`)에 region host shadow에 bf16으로 조립한 뒤 (항목, FPGA)마다 바뀐 byte 구간 `[최소 offset, 최대 offset]` 하나를 `aimx_model_push_ranges`로 보낸다 |
+| 대조 | kernel의 첫 push에서 cache 전체를 stub pack(upload 2)으로 조립한 결과와 계산한 배치를 비교한다(`_check_kv_layout`) |
 | 비용 | V(B 행 = 위치)는 새 위치의 행 구간만 보낸다. Kᵀ(B 열 = 위치)는 새 위치가 모든 행에 걸쳐 있어 구간이 그 panel의 거의 전체가 된다 |
 
-cache 항목의 offset은 layer마다 다르다. slot을 공유하는 layer들은 `_create_stage`의 offset
+cache 항목의 offset은 layer마다 다르다. slot을 공유하는 layer들은 `_create_kernel`의 offset
 일치 조건을 통과하지 못하므로, cache를 읽는 AiMX decode는 layer마다 slot이 따로인
 **group 하나**(모든 layer 상주)에서만 실행된다.
 
@@ -538,15 +538,15 @@ cache 항목의 offset은 layer마다 다르다. slot을 공유하는 layer들�
   하한을 계산한다(GEMV는 §5.2의 전치 크기). `allocation_reason`은 단일 할당 ≤ 1023 × 2 MiB,
   bank 사용량 ≤ `bank_capacity_limit_bytes`를 검사한다. 최종 판정은 lowering의 용량 검사다.
 - `mapping_reason`을 두지 않으므로 `p_k > 1`도 후보다(§5.8).
-- cache stage: `resident_operand_reason`은 상주 B가 `roundup(K,256) × roundup(N,4096)`보다 크게
+- cache kernel: `resident_operand_reason`은 상주 B가 `roundup(K,256) × roundup(N,4096)`보다 크게
   저장되는 config를 거부하고, `resident_operand_config`는 그 조건을 만족하는 config 하나
   (Group m = batch, n = min(4096, N), k = min(256, K), Tile이 문제 전체)를 탐색 초기값으로 낸다.
 
-**GEMM batch는 GEMM마다 정한다.** `AiMXModel.stage_target(problem)`이 GEMM의 batch를
+**GEMM batch는 GEMM마다 정한다.** `AiMXModel.kernel_target(problem)`이 GEMM의 batch를
 `min(spec batch, M 이상인 가장 작은 2의 거듭제곱)`으로 바꾼 spec을 돌려주고,
 `block(problem)`이 Block m을 `min(8, batch)`로 둔다. 한 B 행을 batch 행이 함께 읽으므로
 M ≥ 8이면 8(B 재읽기 최소), M < 8이면 M에 맞춘 값이 output block 행 padding을 없앤다.
-torch 경로의 탐색(`tune_stage_class`), 기록 조회(`select_layer_config`), compile
+torch 경로의 탐색(`tune_kernel_class`), 기록 조회(`select_layer_config`), compile
 (`resolve_execution`), packing 비용(`fx_packing._cost`)이 모두 이 spec을 쓰므로 기록 key가
 일치한다. spec의 `batch`는 상한이다. GEMV는 batch 1 고정이라 spec을 바꾸지 않는다.
 
@@ -563,7 +563,7 @@ torch 경로에서 M = 1 또는 N = 1인 GEMM은 matvec 문제로 바뀐다(`exe
 | --- | --- |
 | `examples/silent_pim/autotune_gemm.py` | GEMM 탐색, `--profile-only`로 단일 FPGA profiling |
 | `examples/silent_pim/autotune_gemv.py` | GEMV 탐색(rel L2 ≤ 2% 판정), `--profile-only` |
-| `torch_backend` (`model_compile.tune_stage_class`) | 모델 stage |
+| `torch_backend` (`model_compile.tune_kernel_class`) | 모델 kernel |
 
 GEMV 단일 FPGA profiling의 정확도 검사(`autotuner/gemv.py`)는 `x[::256] = 1`, 기대값
 `ceil(K/256)`이다. ones·ones는 부분합이 1024를 넘어 vACC가 작은 곱을 버린다(§11.3).
@@ -671,5 +671,5 @@ compiler는 FP32 누산이나 CPU와의 bit 일치를 약속하지 않는다.
 | GEMV 커널의 rank-1 masked x/y | 예제 커널은 full-block만 허용한다 (`examples/silent_pim/gemv.py`) |
 | A 재배치 융합 / host에서 Arel 직접 생성 | 미구현. 채널마다 다른 vecA는 실측 확인, 설계 보류 ([AiMX_ChannelUnits.md](AiMX_ChannelUnits.md)) |
 | 모델 session의 phase 둘 이상 | 미구현 (`AiMXModelRuntime.place`). 예제는 prefill과 decode phase를 따로 compile한다 (`torch_backend/examples/aimx/run_aimx_{prefill,decode}.sh`) |
-| cache stage의 slot 공유 | 불가 (§8.4). cache를 읽는 decode는 group 하나 |
+| cache kernel의 slot 공유 | 불가 (§8.4). cache를 읽는 decode는 group 하나 |
 | stage와 invoke 겹치기 | 없음. `pim_exec`가 동기이고 FPGA마다 host thread 하나. 모델 경로는 다음 group의 host pack만 실행과 겹친다 |

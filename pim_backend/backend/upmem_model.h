@@ -28,7 +28,7 @@ struct upmem_model_kernel {
     uint32_t addresses[3];
     uint32_t sizes[3];
     void **pointers[3];
-    // host 조립 pool. upmem_model_pools_acquire가 잡고 release가 놓는다 (그 사이에만 stage 호출 가능).
+    // host 조립 pool. upmem_model_pools_acquire가 잡고 release가 놓는다 (그 사이에만 kernel 호출 가능).
     void **pools;
     uint64_t *pool_bytes;
     uint32_t pool_count;
@@ -44,7 +44,7 @@ struct upmem_model_kernel {
 };
 
 // 한 layer group의 weight를 MRAM 연속 영역 [base, base + bytes)로 한 번에 보내는 block 표.
-// block은 MRAM 주소 순서이고, DPU마다 stage pool의 배치된 weight 또는 zeros를 가리킨다.
+// block은 MRAM 주소 순서이고, DPU마다 kernel pool의 배치된 weight 또는 zeros를 가리킨다.
 struct upmem_model_group {
     struct dpu_set_t set;
     uint32_t units;

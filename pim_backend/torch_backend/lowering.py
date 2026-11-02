@@ -176,7 +176,7 @@ def make_pim_gemm_lowering(config: PIMTorchConfig, output_dtypes):
         if problem.compute_kind == "matvec":
             # 출력 행이 하나면(M = 1) 행렬이 B 쪽이다. GEMV template은 행렬을 실행 시 stride로
             # 읽고 host 배치(AiMX stage, UPMEM pack)도 stride를 따르므로, checkpoint weight의 전치
-            # view를 복사하지 않고 받는다. 연속 사본을 끼우면 model stage가 넘기는 weight와 kernel
+            # view를 복사하지 않고 받는다. 연속 사본을 끼우면 model kernel이 넘기는 weight와 kernel
             # 인자가 달라진다.
             return generate_pim_gemv_template(
                 mat1_r, mat2_r, out_layout, execution,

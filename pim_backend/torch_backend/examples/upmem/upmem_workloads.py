@@ -15,7 +15,7 @@ two CSV files in <report-dir>, laid out like PIM-LLM's export_run_llm_breakdown.
                          breakdown item as detail_* (they add up to ttft_ms)
   gemm.csv               one row per PIM partition, the mean of the warm requests
 --variant turns weight residency (S) and FX packing (P) on or off (VARIANTS); all keeps
-both, as without it. --config-source analytical gives every stage class the config of
+both, as without it. --config-source analytical gives every kernel class the config of
 analytical_configs.py, measured once instead of tuned.
 """
 
@@ -42,7 +42,7 @@ import triton.backends.pim.driver as pim_driver
 
 from torch_backend import compile_model
 from torch_backend._autotuner import DEFAULT_CACHE_PATH
-from torch_backend.model import _LayerGemm
+from torch_backend.model import PIMKernel
 from e2e.benchmark_model_llama_ttft import ModelPrefillLayer
 from e2e.llama_workloads import KV_MODES
 from analytical_configs import ANALYTICAL_CONFIGS
@@ -84,7 +84,7 @@ def gemm_rows(records):
 
         native = {stage: mean(lambda run: run["native_ms"][stage]) for stage in NATIVE_STAGES}
         rows.append({
-            "partition": name, "stage": record["stage"], "m": m, "n": n, "k": k,
+            "partition": name, "kernel": record["kernel"], "m": m, "n": n, "k": k,
             "instances": record["instances"], "calls": mean(lambda run: run["calls"]),
             "wall_ms": mean(lambda run: run["wall_ms"]),
             "h2d_ms": native["h2d"], "kernel_ms": native["kernel"], "d2h_ms": native["d2h"],
@@ -106,7 +106,7 @@ def write_csv(path, rows):
 class PartitionTimer:
     """Wall time of every top-level partition and the native stage times of every PIM call.
 
-    A stage library resets pim_timing_ms when its host function is entered, so the
+    A kernel library resets pim_timing_ms when its host function is entered, so the
     forward hook reads it right after the call. Partitions keep their submodule name,
     which is the same in every layer, so the totals sum over the layers.
     """
@@ -115,14 +115,14 @@ class PartitionTimer:
         self.partitions = {}
         for plan in plans:
             for name, module in plan.graph.named_children():
-                stages = [child for child in module.modules() if isinstance(child, _LayerGemm)]
-                if len(stages) > 1:
-                    raise ValueError(f"layer {plan.index} {name} holds {len(stages)} PIM stages")
-                stage = stages[0] if stages else None
-                timing = None if stage is None else (
-                    (ctypes.c_double * len(NATIVE_STAGES)).in_dll(stage.library, "pim_timing_ms"))
+                kernels = [child for child in module.modules() if isinstance(child, PIMKernel)]
+                if len(kernels) > 1:
+                    raise ValueError(f"layer {plan.index} {name} holds {len(kernels)} PIM kernels")
+                kernel = kernels[0] if kernels else None
+                timing = None if kernel is None else (
+                    (ctypes.c_double * len(NATIVE_STAGES)).in_dll(kernel.library, "pim_timing_ms"))
                 module.register_forward_pre_hook(self.start)
-                module.register_forward_hook(partial(self.stop, name, stage, timing))
+                module.register_forward_hook(partial(self.stop, name, kernel, timing))
 
     def reset(self):
         self.partitions = {}
@@ -130,18 +130,18 @@ class PartitionTimer:
     def start(self, module, args):
         self.started = time.perf_counter_ns()
 
-    def stop(self, name, stage, timing, module, args, output):
+    def stop(self, name, kernel, timing, module, args, output):
         elapsed = (time.perf_counter_ns() - self.started) / 1e6
         if name not in self.partitions:
             self.partitions[name] = {"where": "CPU", "calls": 0, "wall_ms": 0.0}
-            if stage is not None:
+            if kernel is not None:
                 self.partitions[name].update(
-                    where="PIM", stage=stage.name, mnk=list(stage.shape),
-                    instances=stage.instance_count, native_ms=dict.fromkeys(NATIVE_STAGES, 0.0))
+                    where="PIM", kernel=kernel.name, mnk=list(kernel.shape),
+                    instances=kernel.instance_count, native_ms=dict.fromkeys(NATIVE_STAGES, 0.0))
         record = self.partitions[name]
         record["calls"] += 1
         record["wall_ms"] += elapsed
-        if stage is not None:
+        if kernel is not None:
             for stage_name, value in zip(NATIVE_STAGES, timing, strict=True):
                 record["native_ms"][stage_name] += value
 
@@ -197,7 +197,7 @@ def run_request(session, model, tokenizer, prompt, seq, timer):
         "host_layout_ms": sum(native[name] for name in HOST_LAYOUT_STAGES),
         "invoke_outside_native_ms": transfers["invoke_ms"] - sum(native.values()),
     }
-    # Python, partition 사이 FX 처리, _LayerGemm의 입력 contiguous·출력 할당, exit_layer
+    # Python, partition 사이 FX 처리, PIMKernel의 입력 contiguous·출력 할당, exit_layer
     breakdown["other_ms"] = ttft_ms - sum(breakdown.values())
 
     return {
@@ -273,7 +273,7 @@ def run_llama(args, inductor_overrides, runtime_options):
                       flush=True)
         for name, record in requests[-1]["partitions"].items():
             if record["where"] == "PIM":
-                print(f"  {name} stage={record['stage']} mnk={record['mnk']} calls={record['calls']} "
+                print(f"  {name} kernel={record['kernel']} mnk={record['mnk']} calls={record['calls']} "
                       f"wall_ms={record['wall_ms']:.3f} h2d_ms={record['native_ms']['h2d']:.3f} "
                       f"kernel_ms={record['native_ms']['kernel']:.3f} "
                       f"d2h_ms={record['native_ms']['d2h']:.3f}", flush=True)
@@ -284,7 +284,7 @@ def run_llama(args, inductor_overrides, runtime_options):
         "scope": "prefill requests to the first greedy token ID; no decode steps",
         "measurement_scope": (
             "tokenize, embedding, every layer (weight push when the group is not resident, "
-            "CPU partitions, PIM stages), KV kept on CPU, last-token norm/lm_head/argmax; "
+            "CPU partitions, PIM kernels), KV kept on CPU, last-token norm/lm_head/argmax; "
             "excludes checkpoint load, quantization, model compile and resource open/close"
         ),
         "checkpoint": str(args.checkpoint.resolve()),
@@ -340,11 +340,11 @@ def main(description, inductor_overrides, runtime_options):
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
                         help="weight residency (S) and FX packing (P): base, S, P or all")
     parser.add_argument("--config-source", choices=("autotune", "analytical"), default="autotune",
-                        help="autotune: measured search per stage class; analytical: analytical_configs.py")
+                        help="autotune: measured search per kernel class; analytical: analytical_configs.py")
     parser.add_argument("--local-capacity-limit-bytes", type=int, required=True,
                         help="WRAM bytes per DPU for Block Group buffers; the rest holds tasklet stacks")
     parser.add_argument("--cache", default=DEFAULT_CACHE_PATH)
-    parser.add_argument("--max-benchmarks", type=int, default=20, help="per stage class")
+    parser.add_argument("--max-benchmarks", type=int, default=20, help="per kernel class")
     parser.add_argument("--max-generations", type=int, default=10)
     # config 선택에서 한 번 올린 weight를 쓰는 prefill 실행 횟수 (resident R·E + U, reloaded R·(E + U))
     parser.add_argument("--prefill-repeats", type=int, default=1)

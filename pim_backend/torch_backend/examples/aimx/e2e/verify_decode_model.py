@@ -6,7 +6,7 @@ references, all from the same prompt:
   hf     Hugging Face greedy generation (BF16, its own attention): is the text sensible
   cpu    the same decode layers eagerly on the CPU (BF16 GEMMs): what AiMX must reproduce
   forced AiMX fed the cpu tokens at every step: argmax agreement and logits relative L2
-The report also gives the memory plan per FPGA (weights, key/value cache) and, per stage,
+The report also gives the memory plan per FPGA (weights, key/value cache) and, per kernel,
 the wall time of one call with its native breakdown (layout, transfer, invoke).
 
   python verify_decode_model.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
@@ -99,12 +99,12 @@ def main():
         "bytes_per_fpga": memory.bytes_per_unit, "capacity_bytes": memory.capacity_bytes,
     }
     print(f"memory per FPGA: {memory_report}", flush=True)
-    stages = [{"name": stage.name, "mnk": list(stage.shape), "instances": stage.instance_count,
-               "kv": None if stage.kv is None else list(stage.kv), "p_b": stage.p_b,
-               "rounds": stage.batch_rounds, "config": list(stage.config.key())}
-              for stage in compiled.session.plans["decode"][0].stages]
-    for stage in stages:
-        print(f"  stage {stage}", flush=True)
+    kernels = [{"name": kernel.name, "mnk": list(kernel.shape), "instances": kernel.instance_count,
+               "kv": None if kernel.kv is None else list(kernel.kv), "p_b": kernel.p_b,
+               "rounds": kernel.batch_rounds, "config": list(kernel.config.key())}
+              for kernel in compiled.session.plans["decode"][0].kernels]
+    for kernel in kernels:
+        print(f"  kernel {kernel}", flush=True)
 
     with compiled.session as session:
         prompt_caches = copy.deepcopy(caches)
@@ -152,7 +152,7 @@ def main():
         "step_ms": {"cpu_median": statistics.median(cpu_ms), "aimx_first": aimx_ms[0],
                     "aimx_median": statistics.median(steps), "aimx_all": aimx_ms},
         "kv": {name: stats[name] for name in ("kv_bytes", "kv_push_ms", "kv_layout_check_ms")},
-        "memory": memory_report, "stages": stages, "stage_ms_per_call": stage_ms,
+        "memory": memory_report, "kernels": kernels, "kernel_ms_per_call": stage_ms,
     }
     for name, value in report["agreement"].items():
         print(f"{name}: {value}", flush=True)

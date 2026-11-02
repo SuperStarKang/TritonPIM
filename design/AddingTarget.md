@@ -121,7 +121,7 @@ feature, model compile 경로는 이 메서드만 부른다. 검사 결과나 ta
 |---|---|---|
 | `launch_timing_name` | 필수 | 동기 device 실행 시간 이름 (UPMEM `kernel`, AiMX `invoke`) |
 | `gemm_profile_spec`, `gemv_profile_spec` | 필수 | profiling 시작 Block/Group과 dtype (`PIMGemmProfileSpec`, `PIMGemvProfileSpec`) |
-| `stage_target(problem)` | spec 그대로 | GEMM 하나를 tuning·compile할 spec (AiMX: GEMM batch를 M에 맞춤) |
+| `kernel_target(problem)` | spec 그대로 | GEMM 하나를 tuning·compile할 spec (AiMX: GEMM batch를 M에 맞춤) |
 | `block(problem)` | `TRITON_BLOCK` | Triton Block (AiMX matmul: Block m ≤ batch) |
 | `problem_reason(problem)` | None | 지원 연산·dtype 제한 (AiMX: matmul/matvec, BF16/F16/F32) |
 | `group_reason(problem, extent)` | None | Block Group 하나의 계산 가능 여부 (UPMEM: tasklet 분할, AiMX: 연산 단위) |
@@ -171,11 +171,11 @@ Adapter는 `RuntimeBackend` protocol을 구현한다.
 | `stats()`, `close()` | 실행 후 | 누적 전송 byte·launch 수, 자원 해제 |
 
 `adapter.model`(현재 `UPMEMModelRuntime`, `AiMXModelRuntime`)은 `PIMSession`과
-torch backend가 직접 부르는 `compile_invocation(stage, physical_inputs)`,
-`enter_layer`/`exit_layer`, `run(stage, matrices, output)`,
-`write_kv(stage, cache, start, stop)`를 구현한다. `compile_invocation`이 돌려주는
+torch backend가 직접 부르는 `compile_invocation(kernel, physical_inputs)`,
+`enter_layer`/`exit_layer`, `run(kernel, matrices, output)`,
+`write_kv(kernel, cache, start, stop)`를 구현한다. `compile_invocation`이 돌려주는
 객체는 `current_invocation`에 걸려 launcher 대신 `launch(launcher, bundle, entry, grid,
-arguments)`로 stage를 만든다. 세부는 [ModelRuntime 설계](ModelRuntime_Design.md)를
+arguments)`로 kernel을 만든다. 세부는 [ModelRuntime 설계](ModelRuntime_Design.md)를
 따른다.
 
 ## 8. 확인 항목

@@ -8,7 +8,7 @@ read it in place from the top of every DPU's MRAM; the prefill weights may use t
 since the cache is written only when decode starts. After each prefill layer its prompt
 positions, and every TAIL decode steps the last TAIL positions of every layer, are queued;
 in between, the decode layers read those positions from the host cache on the CPU. Right
-before the first cache stage of the next step runs, every queued position goes into the
+before the first cache kernel of the next step runs, every queued position goes into the
 host image of the cache and the whole cache range goes out in one transfer, at the same
 offset on every DPU. The cache scales stay on the host. The
 first decode step includes the decode weight upload, which overwrites the prefill
@@ -24,7 +24,7 @@ Compile and resource open/close are excluded. --units sets the DPU count (2048 a
 --variant turns weight and cache residency (S) and FX packing (P) on or off
 (upmem_workloads.VARIANTS); without S the cache stays on the host and every decode step
 sends it as an operand, and all keeps both, as without it. --config-source analytical gives
-every stage class the config of analytical_configs.py, measured once instead of tuned.
+every kernel class the config of analytical_configs.py, measured once instead of tuned.
 
   ../cmd.sh benchmark_model_llama_generate.py --checkpoint <dir> --prompt-file prompt.txt \\
       --report-dir <dir> --local-capacity-limit-bytes <bytes>
@@ -60,7 +60,7 @@ from analytical_configs import ANALYTICAL_CONFIGS
 
 
 def plan_launches(plan):
-    return sum(stage.batch_rounds * math.prod(stage.mnk_rounds) for stage in plan.stages)
+    return sum(kernel.batch_rounds * math.prod(kernel.mnk_rounds) for kernel in plan.kernels)
 
 
 def step_breakdown(step_ms, layers_ms, totals, partitions):
@@ -82,7 +82,7 @@ def step_breakdown(step_ms, layers_ms, totals, partitions):
         "host_layout_ms": sum(native[name] for name in HOST_LAYOUT_STAGES),
         "invoke_outside_native_ms": totals["invoke_ms"] - sum(native.values()),
     }
-    # partition 사이 FX 처리, _LayerGemm의 입력 contiguous·출력 할당, exit_layer
+    # partition 사이 FX 처리, PIMKernel의 입력 contiguous·출력 할당, exit_layer
     breakdown["other_ms"] = step_ms - sum(breakdown.values())
     return breakdown
 
@@ -100,7 +100,7 @@ def main():
     parser.add_argument("--run-steps", type=int, default=None,
                         help="decode steps the request runs (default --max-new-tokens - 1); "
                              "the cache size and the config selection still use --max-new-tokens")
-    parser.add_argument("--max-benchmarks", type=int, default=20, help="per stage class")
+    parser.add_argument("--max-benchmarks", type=int, default=20, help="per kernel class")
     parser.add_argument("--max-generations", type=int, default=10)
     parser.add_argument("--local-capacity-limit-bytes", type=int, required=True,
                         help="WRAM bytes per DPU for Block Group buffers; the rest holds tasklet stacks")
@@ -108,7 +108,7 @@ def main():
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
                         help="weight and cache residency (S) and FX packing (P): base, S, P or all")
     parser.add_argument("--config-source", choices=("autotune", "analytical"), default="autotune",
-                        help="autotune: measured search per stage class; analytical: analytical_configs.py")
+                        help="autotune: measured search per kernel class; analytical: analytical_configs.py")
     args = parser.parse_args()
     stationary, packing = VARIANTS[args.variant]
     logging.basicConfig(level=logging.INFO)
@@ -153,9 +153,9 @@ def main():
         prefill = memory.phases["prefill"]
         decode = memory.phases["decode"]
         for phase in ("prefill", "decode"):
-            for stage_class in compile_report["phases"][phase]["stage_classes"]:
-                selected = stage_class["selected"]
-                print(f"  {phase} {stage_class['label']}: measured={stage_class['measured']} "
+            for kernel_class in compile_report["phases"][phase]["kernel_classes"]:
+                selected = kernel_class["selected"]
+                print(f"  {phase} {kernel_class['label']}: measured={kernel_class['measured']} "
                       f"E_ms={selected['execution_ms']:.3f} U_ms={selected['first_upload_ms']:.3f} "
                       f"config={tuple(selected['config'].values())}", flush=True)
         print(f"prefill groups={prefill.groups} decode groups={decode.groups} kv_bytes={memory.kv_bytes} "
@@ -170,8 +170,8 @@ def main():
             if tuple(input_ids.shape) != (1, args.prompt_tokens):
                 raise ValueError(f"the prompt must contain at least {args.prompt_tokens} tokens including "
                                  f"special tokens")
-            decode_stages = {(stage.name, tuple(stage.shape)): stage
-                             for plan in session.plans["decode"] for stage in plan.stages}
+            decode_kernels = {(kernel.name, tuple(kernel.shape)): kernel
+                             for plan in session.plans["decode"] for kernel in plan.kernels}
             # step별 decode layer 전체(session.run_model) 시간, 그 step의 runtime 계수 증가분,
             # partition 기록. 계수는 Python dict만 읽으므로 step 시간에 native 호출을 더하지 않는다.
             decode_layers_ms = []
@@ -215,8 +215,8 @@ def main():
                     run_decode, store)
             after = session.stats()
             transfers = {name: after[name] - before[name] for name in before}
-            stage_times = {key: dict(times) for key, times in session.backend.model.stage_times.items()
-                           if key in decode_stages}
+            kernel_times = {key: dict(times) for key, times in session.backend.model.kernel_times.items()
+                           if key in decode_kernels}
 
     # decode가 group 하나면 첫 step만 decode weight를 올리고, 아니면 step마다 모든 group을 올린다.
     expected_pushes = prefill.groups + (decode.groups if decode.groups == 1 else decode.groups * run_steps)
@@ -230,17 +230,17 @@ def main():
                                                          strict=True)]
     decode_kv_push_ms = [totals["kv_push_ms"] for totals in decode_totals]
     # 첫 step은 decode weight 업로드, prefill cache 전송, 배치 대조를 포함하므로 따로 두고 나머지를 평균한다.
-    # stage 시간은 step마다 같은 일을 하므로 전체 합을 step 수로 나눈다.
+    # kernel 시간은 step마다 같은 일을 하므로 전체 합을 step 수로 나눈다.
     breakdown = {
         "step_ms": statistics.mean(step_ms[1:]),
         "decode_layers_ms": statistics.mean(decode_layers_ms[1:]),
         **{name: statistics.mean(step[name] for step in breakdowns[1:]) for name in breakdowns[0]},
-        "stages": [{"name": name, "mnk": list(mnk), "instances": decode_stages[name, mnk].instance_count,
+        "kernels": [{"name": name, "mnk": list(mnk), "instances": decode_kernels[name, mnk].instance_count,
                     "calls_per_step": times["calls"] / run_steps,
                     "program_load_ms": times["program_load_ms"] / run_steps,
                     "invoke_ms": times["invoke_ms"] / run_steps,
                     "kv_push_ms": times["kv_push_ms"] / run_steps}
-                   for (name, mnk), times in stage_times.items()],
+                   for (name, mnk), times in kernel_times.items()],
     }
     # 보낸 step 하나의 cache 전송 시간: step i 끝에 store한 위치는 step i + 1에서 보낸다 (TAIL, 2·TAIL, ...).
     # 첫 전송(step TAIL) 전에 끝나는 요청에는 두 값이 없다.
@@ -255,8 +255,8 @@ def main():
         "scope": f"one request: {args.prompt_tokens}-token prefill, then {run_steps} greedy decode steps",
         "measurement_scope": (
             "first token: embedding, prefill layers, host key/value cache write and transfer queue, "
-            "norm/lm_head/argmax; decode step: embedding, decode layers (the first cache stage sends "
-            "the queued positions, if any, then the stages read the cache in place; the tail positions "
+            "norm/lm_head/argmax; decode step: embedding, decode layers (the first cache kernel sends "
+            "the queued positions, if any, then the kernels read the cache in place; the tail positions "
             "join on the CPU), host cache write of the new position and, every TAIL steps, the transfer "
             "queue, norm/lm_head/argmax; the first step also sends the prefill cache and checks "
             "the host layout once; excludes tokenization, compile and resource open/close"
@@ -306,10 +306,10 @@ def main():
     if run_steps > TAIL:
         print(f"  kv_push per flush={breakdown['kv_push_ms_per_flush']:.1f} ms", flush=True)
     print("  " + " ".join(f"{name}={breakdown[name]:.1f}" for name in breakdowns[0]), flush=True)
-    for stage in breakdown["stages"]:
-        print(f"  {stage['name']} mnk={tuple(stage['mnk'])} x{stage['instances']}: "
-              f"calls/step={stage['calls_per_step']:.0f} program_load={stage['program_load_ms']:.1f} "
-              f"invoke={stage['invoke_ms']:.1f} kv_push={stage['kv_push_ms']:.1f} ms/step", flush=True)
+    for kernel in breakdown["kernels"]:
+        print(f"  {kernel['name']} mnk={tuple(kernel['mnk'])} x{kernel['instances']}: "
+              f"calls/step={kernel['calls_per_step']:.0f} program_load={kernel['program_load_ms']:.1f} "
+              f"invoke={kernel['invoke_ms']:.1f} kv_push={kernel['kv_push_ms']:.1f} ms/step", flush=True)
     print(f"token_ids={result['tokens']}", flush=True)
     print(f"text={report['text']!r}", flush=True)
     print(f"Execution report saved to {args.report_dir.resolve() / 'report.json'} "

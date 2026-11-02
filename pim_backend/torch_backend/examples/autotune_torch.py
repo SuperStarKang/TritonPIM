@@ -144,8 +144,8 @@ def main():
 
         timings = tuple(
             (name, statistics.median(
-                sample[stage] for sample in stage_samples))
-            for stage, name in enumerate(pim_driver.TIMING_STAGES)
+                sample[kernel] for sample in stage_samples))
+            for kernel, name in enumerate(pim_driver.TIMING_STAGES)
         )
         correctness = None
         if args.dtype == "int8":

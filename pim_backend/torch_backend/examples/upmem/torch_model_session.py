@@ -48,8 +48,8 @@ def main():
         print(f"prepare_ms={(time.perf_counter() - start) * 1000:.3f} "
               f"slots={session.memory.slots} pinned={session.memory.pinned}")
         for plan in plans:
-            print(f"layer={plan.index} stages=" + str([
-                (stage.instance_count, stage.p_b, stage.batch_rounds) for stage in plan.stages]))
+            print(f"layer={plan.index} kernels=" + str([
+                (kernel.instance_count, kernel.p_b, kernel.batch_rounds) for kernel in plan.kernels]))
         session.reserve_kv(0, (5, 8, 32), torch.int8)
         session.append_kv(0, hidden[:, :1], hidden[:, 1:2])
         preserved_key, preserved_value = (value.clone() for value in session.kv_view(0))

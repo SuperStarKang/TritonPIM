@@ -1,6 +1,6 @@
 """Model compile time: tiling configs of one layer, then every layer compiled with them.
 
-compile_model analyzes the first layer into stage classes (after GEMM packing),
+compile_model analyzes the first layer into kernel classes (after GEMM packing),
 measures each class with its weights (or the key/value cache it reads) already
 resident, chooses the packing and one measured config per class together
 (select_configs), and compiles every layer with those configs without allocating
@@ -32,13 +32,13 @@ from ._autotuner import (
 )
 from .config import PIMTorchConfig
 from .model_policy import (
-    Footprint, StageClass, analyze_layer, max_stage_rounds, stage_constraint, stage_key,
+    Footprint, KernelClass, analyze_layer, max_kernel_rounds, kernel_constraint, kernel_key,
 )
 from .template import TORCH_GEMM_TEMPLATE_VERSION
 
 
-class StageModule(torch.nn.Module):
-    """One stage class alone: a weight GEMM, or its independent activation GEMM instances.
+class KernelModule(torch.nn.Module):
+    """One kernel class alone: a weight GEMM, or its independent activation GEMM instances.
 
     A key/value cache class takes the cache first, [instances, positions, width], and
     instance i reads cache[i], or its transpose, as its cache operand.
@@ -86,7 +86,7 @@ def random_tensor(dtype_name, shape):
     return torch.randn(*shape, dtype=dtype)
 
 
-def stage_inputs(key):
+def kernel_inputs(key):
     m, n, k = key.mnk
 
     def tensor(*shape):
@@ -105,15 +105,15 @@ def stage_inputs(key):
     return tuple(operand for _ in range(key.instances) for operand in (tensor(m, k), tensor(k, n)))
 
 
-def measure_stage(key, weights, session, config, *, warmup, repeat):
+def measure_kernel(key, weights, session, config, *, warmup, repeat):
     """E with the weights (or the key/value cache) already resident, U of one weight upload,
     and measured footprint.
 
-    session is open; the prepared stage is released afterwards and the units stay allocated.
+    session is open; the prepared kernel is released afterwards and the units stay allocated.
     The cache is not written: E does not depend on its values.
     """
-    module = StageModule(key, weights).eval()
-    inputs = stage_inputs(key)
+    module = KernelModule(key, weights).eval()
+    inputs = kernel_inputs(key)
 
     def configure(gemms, spec):
         return {gemm.node: PIMTorchConfig(spec=spec, config=config) for gemm in gemms}
@@ -122,34 +122,34 @@ def measure_stage(key, weights, session, config, *, warmup, repeat):
     torch._dynamo.reset()
     with torch.no_grad():
         plan, = session.prepare(
-            {"stage": ([module], inputs, configure)},
-            kv_inputs={"stage": lambda index, inputs: {KEY: inputs[0]}} if key.has_kv else None,
-        )["stage"]
-        stage, = plan.stages
-        # packing이 측정할 stage의 shape를 바꾸지 않았는지 확인한다.
-        if (tuple(stage.shape), stage.instance_count) != (key.mnk, key.instances):
-            raise ValueError(f"{key.label()}: the measured module became stage "
-                             f"{tuple(stage.shape)} x{stage.instance_count}")
+            {"kernel": ([module], inputs, configure)},
+            kv_inputs={"kernel": lambda index, inputs: {KEY: inputs[0]}} if key.has_kv else None,
+        )["kernel"]
+        kernel, = plan.kernels
+        # packing이 측정할 kernel의 shape를 바꾸지 않았는지 확인한다.
+        if (tuple(kernel.shape), kernel.instance_count) != (key.mnk, key.instances):
+            raise ValueError(f"{key.label()}: the measured module became kernel "
+                             f"{tuple(kernel.shape)} x{kernel.instance_count}")
         requirement, = session.backend.requirements([plan])
-        # stage library의 native 단계 시간. host 함수에 들어갈 때 0으로 되돌리므로 마지막 호출의 값이다.
+        # kernel library의 native 단계 시간. host 함수에 들어갈 때 0으로 되돌리므로 마지막 호출의 값이다.
         stage_names = pim_driver._STAGE_NAMES[session.spec.common_profile.target]
-        native = (ctypes.c_double * len(stage_names)).in_dll(stage.library, "pim_timing_ms")
+        native = (ctypes.c_double * len(stage_names)).in_dll(kernel.library, "pim_timing_ms")
         start = time.perf_counter_ns()
         session.backend.model.enter_layer(plan)
         upload_ms = (time.perf_counter_ns() - start) / 1e6
         for _ in range(warmup):
-            session.run_model("stage", *inputs)
-        # UPMEM model runtime은 stage마다 host 함수 호출 시간(pool 준비, 인자 채우기, 호출; program 적재 제외)을
+            session.run_model("kernel", *inputs)
+        # UPMEM model runtime은 kernel마다 host 함수 호출 시간(pool 준비, 인자 채우기, 호출; program 적재 제외)을
         # 쌓는다. torch/Python 호출을 뺀 이 구간을 total과 따로 남긴다 (ATiM time evaluator가 재는 함수 호출 구간).
-        stage_times = (session.backend.model.stage_times[stage.name, tuple(stage.shape)]
+        kernel_times = (session.backend.model.kernel_times[kernel.name, tuple(kernel.shape)]
                        if session.spec.common_profile.target == "upmem" else None)
         samples = []
         for _ in range(repeat):
-            invoked = 0.0 if stage_times is None else stage_times["invoke_ms"]
+            invoked = 0.0 if kernel_times is None else kernel_times["invoke_ms"]
             start = time.perf_counter_ns()
-            session.run_model("stage", *inputs)
+            session.run_model("kernel", *inputs)
             wall_ms = (time.perf_counter_ns() - start) / 1e6
-            invoke = () if stage_times is None else (("invoke", stage_times["invoke_ms"] - invoked),)
+            invoke = () if kernel_times is None else (("invoke", kernel_times["invoke_ms"] - invoked),)
             samples.append((wall_ms, tuple(zip(stage_names, native)) + invoke))
     session.release()
     # wall time이 중앙값인 반복의 native 시간을 함께 기록한다 (단계 시간과 total이 같은 호출이 되도록).
@@ -170,11 +170,11 @@ def _measure_worker(connection, key, weight_shapes, spec, warmup, repeat):
                     for shape in weight_shapes)
     with PIMSession(spec) as session:
         while (config := connection.recv()) is not None:
-            connection.send(measure_stage(key, weights, session, config,
+            connection.send(measure_kernel(key, weights, session, config,
                                           warmup=warmup, repeat=repeat))
 
 
-class StageMeasurer:
+class KernelMeasurer:
     """Measure the candidates of one class in one process that keeps the units allocated.
 
     The device is opened once per process, not once per candidate. A runtime failure
@@ -182,10 +182,10 @@ class StageMeasurer:
     code in timings) and the next candidate starts a new process.
     """
 
-    def __init__(self, stage_class, spec, *, warmup, repeat):
+    def __init__(self, kernel_class, spec, *, warmup, repeat):
         weight_shapes = tuple(None if weight is None else tuple(weight.shape)
-                              for weight in stage_class.weights)
-        self.args = (stage_class.key, weight_shapes, spec, warmup, repeat)
+                              for weight in kernel_class.weights)
+        self.args = (kernel_class.key, weight_shapes, spec, warmup, repeat)
         self.process = None
 
     def _start(self):
@@ -230,7 +230,7 @@ class Candidate:
 
 
 def cache_version(key):
-    # E, U, footprint는 배치와 무관하다. stage class가 다르면 같은 (M,N,K)여도 측정 대상이 다르다.
+    # E, U, footprint는 배치와 무관하다. kernel class가 다르면 같은 (M,N,K)여도 측정 대상이 다르다.
     mask = "".join(str(int(flag)) for flag in key.weight_mask)
     version = f"{TORCH_GEMM_TEMPLATE_VERSION}|model|{key.op}|w{mask}|x{key.instances}"
     # cache를 읽는 class는 같은 (M,N,K)의 activation class와 다른 것을 잰다 (cache 전송 없음).
@@ -242,7 +242,7 @@ def cache_version(key):
 def select_configs(classes, candidates, capacity_bytes, *, layers, repeats, stationary=True):
     """One measured candidate per class with the smallest time of one layer in one request.
 
-    classes maps a stage class key to its stage count in the layer; one request runs
+    classes maps a kernel class key to its kernel count in the layer; one request runs
     the phase repeats times (prefill once, decode once per generated token after the
     first). Two memory plans give two times per layer:
       reloaded  layer groups take turns in the slots, so every run uploads the weights
@@ -251,7 +251,7 @@ def select_configs(classes, candidates, capacity_bytes, *, layers, repeats, stat
                 repeats * E + U; all layers have to fit one unit with the scratch
     With one run both times are E + U, and the reloaded plan, which fits more choices,
     is kept. stationary False allows only the reloaded plan (one slot that every layer
-    takes in turn). The slot bytes add up over the stages, the scratch is the largest input
+    takes in turn). The slot bytes add up over the kernels, the scratch is the largest input
     plus the largest output, so the search keeps every partial choice that no other
     choice beats in slot bytes, input, output and time together (multiple-choice knapsack).
     Every plan prints its frontier size, how many choices fit and the best that fits.
@@ -316,23 +316,23 @@ def fitted_configs(key, spec, cache):
     return tuple(configs)
 
 
-def widened_configs(stage_class, spec, cache_path):
+def widened_configs(kernel_class, spec, cache_path):
     """Cached best configs of the GEMMs a packed class concatenated, widened along its axis.
 
     Each keeps its blocks, groups, partitions and M/N/K rounds; only the tile on the
     packed axis grows until the Execution Tiles cover the packed extent.
     """
-    if stage_class.origin is None:
+    if kernel_class.origin is None:
         return ()
-    axis, shapes, instances = stage_class.origin
-    key = stage_class.key
+    axis, shapes, instances = kernel_class.origin
+    key = kernel_class.key
     index = "mnk".index(axis)
     block_m = target_model(spec).block(key.problem)[0]
     configs = []
     for mnk in dict.fromkeys(shapes):
         member = replace(key, mnk=mnk, instances=instances)
         config = PIMConfigCache(cache_path, template_version=cache_version(member)).lookup(
-            member.problem, target_model(spec).stage_target(member.problem))
+            member.problem, target_model(spec).kernel_target(member.problem))
         # member class를 잰 적이 없으면 넓힐 config가 없다. M이 작은 member는 Block m(=batch)이 달라 넓히지 않는다.
         if config is None or config.block_m != block_m:
             continue
@@ -344,40 +344,40 @@ def widened_configs(stage_class, spec, cache_path):
     return tuple(configs)
 
 
-def member_classes(stage_class):
+def member_classes(kernel_class):
     """Classes the GEMMs of a packed class form when they are not packed, and which class
     each original GEMM then belongs to."""
-    axis, shapes, instances = stage_class.origin
+    axis, shapes, instances = kernel_class.origin
     members = {}
     assignment = {}
-    for sources in stage_class.stage_sources:
+    for sources in kernel_class.kernel_sources:
         if axis == "n":
             # member마다 원래 GEMM 하나이고, 이어 붙인 weight(fx_packing.ConcatenatedWeight)의 part 하나를 쓴다.
             parts = []
             for index, (source, mnk) in enumerate(zip(sources, shapes, strict=True)):
                 weights = tuple(None if weight is None else weight.parts[index]
-                                for weight in stage_class.weights)
+                                for weight in kernel_class.weights)
                 parts.append(((source,), mnk, weights))
         else:
-            # 원래 GEMM들이 instance로 묶인 stage 하나가 된다.
-            parts = [(sources, shapes[0], stage_class.weights)]
+            # 원래 GEMM들이 instance로 묶인 kernel 하나가 된다.
+            parts = [(sources, shapes[0], kernel_class.weights)]
         for part_sources, mnk, weights in parts:
-            key = replace(stage_class.key, mnk=mnk, instances=instances)
+            key = replace(kernel_class.key, mnk=mnk, instances=instances)
             if key not in members:
-                members[key] = StageClass(key, 0, weights, None, [])
+                members[key] = KernelClass(key, 0, weights, None, [])
             members[key].count += 1
-            members[key].stage_sources.append(part_sources)
+            members[key].kernel_sources.append(part_sources)
             for source in part_sources:
                 assignment[source] = key
     return list(members.values()), assignment
 
 
-def stage_config_space(key, spec):
+def kernel_config_space(key, spec):
     problem = key.problem
     # target이 k를 device로 나눌 수 없으면 seed도 k를 나누지 않는다. instance들이 unit을
     # 나눠 한 batch round에 함께 돌도록 instance 하나가 채울 unit 수를 정한다.
     split_k = target_model(spec).mapping_reason(problem, (1, 1, 2)) is None
-    # instance가 unit보다 많으면(AiMX 2 FPGA의 head stage) instance 하나는 unit 하나를 쓴다.
+    # instance가 unit보다 많으면(AiMX 2 FPGA의 head kernel) instance 하나는 unit 하나를 쓴다.
     overrides = {"partition_axes": (True, True, split_k),
                  "instance_units": max(1, spec.common_profile.num_units // key.instances)}
     if key.has_weights or key.has_kv:
@@ -385,43 +385,43 @@ def stage_config_space(key, spec):
     return build_config_space(problem, spec, **overrides)
 
 
-def tune_stage_class(stage_class, spec, *, cache_path, search_budget, warmup, repeat, seed, fixed=None):
-    """Measured candidates of one class that satisfy the model-stage constraints.
+def tune_kernel_class(kernel_class, spec, *, cache_path, search_budget, warmup, repeat, seed, fixed=None):
+    """Measured candidates of one class that satisfy the model-kernel constraints.
 
     fixed is a config given for the class: nothing is searched, and that config, measured
     once (or read from the cache), is the only candidate.
     """
-    key = stage_class.key
+    key = kernel_class.key
     problem = key.problem
     # 이 class가 compile될 target(AiMX GEMM batch)으로 탐색하고 기록한다 (select_layer_config와 같은 key).
-    spec = target_model(spec).stage_target(problem)
-    constraint = stage_constraint(key, max_stage_rounds(problem, spec), spec)
+    spec = target_model(spec).kernel_target(problem)
+    constraint = kernel_constraint(key, max_kernel_rounds(problem, spec), spec)
     cache = PIMConfigCache(cache_path, template_version=cache_version(key))
     # cache에는 다른 제약으로 잰 기록도 있을 수 있으므로 지금 제약으로 다시 거른다.
     engine = ConstraintEngine(problem, spec, constraint=constraint)
     if fixed is not None:
         reason = engine.check(fixed)
         if reason is not None:
-            raise ValueError(f"{key.label()}: config {fixed.key()} violates the model-stage constraints: {reason}")
+            raise ValueError(f"{key.label()}: config {fixed.key()} violates the model-kernel constraints: {reason}")
         print(f"[model compile] fixed {key.label()} config={fixed.key()}", flush=True)
         # select_configs가 packing과 memory plan을 고르려면 이 config의 E, U, footprint가 필요하다.
         if fixed.key() not in cache.measured_results(problem, spec):
-            with StageMeasurer(stage_class, spec, warmup=warmup, repeat=repeat) as measurer:
+            with KernelMeasurer(kernel_class, spec, warmup=warmup, repeat=repeat) as measurer:
                 record = TuningRecord(fixed, None, measurer.measure(fixed))
             cache.store(problem, spec, record, [record])
     else:
         # packing member의 config를 넓힌 후보, 같은 context의 비슷한 shape config를 이 shape에 맞춘 후보
-        # cache stage는 상주 cache에 padding이 없는 config가 있어야 한다(stage_constraint). target이 하나를 낸다.
+        # cache kernel은 상주 cache에 padding이 없는 config가 있어야 한다(kernel_constraint). target이 하나를 낸다.
         resident = target_model(spec).resident_operand_config(problem) if key.has_kv else None
         initial = tuple({config.key(): config for config in (
-            widened_configs(stage_class, spec, cache_path) + fitted_configs(key, spec, cache)
+            widened_configs(kernel_class, spec, cache_path) + fitted_configs(key, spec, cache)
             + (() if resident is None else (resident,)))}.values())
 
         print(f"[model compile] tune {key.label()} initial={[config.key() for config in initial]}", flush=True)
         # cache에 있는 후보만 쓰면 측정 프로세스를 띄우지 않는다(measure가 처음 불릴 때 띄운다).
-        with StageMeasurer(stage_class, spec, warmup=warmup, repeat=repeat) as measurer:
+        with KernelMeasurer(kernel_class, spec, warmup=warmup, repeat=repeat) as measurer:
             tune(problem, spec, lambda problem, target, config: measurer.measure(config),
-                 space=stage_config_space(key, spec), cache=cache, budget=search_budget, seed=seed,
+                 space=kernel_config_space(key, spec), cache=cache, budget=search_budget, seed=seed,
                  verbose=True, constraint=constraint, initial=initial,
                  # weight class는 select_configs가 E와 함께 보는 slot bytes(weight + state)의 Pareto front도 탐색한다
                  secondary=(lambda record: sum(record.result.physical_allocations[0][:2]))
@@ -449,7 +449,7 @@ def tune_stage_class(stage_class, spec, *, cache_path, search_budget, warmup, re
         candidates.append(Candidate(config, record["total_ms"], timings["weight_upload"],
                                     Footprint(*allocations) if key.has_kv else Footprint(*allocations, kv=0)))
     if not candidates:
-        raise ValueError(f"{key.label()}: no measured config satisfies the model-stage constraints")
+        raise ValueError(f"{key.label()}: no measured config satisfies the model-kernel constraints")
     return candidates
 
 
@@ -461,34 +461,34 @@ class CompiledModel:
 
 def tune_phase(phase, layers, example_inputs, spec, kv, *, cache_path, search_budget, warmup, repeat,
                seed, packing, configs):
-    """Stage classes of the first layer of one phase and the measured candidates of every class.
+    """Kernel classes of the first layer of one phase and the measured candidates of every class.
 
     kv is the first layer's {KEY/VALUE: cache input} or None (build_layer_plan). configs maps
-    a class label to its fixed config (tune_stage_class), or is None to tune every class.
+    a class label to its fixed config (tune_kernel_class), or is None to tune every class.
     """
     start = time.perf_counter_ns()
     classes, assignment = analyze_layer(layers[0], example_inputs, spec, kv, packing)
     analysis_ms = (time.perf_counter_ns() - start) / 1e6
-    print(f"[model compile] {phase}: stage_classes={len(classes)}", flush=True)
+    print(f"[model compile] {phase}: kernel_classes={len(classes)}", flush=True)
 
     start = time.perf_counter_ns()
     candidates = {}
 
-    def tune_once(stage_class):
-        if stage_class.key not in candidates:
-            candidates[stage_class.key] = tune_stage_class(
-                stage_class, spec, cache_path=cache_path, search_budget=search_budget,
+    def tune_once(kernel_class):
+        if kernel_class.key not in candidates:
+            candidates[kernel_class.key] = tune_kernel_class(
+                kernel_class, spec, cache_path=cache_path, search_budget=search_budget,
                 warmup=warmup, repeat=repeat, seed=seed,
-                fixed=None if configs is None else configs[stage_class.key.label()])
+                fixed=None if configs is None else configs[kernel_class.key.label()])
 
     members = {}
-    for stage_class in classes:
+    for kernel_class in classes:
         # member를 먼저 재야 packed class가 member config를 넓혀 탐색을 시작한다(widened_configs).
-        if stage_class.origin is not None:
-            members[stage_class.key] = member_classes(stage_class)
-            for member in members[stage_class.key][0]:
+        if kernel_class.origin is not None:
+            members[kernel_class.key] = member_classes(kernel_class)
+            for member in members[kernel_class.key][0]:
                 tune_once(member)
-        tune_once(stage_class)
+        tune_once(kernel_class)
     return {"classes": classes, "assignment": assignment, "members": members, "candidates": candidates,
             "analysis_ms": analysis_ms, "tuning_ms": (time.perf_counter_ns() - start) / 1e6}
 
@@ -500,8 +500,8 @@ def kv_bytes_bound(tuned, layers):
     after this bound; the memory table then places the bytes the chosen configs need.
     """
     return layers * sum(
-        stage_class.count * max(candidate.footprint.kv for candidate in tuned["candidates"][stage_class.key])
-        for stage_class in tuned["classes"] if stage_class.key.has_kv)
+        kernel_class.count * max(candidate.footprint.kv for candidate in tuned["candidates"][kernel_class.key])
+        for kernel_class in tuned["classes"] if kernel_class.key.has_kv)
 
 
 def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, *, layers, repeats):
@@ -530,11 +530,11 @@ def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, 
                 f"T=({config.tile_m},{config.tile_n},{config.tile_k}) "
                 f"P=({config.p_m},{config.p_n},{config.p_k})")
 
-    total_slot = sum(stage_class.count * slot(selected[stage_class.key]) for stage_class in classes)
+    total_slot = sum(kernel_class.count * slot(selected[kernel_class.key]) for kernel_class in classes)
     print(f"[model compile] {phase}: {plan} plan, {repeats} runs, {resident_layers} x slot {total_slot} B "
           f"+ scratch <= {capacity_bytes} B", flush=True)
-    for stage_class in classes:
-        key = stage_class.key
+    for kernel_class in classes:
+        key = kernel_class.key
         chosen = selected[key]
         fastest = min(candidates[key], key=lambda candidate: candidate.execution_ms)
         # E와 slot bytes 둘 다에서 다른 후보에 밀리지 않는 후보 (tuning의 secondary가 good으로 보는 front)
@@ -542,7 +542,7 @@ def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, 
                  if not any(other.execution_ms <= candidate.execution_ms and slot(other) <= slot(candidate)
                             and (other.execution_ms, slot(other)) != (candidate.execution_ms, slot(candidate))
                             for other in candidates[key])]
-        print(f"[model compile]   {key.label()} x{stage_class.count}/layer: {len(candidates[key])} candidates, "
+        print(f"[model compile]   {key.label()} x{kernel_class.count}/layer: {len(candidates[key])} candidates, "
               f"(E, slot) front {len(front)}", flush=True)
         print(f"[model compile]     fastest  {describe(fastest)}", flush=True)
         print(f"[model compile]     selected {describe(chosen)}", flush=True)
@@ -550,12 +550,12 @@ def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, 
             continue
         # 고른 후보 자리에 가장 빠른 후보를 넣었을 때 unit 하나에 필요한 bytes
         placed = [selected[other.key] for other in classes if other.key != key] + [fastest]
-        swapped = (resident_layers * (total_slot + stage_class.count * (slot(fastest) - slot(chosen)))
+        swapped = (resident_layers * (total_slot + kernel_class.count * (slot(fastest) - slot(chosen)))
                    + max(candidate.footprint.input for candidate in placed)
                    + max(candidate.footprint.output for candidate in placed))
         print(f"[model compile]     fastest instead: {swapped} B "
               f"{'<=' if swapped <= capacity_bytes else '>'} {capacity_bytes} B, "
-              f"{stage_class.count * (request_ms(fastest) - request_ms(chosen)):+.2f} ms per layer", flush=True)
+              f"{kernel_class.count * (request_ms(fastest) - request_ms(chosen)):+.2f} ms per layer", flush=True)
 
 
 def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, concat):
@@ -571,20 +571,20 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
     members = tuned["members"]
     candidates = tuned["candidates"]
     assignment = dict(tuned["assignment"])
-    packed_classes = [stage_class for stage_class in classes if stage_class.origin is not None]
+    packed_classes = [kernel_class for kernel_class in classes if kernel_class.origin is not None]
     # concat False면 weight를 이어 붙인 class(규칙 ②, 축 n)는 나눈 쪽만 고른다.
-    options = [(False,) if not concat and stage_class.origin[0] == "n" else (True, False)
-               for stage_class in packed_classes]
+    options = [(False,) if not concat and kernel_class.origin[0] == "n" else (True, False)
+               for kernel_class in packed_classes]
     best = None
     packing = []
     for decision in product(*options):
-        separated = {stage_class.key for stage_class, packed in zip(packed_classes, decision)
+        separated = {kernel_class.key for kernel_class, packed in zip(packed_classes, decision)
                      if not packed}
         # member key가 packing하지 않은 다른 class와 같으면(q/k/v member와 o) 한 class로 합친다.
         parts = {}
-        for stage_class in classes:
-            for part in (members[stage_class.key][0] if stage_class.key in separated
-                         else [stage_class]):
+        for kernel_class in classes:
+            for part in (members[kernel_class.key][0] if kernel_class.key in separated
+                         else [kernel_class]):
                 parts.setdefault(part.key, []).append(part)
         counts = {key: sum(part.count for part in group) for key, group in parts.items()}
         selection = select_configs(counts, candidates, capacity_bytes,
@@ -609,8 +609,8 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
         member_assignment = members[key][1]
         separate.update(member_assignment)
         assignment.update(member_assignment)
-    classes = [StageClass(key, sum(part.count for part in group), group[0].weights, group[0].origin,
-                          [sources for part in group for sources in part.stage_sources])
+    classes = [KernelClass(key, sum(part.count for part in group), group[0].weights, group[0].origin,
+                          [sources for part in group for sources in part.kernel_sources])
                for key, group in parts.items()]
     print_selection(phase, plan, classes, candidates, selected, capacity_bytes, layers=layers, repeats=repeats)
     return {"selected": selected, "assignment": assignment, "separate": separate, "plan": plan,
@@ -634,7 +634,7 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     from offset 0 and the cache sits at the top of the unit; the phases before the
     first one that reads the cache run before it is written and are chosen for the
     whole unit, the others for what the cache leaves:
-    1. analyze the first layer of every phase into stage classes
+    1. analyze the first layer of every phase into kernel classes
     2. tune every class with its weights (or cache) resident; a packed class also tunes
        its members
     3. reserve the cache under the largest measured cache candidates (kv_bytes_bound)
@@ -642,14 +642,14 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
        candidate per class; the choice with the smallest time of one layer in one
        request wins (E and U weighed by the repeats)
     5. compile every layer of every phase with those configs; plan_memory places them
-    packing False compiles every GEMM as its own stage (PIMSession.compile). stationary False
+    packing False compiles every GEMM as its own kernel (PIMSession.compile). stationary False
     uploads every layer's weights each time it runs (one shared slot, reloaded plan only) and
     keeps the cache on the host, so it takes no kv_inputs. concat False never concatenates
     weights (fx_packing rule (2)): when the weights are uploaded at every run (more groups than
     one), concatenated weights are rebuilt with torch.cat at every upload. keep_packed keeps
     the host image of every layer group once packed, so a group entered again is only
     uploaded (PIMSession.compile); the host holds the phase's weight bytes. configs maps a
-    stage class label (StageKey.label) to the config of that class: step 2 then measures
+    kernel class label (KernelKey.label) to the config of that class: step 2 then measures
     that config once instead of tuning, and a class missing from it raises KeyError.
     """
     if not stationary and kv_inputs is not None:
@@ -694,19 +694,19 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
                     packing=packing, stationary=stationary, keep_packed=keep_packed)
     for phase, plans in session.plans.items():
         classes = choices[phase]["classes"]
-        # packing 판단을 반영한 layer가 측정한 class와 같은 stage들로 나뉘었는지 확인한다.
-        compiled = Counter(stage_key(stage) for stage in plans[0].stages)
-        expected = Counter({stage_class.key: stage_class.count for stage_class in classes})
+        # packing 판단을 반영한 layer가 측정한 class와 같은 kernel들로 나뉘었는지 확인한다.
+        compiled = Counter(kernel_key(kernel) for kernel in plans[0].kernels)
+        expected = Counter({kernel_class.key: kernel_class.count for kernel_class in classes})
         if compiled != expected:
-            raise ValueError(f"{phase}: layer 0 compiled into stages {dict(compiled)}; "
+            raise ValueError(f"{phase}: layer 0 compiled into kernels {dict(compiled)}; "
                              f"the tuned classes are {expected}")
-        analyzed = [(tuple(stage.shape), stage.instance_count, tuple(stage.weight_mask))
-                    for stage in plans[0].stages]
+        analyzed = [(tuple(kernel.shape), kernel.instance_count, tuple(kernel.weight_mask))
+                    for kernel in plans[0].kernels]
         for plan in plans[1:]:
-            stages = [(tuple(stage.shape), stage.instance_count, tuple(stage.weight_mask))
-                      for stage in plan.stages]
-            if stages != analyzed:
-                raise ValueError(f"{phase}: layer {plan.index} has stages {stages}; "
+            kernels = [(tuple(kernel.shape), kernel.instance_count, tuple(kernel.weight_mask))
+                      for kernel in plan.kernels]
+            if kernels != analyzed:
+                raise ValueError(f"{phase}: layer {plan.index} has kernels {kernels}; "
                                  f"the analyzed layer has {analyzed}")
     compile_ms = (time.perf_counter_ns() - start) / 1e6
     memory = session.memory
@@ -730,23 +730,23 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
             "layers": len(layers), "repeats": choice["repeats"], "plan": choice["plan"],
             # 한 번 실행할 때 weight 상주 실행 시간만 더한 값. weight 업로드와 CPU 시간은 들어가지 않는다.
             "estimated_execution_ms": len(layers) * sum(
-                stage_class.count * selected[stage_class.key].execution_ms
-                for stage_class in choice["classes"]),
+                kernel_class.count * selected[kernel_class.key].execution_ms
+                for kernel_class in choice["classes"]),
             "analysis_ms": choice["analysis_ms"], "tuning_ms": choice["tuning_ms"],
             "selection_ms": choice["selection_ms"],
             "packing": choice["packing"],
-            "stage_classes": [{
-                "label": stage_class.key.label(),
-                "mnk": list(stage_class.key.mnk), "op": stage_class.key.op,
-                "weight_mask": list(stage_class.key.weight_mask),
-                "instances": stage_class.key.instances,
-                "stages_per_layer": stage_class.count,
-                "measured": len(choice["candidates"][stage_class.key]),
-                "selected": candidate_report(selected[stage_class.key]),
+            "kernel_classes": [{
+                "label": kernel_class.key.label(),
+                "mnk": list(kernel_class.key.mnk), "op": kernel_class.key.op,
+                "weight_mask": list(kernel_class.key.weight_mask),
+                "instances": kernel_class.key.instances,
+                "kernels_per_layer": kernel_class.count,
+                "measured": len(choice["candidates"][kernel_class.key]),
+                "selected": candidate_report(selected[kernel_class.key]),
                 # E가 가장 짧은 측정 후보. select_configs는 upload와 용량 때문에 다른 후보를 고를 수 있다.
-                "fastest": candidate_report(min(choice["candidates"][stage_class.key],
+                "fastest": candidate_report(min(choice["candidates"][kernel_class.key],
                                                 key=lambda candidate: candidate.execution_ms)),
-            } for stage_class in choice["classes"]],
+            } for kernel_class in choice["classes"]],
         }
 
     report = {

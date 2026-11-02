@@ -1,7 +1,7 @@
-"""Stage class configs of the Llama-2-7B and Llama-3-8B INT8 prefill (1024 tokens) and decode
+"""Kernel class configs of the Llama-2-7B and Llama-3-8B INT8 prefill (1024 tokens) and decode
 (cache of 1024 + 128 positions) on 2048 DPUs, derived without measurement
 (--config-source analytical of run_upmem.py and e2e/benchmark_model_llama_generate.py).
-Keyed by StageKey.label(); a shape both models share has one entry.
+Keyed by KernelKey.label(); a shape both models share has one entry.
 
 compute   every config fills the 2048 DPUs in one M/N/K round (a head instance takes
           2048 / instances DPUs, so all heads run in one batch round) with no padding: each

@@ -42,13 +42,13 @@ struct Buffer {
 // 자료 이동과 실행만 한다.
 struct StubEmitter {
   CEmitter e;
-  // model: PIMSession 이 소유한 context 와 instance 표를 인자로 받는 model stage stub.
+  // model: PIMSession 이 소유한 context 와 instance 표를 인자로 받는 model kernel stub.
   bool model;
   StubEmitter(raw_ostream &os, bool model) : e(os), model(model) {}
   raw_ostream &os() { return e.os; }
 
   func::FuncOp hostFunc;
-  // model stage 가 Python 에 내보내는 표. slot 마다 크기와 그 slot 을 채우거나 비우는 host 인자.
+  // model kernel 이 Python 에 내보내는 표. slot 마다 크기와 그 slot 을 채우거나 비우는 host 인자.
   SmallVector<int64_t> slotBytes;
   SmallVector<int64_t> slotInput, slotOutput;
   // slot 마다 aimx::AllocKind (0 data, 1 descriptor, 2 PMM). adapter 가 memory table 종류를 정한다.
@@ -195,14 +195,14 @@ struct StubEmitter {
       os() << "}\n";
       return success();
     }
-    // model stage: FPGA 는 PIMSession 이 열었다. instance 를 batch_size 개씩 돌린다.
+    // model kernel: FPGA 는 PIMSession 이 열었다. instance 를 batch_size 개씩 돌린다.
     os() << "  for (_model->batch_base = 0; _model->batch_base < _model->instances; "
             "_model->batch_base += _model->batch_size) {\n";
     if (failed(emitBlock(host.getBody().front(), 2)))
       return failure();
     os() << "  }\n}\n";
     if (modelPlans != 1)
-      return host.emitError("aimx-to-model-stub: a model stage has exactly one device plan");
+      return host.emitError("aimx-to-model-stub: a model kernel has exactly one device plan");
     emitModelTables(host.getNumArguments());
     return success();
   }
@@ -212,7 +212,7 @@ struct StubEmitter {
       for (auto [i, value] : llvm::enumerate(values))
         os() << (i ? ", " : "") << value;
     };
-    os() << "\n// model stage 표. Python adapter 가 slot 역할과 상주 크기를 여기서 읽는다.\n"
+    os() << "\n// model kernel 표. Python adapter 가 slot 역할과 상주 크기를 여기서 읽는다.\n"
          << "extern \"C\" const uint32_t pim_model_slot_count = " << slotBytes.size() << ";\n"
          << "extern \"C\" const uint32_t pim_model_argument_count = " << arguments << ";\n"
          << "extern \"C\" const uint32_t pim_model_device_count = " << modelDevices << ";\n"
@@ -237,7 +237,7 @@ struct StubEmitter {
     os() << "};\n";
   }
 
-  // model stage 에서 host 인자 번호. 함수 인자가 아니면 -1.
+  // model kernel 에서 host 인자 번호. 함수 인자가 아니면 -1.
   int64_t hostArgument(Value value) {
     auto argument = dyn_cast<BlockArgument>(value);
     if (!argument || argument.getOwner()->getParentOp() != hostFunc.getOperation())
@@ -295,8 +295,8 @@ struct StubEmitter {
     if (auto region = dyn_cast<scf::ExecuteRegionOp>(op)) {
       if (!model)
         return emitConstruction(region, depth);
-      // model stage 의 pack(2) 호출은 host image 만 채운다. device 에 아무것도 보내지 않아야
-      // 다른 stage 가 PIM 연산을 하는 동안 background 에서 돌 수 있다 (연산과 DMA 는 겹칠 수 없다).
+      // model kernel 의 pack(2) 호출은 host image 만 채운다. device 에 아무것도 보내지 않아야
+      // 다른 kernel 이 PIM 연산을 하는 동안 background 에서 돌 수 있다 (연산과 DMA 는 겹칠 수 없다).
       // chain(3) 호출은 이 construction 만 한다.
       e.indent(depth);
       os() << "if (_model->upload != 2) {\n";
@@ -415,9 +415,9 @@ struct StubEmitter {
     unsigned allocationCount = 0;
     if (model) {
       if (!persistentBody)
-        return fd.emitError("aimx-to-model-stub: a model stage needs a persistent device plan");
+        return fd.emitError("aimx-to-model-stub: a model kernel needs a persistent device plan");
       if (modelPlans++)
-        return fd.emitError("aimx-to-model-stub: a model stage has exactly one device plan");
+        return fd.emitError("aimx-to-model-stub: a model kernel has exactly one device plan");
     } else if (persistentBody) {
       auto allocations = fd.getBody().front().getOps<aimx::AllocOp>();
       allocationCount = std::distance(allocations.begin(), allocations.end());
@@ -433,7 +433,7 @@ struct StubEmitter {
     for (int64_t n : counts)
       devices *= n;
     modelDevices = devices;
-    // model stage 는 batch slot 마다 다른 instance 를 돌리므로 공유 slot 도 batch slot 만큼 둔다.
+    // model kernel 은 batch slot 마다 다른 instance 를 돌리므로 공유 slot 도 batch slot 만큼 둔다.
     std::string batchFactor = model ? " * (size_t)_model->batch_size" : "";
     // broadcast 입력: 공유 축을 뺀 좌표 조합마다 slot 하나. slot마다 처음 도착한
     // thread 하나만 변환하고, 나머지는 그 변환이 끝난 뒤 같은 slot을 전송한다.
@@ -1365,6 +1365,6 @@ void mlir::triton::registerAiMXToRuntimeStubTranslation() {
 void mlir::triton::registerAiMXToModelStubTranslation() {
   TranslateFromMLIRRegistration reg(
       "aimx-to-model-stub",
-      "emit the AiMX model-session stage driver (session contexts, resident weights, FPGA batch)",
+      "emit the AiMX model-session kernel driver (session contexts, resident weights, FPGA batch)",
       translateAiMXToModelStub, insertAiMXStubDialects);
 }

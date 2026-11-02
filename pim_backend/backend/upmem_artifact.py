@@ -1,4 +1,4 @@
-"""UPMEM stage artifacts: MRAM bindings of a compiled GEMM and its linked DPU program."""
+"""UPMEM kernel artifacts: MRAM bindings of a compiled GEMM and its linked DPU program."""
 
 import ctypes
 import hashlib
@@ -36,7 +36,7 @@ class TransferStats(ctypes.Structure):
 
 
 def _artifact_bindings(target_ir, arguments, physical_inputs, weight_mask, units, kv_operand):
-    """MRAM bindings of one model stage; kv_operand is the operand that reads the
+    """MRAM bindings of one model kernel; kv_operand is the operand that reads the
     key/value cache in place, or None."""
     acquire = re.findall(r"upmem\.acquire\s+(\d+)\s*,", target_ir)
     if acquire != [str(units)]:

@@ -85,7 +85,7 @@ class CheckpointLinear(torch.nn.Module):
     """HF Linear weight [out, in] BF16; the GEMM operand is its transpose view [in, out].
 
     The buffer is the checkpoint tensor itself (a BF16 checkpoint is not copied); the PIM
-    stage reads the view through its strides, which only the decode GEMV does (a GEMM stage
+    kernel reads the view through its strides, which only the decode GEMV does (a GEMM kernel
     makes a contiguous copy of a view, see PrefillLinear). padded_features adds zero output
     rows, a padded copy.
     """
@@ -109,7 +109,7 @@ class CheckpointLinear(torch.nn.Module):
 class PrefillLinear(torch.nn.Module):
     """HF Linear weight [out, in] stored once as the contiguous BF16 [in, padded out] GEMM operand.
 
-    A GEMM stage takes only contiguous weights; given the transpose view of CheckpointLinear it
+    A GEMM kernel takes only contiguous weights; given the transpose view of CheckpointLinear it
     copies it while the frozen graph keeps the checkpoint tensor, two copies of every weight.
     This buffer is the only copy once the HF layer is released. padded_features pads N to it.
     """

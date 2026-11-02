@@ -17,7 +17,7 @@ import triton.backends.pim.driver as pim_driver
 
 from autotuner import PIMConfig
 from torch_backend import PIMSession, PIMTorchConfig, target_spec
-from torch_backend.model import _LayerGemm
+from torch_backend.model import PIMKernel
 
 from fx_utils import write_fx_graph
 
@@ -54,19 +54,19 @@ class ModelProfile(fx.Interpreter):
 
     def call_module(self, target, args, kwargs):
         module = self.module.get_submodule(target)
-        stages = [child for child in module.modules() if isinstance(child, _LayerGemm)]
-        before = self.session.stats() if stages else None
+        kernels = [child for child in module.modules() if isinstance(child, PIMKernel)]
+        before = self.session.stats() if kernels else None
         start = time.perf_counter_ns()
         output = super().call_module(target, args, kwargs)
         elapsed = (time.perf_counter_ns() - start) / 1e6
-        record = {"partition": target, "where": "CPU+PIM" if stages else "CPU", "wall_ms": elapsed}
-        if stages:
-            stage, = stages
-            record.update(self.labels[stage.name])
-            record["stage"] = stage.name
-            record["instances"] = stage.instance_count
+        record = {"partition": target, "where": "CPU+PIM" if kernels else "CPU", "wall_ms": elapsed}
+        if kernels:
+            kernel, = kernels
+            record.update(self.labels[kernel.name])
+            record["kernel"] = kernel.name
+            record["instances"] = kernel.instance_count
             names = pim_driver._STAGE_NAMES["upmem"]
-            values = (ctypes.c_double * len(names)).in_dll(stage.library, "pim_timing_ms")
+            values = (ctypes.c_double * len(names)).in_dll(kernel.library, "pim_timing_ms")
             record["native_ms"] = dict(zip(names, values, strict=True))
             record["outside_native_stages_ms"] = elapsed - sum(values)
             after = self.session.stats()
@@ -111,28 +111,28 @@ def benchmark_model(model, inputs, args, *, scope, heads, expected_gemms, expect
             plan, = session.prepare({"model": ([model], inputs, configure)})["model"]
             prepare_ms = (time.perf_counter_ns() - start) / 1e6
             print(f"scope={scope} heads={heads} gemm_config={args.gemm_config} "
-                  f"logical_gemms={len(labels)} planned_stages={len(plan.stages)}", flush=True)
+                  f"logical_gemms={len(labels)} planned_kernels={len(plan.kernels)}", flush=True)
             write_fx_graph(plan.exported_graph, args.report_dir / "exported_fx", {
                 name: json.dumps(label) for name, label in labels.items()
             })
-            stage_records = []
-            for stage in plan.stages:
+            kernel_records = []
+            for kernel in plan.kernels:
                 record = {
-                    "name": stage.name, **labels[stage.name],
-                    "instances": stage.instance_count, "p_b": stage.p_b,
-                    "batch_rounds": stage.batch_rounds, "mnk_rounds": list(stage.mnk_rounds),
-                    "execution_extent": list(stage.config.execution_extent),
-                    "participating_units": stage.p_b * stage.config.p_m * stage.config.p_n * stage.config.p_k,
-                    "expected_launches": stage.batch_rounds * math.prod(stage.mnk_rounds),
-                    "program": stage.program,
+                    "name": kernel.name, **labels[kernel.name],
+                    "instances": kernel.instance_count, "p_b": kernel.p_b,
+                    "batch_rounds": kernel.batch_rounds, "mnk_rounds": list(kernel.mnk_rounds),
+                    "execution_extent": list(kernel.config.execution_extent),
+                    "participating_units": kernel.p_b * kernel.config.p_m * kernel.config.p_n * kernel.config.p_k,
+                    "expected_launches": kernel.batch_rounds * math.prod(kernel.mnk_rounds),
+                    "program": kernel.program,
                 }
-                stage_records.append(record)
-                print(f"stage={stage.name} operation={record['operation']} "
-                      f"instances={stage.instance_count} p_b={stage.p_b} "
-                      f"batch_rounds={stage.batch_rounds} mnk_rounds={stage.mnk_rounds} "
-                      f"extent={stage.config.execution_extent}", flush=True)
+                kernel_records.append(record)
+                print(f"kernel={kernel.name} operation={record['operation']} "
+                      f"instances={kernel.instance_count} p_b={kernel.p_b} "
+                      f"batch_rounds={kernel.batch_rounds} mnk_rounds={kernel.mnk_rounds} "
+                      f"extent={kernel.config.execution_extent}", flush=True)
             write_fx_graph(plan.graph, args.report_dir / "partitioned_fx", {})
-            expected_launches = sum(record["expected_launches"] for record in stage_records)
+            expected_launches = sum(record["expected_launches"] for record in kernel_records)
             before = session.stats()
             start = time.perf_counter_ns()
             # Use the session's weight loader once, matching the legacy layer benchmark boundary.
@@ -200,8 +200,8 @@ def benchmark_model(model, inputs, args, *, scope, heads, expected_gemms, expect
             "target": asdict(session.spec), "cpu_threads": torch.get_num_threads(),
             "upmem_backend": os.environ.get("UPMEM_BACKEND"),
             "upmem_profile": os.environ.get("UPMEM_PROFILE"),
-            "gemms": labels, "stages": stage_records, "expected_launches": expected_launches,
-            "unique_device_artifacts": len({stage.program for stage in plan.stages}),
+            "gemms": labels, "kernels": kernel_records, "expected_launches": expected_launches,
+            "unique_device_artifacts": len({kernel.program for kernel in plan.kernels}),
             "memory": plan.backend_plan,
             "preparation": {"session_open_ms": session.open_ms, "prepare_ms": prepare_ms,
                             "prepare_scope": "FX export/analysis, config selection, CPU/PIM compilation and placement",
@@ -211,7 +211,7 @@ def benchmark_model(model, inputs, args, *, scope, heads, expected_gemms, expect
             "logical_gemm_gops_per_s": logical_operations / (median_ms * 1e6),
             "profile": {"wall_ms": profile_ms, "transfers": profile_transfers,
                         "partitions": profiler.records, "gemm_totals": operations,
-                        "native_timing_scope": "generated model host v3; kernel includes active metadata transfer; program load is outside native stages",
+                        "native_timing_scope": "generated model host v3; kernel includes active metadata transfer; program load is outside native kernels",
                         "cpu_partitions_ms": sum(r["wall_ms"] for r in profiler.records if r["where"] == "CPU"),
                         "outside_partitions_ms": profile_ms - sum(r["wall_ms"] for r in profiler.records)},
             "session_close_ms": session.close_ms, "session_totals": session.stats(),

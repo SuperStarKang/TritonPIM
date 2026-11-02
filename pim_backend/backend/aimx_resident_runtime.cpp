@@ -245,7 +245,7 @@ extern "C" void aimx_resident_release(aimx_resident_context *context) {
 
 // ── Model-session contexts ───────────────────────────────────────────────────
 // PIMSession owns these. Unlike aimx_resident_acquire there is no per-FPGA plan
-// key, so contexts of different stages coexist on one FPGA until released.
+// key, so contexts of different kernels coexist on one FPGA until released.
 
 extern "C" int aimx_model_open() {
   Registry &r = registry();

@@ -69,12 +69,12 @@ def main():
             [block], (torch.zeros(1, SEQUENCE, model.config.hidden_size),), args)
         compile_ms = (time.perf_counter_ns() - start) / 1e6
         plan, = session.plans["prefill"]
-        print(f"compile_ms={compile_ms:.1f} stages={len(plan.stages)} "
+        print(f"compile_ms={compile_ms:.1f} kernels={len(plan.kernels)} "
               f"slots={session.memory.phases['prefill'].slots} bytes_per_fpga={session.memory.bytes_per_unit}",
               flush=True)
-        for stage in plan.stages:
-            print(f"  stage={stage.name} mnk={stage.shape} instances={stage.instance_count} "
-                  f"batch_rounds={stage.batch_rounds} dtype={stage.input_dtype}", flush=True)
+        for kernel in plan.kernels:
+            print(f"  kernel={kernel.name} mnk={kernel.shape} instances={kernel.instance_count} "
+                  f"batch_rounds={kernel.batch_rounds} dtype={kernel.input_dtype}", flush=True)
         with session:
             outputs = []
             calls = []
@@ -100,8 +100,8 @@ def main():
         "hf_fp32_ms": reference_ms, "cpu_bf16_gemm_ms": cpu_ms, "compile_ms": compile_ms,
         "config_report": config_report,
         "memory": memory_record(session.memory),
-        "stages": [{"name": stage.name, "mnk": list(stage.shape), "instances": stage.instance_count,
-                    "batch_rounds": stage.batch_rounds} for stage in plan.stages],
+        "kernels": [{"name": kernel.name, "mnk": list(kernel.shape), "instances": kernel.instance_count,
+                    "batch_rounds": kernel.batch_rounds} for kernel in plan.kernels],
         "calls": calls, **results,
     }
     path = args.report_dir / f"{args.checkpoint.name}_layer_{args.layer}_{args.kv}.json"

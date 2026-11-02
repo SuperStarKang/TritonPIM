@@ -1,4 +1,4 @@
-"""Compile time analysis of one layer: stage classes and the model-stage tuning constraint.
+"""Compile time analysis of one layer: kernel classes and the model-kernel tuning constraint.
 
 Nothing here touches the device. Every layer of the model has the structure of
 the analyzed layer; backend/residency.py places the compiled layers in slots.
@@ -16,8 +16,8 @@ from .model import build_layer_plan
 
 
 @dataclass(frozen=True)
-class StageKey:
-    """Stages with the same key share one measurement and one config."""
+class KernelKey:
+    """Kernels with the same key share one measurement and one config."""
 
     mnk: tuple
     input_dtype: str
@@ -48,45 +48,45 @@ class StageKey:
 
 
 @dataclass
-class StageClass:
-    key: StageKey
-    # layer 하나에서 이 class에 속한 stage 수
+class KernelClass:
+    key: KernelKey
+    # layer 하나에서 이 class에 속한 kernel 수
     count: int
-    # 측정에 쓸 weight operand (activation stage는 None)
+    # 측정에 쓸 weight operand (activation kernel은 None)
     weights: tuple
-    # packing으로 이어 붙인 class면 (축, member (m, n, k)들, member stage의 instance 수), 아니면 None
+    # packing으로 이어 붙인 class면 (축, member (m, n, k)들, member kernel의 instance 수), 아니면 None
     origin: tuple | None
-    # stage마다 그 stage가 계산하는 원래 GEMM 이름들
-    stage_sources: list
+    # kernel마다 그 kernel이 계산하는 원래 GEMM 이름들
+    kernel_sources: list
 
 
 @dataclass(frozen=True)
 class Footprint:
-    """Per-unit bytes in the fields of StageRequirement."""
+    """Per-unit bytes in the fields of KernelRequirement."""
 
     weight: int
     state: int
     input: int
     output: int
-    # stage가 그대로 읽는 key/value cache 영역 (layer마다 하나씩 놓인다)
+    # kernel이 그대로 읽는 key/value cache 영역 (layer마다 하나씩 놓인다)
     kv: int
 
 
-def stage_key(stage):
-    return StageKey(
-        mnk=tuple(stage.shape),
-        input_dtype=str(stage.input_dtype).removeprefix("torch."),
-        output_dtype=str(stage.output_dtype).removeprefix("torch."),
-        op=stage.gemms[0].op,
-        weight_mask=tuple(stage.weight_mask),
-        instances=stage.instance_count,
-        kv_mask=tuple(stage.kv is not None and stage.kv[0] == operand for operand in range(2)),
-        kv_transposed=stage.kv is not None and stage.kv[2],
+def kernel_key(kernel):
+    return KernelKey(
+        mnk=tuple(kernel.shape),
+        input_dtype=str(kernel.input_dtype).removeprefix("torch."),
+        output_dtype=str(kernel.output_dtype).removeprefix("torch."),
+        op=kernel.gemms[0].op,
+        weight_mask=tuple(kernel.weight_mask),
+        instances=kernel.instance_count,
+        kv_mask=tuple(kernel.kv is not None and kernel.kv[0] == operand for operand in range(2)),
+        kv_transposed=kernel.kv is not None and kernel.kv[2],
     )
 
 
 def analyze_layer(layer, example_inputs, spec, kv, packing=True):
-    """Stage classes of one layer and its original GEMM name -> StageKey.
+    """Kernel classes of one layer and its original GEMM name -> KernelKey.
 
     Every GEMM gets the same placeholder config, so build_layer_plan packs and
     groups exactly as it will once each class has its own config. kv is the
@@ -101,23 +101,23 @@ def analyze_layer(layer, example_inputs, spec, kv, packing=True):
         plan = build_layer_plan(exported, example_inputs,
                                 configs={gemm.node: placeholder for gemm in gemms}, index=0, spec=spec,
                                 kv=kv, packing=packing)
-        for stage in plan.stages:
-            key = stage_key(stage)
+        for kernel in plan.kernels:
+            key = kernel_key(kernel)
             if key not in classes:
-                classes[key] = StageClass(key, 0, tuple(stage.weights), stage.origin, [])
+                classes[key] = KernelClass(key, 0, tuple(kernel.weights), kernel.origin, [])
             classes[key].count += 1
-            classes[key].stage_sources.append(tuple(stage.sources))
-            for source in stage.sources:
+            classes[key].kernel_sources.append(tuple(kernel.sources))
+            for source in kernel.sources:
                 assignment[source] = key
     return list(classes.values()), assignment
 
 
-def stage_constraint(key, max_rounds, spec):
-    """Static model-stage conditions.
+def kernel_constraint(key, max_rounds, spec):
+    """Static model-kernel conditions.
 
-    max_rounds bounds an activation stage's M/N/K scheduling rounds; without it
+    max_rounds bounds an activation kernel's M/N/K scheduling rounds; without it
     the search would also measure one Block Group per round, thousands of rounds.
-    A stage reading the key/value cache in place keeps every instance's part in
+    A kernel reading the key/value cache in place keeps every instance's part in
     memory, so all its instances run in one batch round on the units.
     p_k is left to the target's mapping_reason. The resident cache operand must not be
     padded beyond its own extent (target resident_operand_reason).
@@ -128,23 +128,23 @@ def stage_constraint(key, max_rounds, spec):
     def check(problem, config):
         rounds = pim_hierarchy(problem, config).scheduling_rounds
         if key.has_weights and rounds != 1:
-            return "weight stages require one M/N/K round"
+            return "weight kernels require one M/N/K round"
         if key.has_kv and rounds != 1:
-            return "key/value cache stages require one M/N/K round"
+            return "key/value cache kernels require one M/N/K round"
         if key.has_kv and key.instances * config.p_m * config.p_n * config.p_k > units:
-            return (f"key/value cache stages run all {key.instances} instances in one batch round; "
+            return (f"key/value cache kernels run all {key.instances} instances in one batch round; "
                     f"{config.p_m * config.p_n * config.p_k} units per instance exceed {units} units")
         if key.has_kv:
             reason = model.resident_operand_reason(problem, config)
             if reason is not None:
                 return reason
         if rounds > max_rounds:
-            return f"model stages allow at most {max_rounds} M/N/K rounds; got {rounds}"
+            return f"model kernels allow at most {max_rounds} M/N/K rounds; got {rounds}"
         return None
 
     return check
 
 
-def max_stage_rounds(problem, spec):
+def max_kernel_rounds(problem, spec):
     # autotuner가 초기 후보에 허용하는 round 수와 같은 값이다.
     return build_config_space(problem, spec).max_initial_scheduling_rounds

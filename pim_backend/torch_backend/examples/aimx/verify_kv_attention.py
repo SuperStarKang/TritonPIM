@@ -2,7 +2,7 @@
 
 The host cache is [kv_heads, positions, head_dim]. FPGA f owns the consecutive KV heads of
 group f, side by side (cat of cache[h] along the columns: the window f of the token-row view),
-so every cache stage runs one instance per FPGA in one round and its window stays at one
+so every cache kernel runs one instance per FPGA in one round and its window stays at one
 address:
   QK  scores[f]  = q_rows[f] (rows x W) @ window f(key).T   B = K window^T, positions on N
   PV  context[f] = p_rows[f] (rows x C) @ window f(value)   B = V window, positions on K
@@ -100,10 +100,10 @@ def main():
     print(f"kv_bytes_per_fpga={memory.kv_bytes} kv_base={memory.kv_base} capacity={memory.capacity_bytes}",
           flush=True)
     for plan in compiled.session.plans["decode"]:
-        for stage in plan.stages:
-            print(f"  stage {stage.name} mnk={tuple(stage.shape)} x{stage.instance_count} kv={stage.kv} "
-                  f"windows={stage.kv_windows} p_b={stage.p_b} rounds={stage.batch_rounds} "
-                  f"config={stage.config.key()}", flush=True)
+        for kernel in plan.kernels:
+            print(f"  kernel {kernel.name} mnk={tuple(kernel.shape)} x{kernel.instance_count} kv={kernel.kv} "
+                  f"windows={kernel.kv_windows} p_b={kernel.p_b} rounds={kernel.batch_rounds} "
+                  f"config={kernel.config.key()}", flush=True)
 
     with compiled.session as session:
         session.write_kv(0, KEY, key_cache, 0, args.positions)

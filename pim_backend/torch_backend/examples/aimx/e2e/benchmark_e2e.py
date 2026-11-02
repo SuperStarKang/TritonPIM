@@ -15,7 +15,7 @@ run_upmem.py CSV: first_token_ms (embedding to the first token, without tokeniza
 items h2d (weight pack + push, runs waiting for a background pack, desc_h2d, h2d), pim (invoke), d2h
 and cpu (the rest), their
 shares, then every breakdown item as detail_* (they add up to ttft_ms). gemm.csv (weight GEMMs)
-and attention.csv (QK^T and PV) have one row per PIM stage, summed over the layers and averaged
+and attention.csv (QK^T and PV) have one row per PIM kernel, summed over the layers and averaged
 over the later requests (the first request with --repeat 0): calls, wall time and its native slots.
 
   python benchmark_e2e.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
     SLOTS, VARIANTS, add_device_arguments, compile_session, memory_record, print_request, request_breakdown,
-    stage_records, stage_rows, write_csv,
+    kernel_records, kernel_rows, write_csv,
 )
 from llama_workloads import (
     KV_MODES, SEQUENCE, LlamaAimxLayer, load_llama, position_embeddings, prompt_ids, reference_layer,
@@ -100,14 +100,14 @@ def main():
         compile_ms = (time.perf_counter_ns() - start) / 1e6
         # plan이 필요한 weight를 직접 참조한다. packing으로 대체된 원본(q/k/v, gate/up)을 해제한다.
         del blocks
-        stages = stage_records(session.plans["prefill"][0])
-        weight_stages = {stage["name"] for stage in stages if stage["kind"] == "weight"}
+        kernels = kernel_records(session.plans["prefill"][0])
+        weight_kernels = {kernel["name"] for kernel in kernels if kernel["kind"] == "weight"}
         memory = session.memory
         prefill = memory.phases["prefill"]
         print(f"compile_ms={compile_ms:.1f} layers={args.layers} slots={prefill.slots} groups={prefill.groups} "
               f"bytes_per_fpga={memory.bytes_per_unit} capacity={memory.capacity_bytes}", flush=True)
-        for stage_class in config_report["phases"]["prefill"]["stage_classes"]:
-            print(f"  {stage_class['label']}: config={tuple(stage_class['selected']['config'].values())}", flush=True)
+        for kernel_class in config_report["phases"]["prefill"]["kernel_classes"]:
+            print(f"  {kernel_class['label']}: config={tuple(kernel_class['selected']['config'].values())}", flush=True)
 
         calls = []
         with session:
@@ -133,7 +133,7 @@ def main():
                         "tokenization_ms": (tokenized_at - start) / 1e6,
                         "embedding_ms": (embedded_at - tokenized_at) / 1e6,
                         "lm_head_ms": (end - layers_at) / 1e6,
-                        **request_breakdown(before, session.stats(), weight_stages, (layers_at - embedded_at) / 1e6),
+                        **request_breakdown(before, session.stats(), weight_kernels, (layers_at - embedded_at) / 1e6),
                         "token": token, "token_matches_reference": token == reference_token,
                         "logits_cosine": torch.nn.functional.cosine_similarity(
                             logits.flatten().double(), reference_logits.flatten().double(), dim=0).item(),
@@ -179,7 +179,7 @@ def main():
         "compile_ms": compile_ms, "session_open_ms": session.open_ms, "session_close_ms": session.close_ms,
         "chain_build_ms": chain_build_ms,
         "memory": memory_record(memory),
-        "config_report": config_report, "memory_table": memory_table, "stages": stages,
+        "config_report": config_report, "memory_table": memory_table, "kernels": kernels,
         "calls": calls, "summary": summary,
     }
     (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -221,8 +221,8 @@ def main():
     # weight GEMM(q/k/v/o, gate/up/down)과 attention의 activation GEMM(QK^T, PV)을 나눠 둔다.
     # 이후 요청이 없으면(--repeat 0) 첫 요청으로 쓴다.
     breakdowns = [call["breakdown"] for call in samples or calls]
-    write_csv(report_dir / "gemm.csv", stage_rows(stages, "weight", breakdowns))
-    write_csv(report_dir / "attention.csv", stage_rows(stages, "activation", breakdowns))
+    write_csv(report_dir / "gemm.csv", kernel_rows(kernels, "weight", breakdowns))
+    write_csv(report_dir / "attention.csv", kernel_rows(kernels, "activation", breakdowns))
     write_csv(report_dir / "forward_breakdown.csv", rows)
     print(f"report={report_dir / 'report.json'} (+ forward_breakdown.csv, gemm.csv, attention.csv)", flush=True)
 

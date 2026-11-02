@@ -1,8 +1,8 @@
 """UPMEM resources of the PIMSession model path.
 
-Compile time (begin_model, requirements, prepare_model) builds stage hosts, lays
+Compile time (begin_model, requirements, prepare_model) builds kernel hosts, lays
 out MRAM and links DPU programs without the device. open() allocates the DPU set
-and bind_model() creates the native stage handles on it.
+and bind_model() creates the native kernel handles on it.
 """
 
 from contextlib import ExitStack
@@ -73,7 +73,7 @@ class UPMEMAdapter:
         self.model = UPMEMModelRuntime(self)
 
     def end_model(self):
-        # DPU set은 유지하고 stage handle과 group만 해제한다. stats는 totals에 남는다.
+        # DPU set은 유지하고 kernel handle과 group만 해제한다. stats는 totals에 남는다.
         self._close_model()
 
     def resources(self):

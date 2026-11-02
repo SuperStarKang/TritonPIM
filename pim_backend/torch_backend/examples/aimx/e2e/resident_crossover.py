@@ -52,15 +52,15 @@ def best_plan(counts, candidates, capacity_bytes, *, layers, repeats, resident_l
 
 
 def packing_counts(tuned):
-    """(separated labels, {key: stages per layer}) for every packing choice, as select_phase."""
-    packed_classes = [stage_class for stage_class in tuned["classes"] if stage_class.origin is not None]
+    """(separated labels, {key: kernels per layer}) for every packing choice, as select_phase."""
+    packed_classes = [kernel_class for kernel_class in tuned["classes"] if kernel_class.origin is not None]
     choices = []
     for decision in product((True, False), repeat=len(packed_classes)):
-        separated = {stage_class.key for stage_class, packed in zip(packed_classes, decision) if not packed}
+        separated = {kernel_class.key for kernel_class, packed in zip(packed_classes, decision) if not packed}
         counts = {}
-        for stage_class in tuned["classes"]:
-            for part in (tuned["members"][stage_class.key][0] if stage_class.key in separated
-                         else [stage_class]):
+        for kernel_class in tuned["classes"]:
+            for part in (tuned["members"][kernel_class.key][0] if kernel_class.key in separated
+                         else [kernel_class]):
                 counts[part.key] = counts.get(part.key, 0) + part.count
         choices.append(([key.label() for key in separated], counts))
     return choices

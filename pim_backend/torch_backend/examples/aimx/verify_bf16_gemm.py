@@ -19,7 +19,7 @@ from torch_backend import PIMInductorBackend, PIMTorchConfig, target_spec
 from torch_backend._autotuner import PIMConfig
 
 
-# (M, N, K) -> FPGA 하나의 config. projection (weight stage)와 QK^T 2 head block-diagonal (activation stage)
+# (M, N, K) -> FPGA 하나의 config. projection (weight kernel)과 QK^T 2 head block-diagonal (activation kernel)
 CASES = {
     (1024, 4096, 4096): PIMConfig(64, 128, 128, 2, 32, 32, 8, 1, 1, 1, 1, 1),
     (1024, 2048, 256): PIMConfig(128, 128, 128, 1, 16, 2, 8, 1, 1, 1, 1, 1),

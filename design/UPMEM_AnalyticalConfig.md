@@ -1,6 +1,6 @@
 # UPMEM analytical config: 수식과 도출
 
-측정 없이 stage class마다 config 하나를 정하는 규칙이다. autotuning과 같은 e2e를 config 출처만
+측정 없이 kernel class마다 config 하나를 정하는 규칙이다. autotuning과 같은 e2e를 config 출처만
 바꿔 비교하려고 만들었다(`--config-source analytical`).
 
 | 항목 | 값 |
@@ -8,7 +8,7 @@
 | 모델 | Llama-2-7B, Llama-3-8B, W8A8 (int8 × int8 → int32) |
 | phase | prefill 1024 token, decode (cache 1024 + 128 = 1152 위치) |
 | 장치 | DPU 2048개, tasklet 16, WRAM Block Group 한도 46,680 B, MRAM 62,914,560 B (60 MiB) |
-| 코드 | [analytical_configs.py](../pim_backend/torch_backend/examples/upmem/analytical_configs.py) (`StageKey.label()` → `PIMConfig`), `compile_model(configs=)` |
+| 코드 | [analytical_configs.py](../pim_backend/torch_backend/examples/upmem/analytical_configs.py) (`KernelKey.label()` → `PIMConfig`), `compile_model(configs=)` |
 
 ---
 
@@ -29,7 +29,7 @@
 | 기호 | 뜻 |
 |---|---|
 | X = (M, N, K) | 문제 크기. `X_a`는 축 a ∈ {m, n, k}의 크기 |
-| I | instance 수 (attention head 묶음). weight stage는 1 |
+| I | instance 수 (attention head 묶음). weight kernel은 1 |
 | L | layer 수 (32) |
 | B, G, T, P | Block, Group, Tile, Partition. matmul B = (8, 16, 16), GEMV B = (8, 1, 16) |
 | a = (a_m, a_n, a_k) | Block Group 크기 = B·G (WRAM에 놓이는 tile) |
@@ -45,13 +45,13 @@
 **내용**
 
 config는 아래 계층 산술을 거쳐 round 수와 slot 크기가 정해진다. 그다음 정적 제약(V1~V8)을 모두
-통과해야 한다. analytical config는 측정 전에 `ConstraintEngine.check`에 model-stage 제약을 더해
+통과해야 한다. analytical config는 측정 전에 `ConstraintEngine.check`에 model-kernel 제약을 더해
 검사하고, 통과하지 못하면 이유를 담아 예외를 낸다.
 
 **근거**
 
 - [constraints.py](../pim_backend/autotuner/constraints.py) `ConstraintEngine.check` (V1~V5).
-- [model_policy.py](../pim_backend/torch_backend/model_policy.py) `stage_constraint` (V6, V7).
+- [model_policy.py](../pim_backend/torch_backend/model_policy.py) `kernel_constraint` (V6, V7).
 - [execution.py](../pim_backend/torch_backend/execution.py) `select_layer_config` (V8).
 - [model.py](../pim_backend/autotuner/model.py) `UPMEMModel.group_reason`: tasklet은 출력 m 행을 똑같이 나눈다.
 
@@ -70,11 +70,11 @@ E_a      = B_a · G_a · T_a
 | V1 | G_a ≤ ⌈X_a / B_a⌉, T_a ≤ groups_a, P_a ≤ tiles_a |
 | V2 | a_m ≡ 0 (mod 16) — tasklet 16개가 같은 행 수 |
 | V3 | WRAM: matmul a_m·a_k + a_k·a_n + 4·a_m·a_n ≤ 46,680, GEMV a_m·a_k + a_k + 4·a_m ≤ 46,680 |
-| V4 | MRAM: stage 하나의 A + B + C slot ≤ 62,914,560 |
+| V4 | MRAM: kernel 하나의 A + B + C slot ≤ 62,914,560 |
 | V5 | U ≤ 2048 |
-| V6 | weight·kv stage는 Π rounds = 1, activation stage는 Π rounds ≤ 4 |
-| V7 | kv stage는 I·U ≤ 2048 |
-| V8 | batch round = ⌈I / ⌊2048 / U⌋⌉ (kv stage는 1이어야 함) |
+| V6 | weight·kv kernel은 Π rounds = 1, activation kernel은 Π rounds ≤ 4 |
+| V7 | kv kernel은 I·U ≤ 2048 |
+| V8 | batch round = ⌈I / ⌊2048 / U⌋⌉ (kv kernel은 1이어야 함) |
 
 ---
 
@@ -158,7 +158,7 @@ G = (a_m/8, a_n/16, a_k/16),   T = (e_m/a_m, e_n/a_n, e_k/a_k)
 
 **내용**
 
-DPU 하나의 MRAM에는 layer마다 weight slot이 쌓이고, 모든 stage가 나눠 쓰는 input·output scratch가 하나
+DPU 하나의 MRAM에는 layer마다 weight slot이 쌓이고, 모든 kernel이 나눠 쓰는 input·output scratch가 하나
 있다. weight GEMM은 P_m개 DPU 묶음마다 B를 복제하므로 weight bytes가 P_m에 비례한다. GEMV는 n축이 없어
 복제할 수 없다. prefill은 32 layer 전부가 상주하는 것을 조건으로 둔다. 이 조건을 만족하는 범위에서
 남는 MRAM을 P_m(weight 복제)에 쓴다.
@@ -181,8 +181,8 @@ activation GEMM input  = A_slot + B_slot,                               output =
 GEMV weight     weight = A_slot = M·K / 2048                            (P_n = 1이라 복제 없음)
 kv GEMV         kv     = cache operand slot
 
-scratch  S = max(input) + max(output)                    (phase 안의 모든 stage)
-prefill  L · Σ_c n_c·weight_c + S ≤ 62,914,560           (n_c: layer 하나에 있는 class c의 stage 수)
+scratch  S = max(input) + max(output)                    (phase 안의 모든 kernel)
+prefill  L · Σ_c n_c·weight_c + S ≤ 62,914,560           (n_c: layer 하나에 있는 class c의 kernel 수)
 decode   L · Σ_c n_c·weight_c + S ≤ 62,914,560 − KV,    KV = L · Σ_c n_c·kv_c
 ```
 

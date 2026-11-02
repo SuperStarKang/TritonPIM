@@ -128,7 +128,7 @@ aimx_resident_buffer *aimx_resident_alloc(aimx_resident_context *context,
 void aimx_resident_release(aimx_resident_context *context);
 }
 
-// Model-session stage call (--aimx-to-model-stub). One entry call runs one stage
+// Model-session kernel call (--aimx-to-model-stub). One entry call runs one kernel
 // for every instance; job = batch slot * devices + device, one FPGA per job.
 struct aimx_model_call {
   aimx_resident_context **contexts; // [batch_size * devices]
@@ -192,7 +192,7 @@ void aimx_host_image_destroy(void *image, int64_t bytes);
 void aimx_model_push(size_t count, aimx_model_region *const *regions, void *const *hosts,
                      const int64_t *bytes);
 // Session-owned contexts. Never replaced implicitly; slots are allocated by the
-// stage stub on first use and stay until destroy. Layers that share a residency
+// kernel stub on first use and stay until destroy. Layers that share a residency
 // slot share the context, so its buffers and descriptor chain are built once.
 // Buffer i (the PMM included) is placed at va[i], its memory-table address in a
 // region of this FPGA, may use at most capacity[i] bytes, and assembles in host[i],

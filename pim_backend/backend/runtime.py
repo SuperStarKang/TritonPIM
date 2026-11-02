@@ -161,7 +161,7 @@ class GroupLoader:
 
     def close(self):
         """Finish a background pack and free what it packed and what it keeps; call before
-        freeing its stages."""
+        freeing its kernels."""
         if self.prefetch is not None:
             self.release(self._join_prefetch()[1])
         for packed in self.kept.values():
@@ -190,13 +190,13 @@ class PIMSession:
     session then allocates and binds them. prepare() does both inside an open
     session. run_model(phase, ...) executes the layers of one phase in order.
     write_kv() copies token positions of a host key/value cache into the device
-    regions that the stages of a layer read in place.
+    regions that the kernels of a layer read in place.
     """
 
     def __init__(self, spec):
         self.spec = spec
         self.backend = None
-        self.phase = "new"
+        self.state = "new"
         self.open_ms = 0.0
         self.close_ms = 0.0
         # phase -> 그 phase의 LayerPlan들 (실행 순서)
@@ -210,7 +210,7 @@ class PIMSession:
         return tuple(plan for plans in self.plans.values() for plan in plans)
 
     def __enter__(self):
-        if self.phase not in ("new", "compiled") or current_session.get() is not None:
+        if self.state not in ("new", "compiled") or current_session.get() is not None:
             raise RuntimeError("a PIMSession must be opened once and cannot be nested")
         start = time.perf_counter_ns()
         if self.backend is None:
@@ -218,7 +218,7 @@ class PIMSession:
         with ExitStack() as cleanup:
             self.backend.open()
             cleanup.callback(self.backend.close)
-            if self.phase == "compiled":
+            if self.state == "compiled":
                 # compile time의 artifact와 배치는 그 unit 수를 전제로 만들었다.
                 compiled_units = self.spec.common_profile.num_units
                 if self.backend.num_units != compiled_units:
@@ -235,7 +235,7 @@ class PIMSession:
         self.spec = replace(self.spec, common_profile=replace(
             self.spec.common_profile, num_units=self.num_units))
         self.backend.spec = self.spec
-        self.phase = "idle"
+        self.state = "idle"
         self.open_ms = (time.perf_counter_ns() - start) / 1e6
         return self
 
@@ -247,19 +247,19 @@ class PIMSession:
         the inputs of layer index that are its host key/value cache, [kv_heads, positions,
         head_dim]; a GEMM operand that is one KV head of it, cache[h], or its transpose reads
         the device cache region in place instead of being sent (write_kv fills the region).
-        packing False compiles every GEMM as its own stage (no FX packing, no instance
+        packing False compiles every GEMM as its own kernel (no FX packing, no instance
         batching; GEMMs that read the device cache stay grouped). stationary False puts all
         layers of a phase in one slot, so every layer uploads its weights when it is entered,
         and the cache must stay on the host (no kv_inputs). keep_packed keeps the host image
         of every layer group once packed, so a group entered again is only uploaded
         (GroupLoader keep). The session keeps the compiled plans; entering it allocates the
-        units, checks their count against the spec and binds the compiled stages.
+        units, checks their count against the spec and binds the compiled kernels.
         """
-        if self.phase != "new" or self.backend is not None:
+        if self.state != "new" or self.backend is not None:
             raise RuntimeError("compile a PIMSession once, before opening it")
         self.backend = create_runtime(self.spec)
         self._build(phases, kv_inputs, packing, stationary, keep_packed)
-        self.phase = "compiled"
+        self.state = "compiled"
         return self.plans
 
     def prepare(self, phases, *, kv_inputs=None):
@@ -338,16 +338,16 @@ class PIMSession:
         cache is the whole host cache of that layer and kind, [kv_heads, positions, head_dim],
         as the kv_inputs of compile() return it; positions are token positions, and the adapter
         places them on its units in its own layout. The adapter may send the positions later,
-        but before the next run of a stage that reads the region; cache must keep them
+        but before the next run of a kernel that reads the region; cache must keep them
         until then.
         """
         self._check_owner()
-        stages = [stage for plans in self.plans.values() for plan in plans if plan.index == layer
-                  for stage in plan.stages if stage.kv is not None and stage.kv[1] == kind]
-        if not stages:
-            raise ValueError(f"no stage of layer {layer} reads the {kind} cache")
-        for stage in stages:
-            self.backend.model.write_kv(stage, cache, start, stop)
+        kernels = [kernel for plans in self.plans.values() for plan in plans if plan.index == layer
+                  for kernel in plan.kernels if kernel.kv is not None and kernel.kv[1] == kind]
+        if not kernels:
+            raise ValueError(f"no kernel of layer {layer} reads the {kind} cache")
+        for kernel in kernels:
+            self.backend.model.write_kv(kernel, cache, start, stop)
 
     def release(self):
         """Release the prepared layers and keep the units allocated; prepare() can follow."""
@@ -400,18 +400,18 @@ class PIMSession:
     def stats(self):
         if self.backend is None:
             raise RuntimeError("PIMSession has not been opened")
-        if self.phase != "closed":
+        if self.state != "closed":
             self._check_owner()
         return self.backend.stats()
 
     def close(self):
-        if self.phase == "closed":
+        if self.state == "closed":
             return
         self._check_owner()
         start = time.perf_counter_ns()
         self.cleanup.close()
         self.close_ms = (time.perf_counter_ns() - start) / 1e6
-        self.phase = "closed"
+        self.state = "closed"
         self.plans = {}
         self.weight_table.clear()
         self.kv_table.clear()

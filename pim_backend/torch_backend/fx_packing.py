@@ -17,10 +17,10 @@ GEMMs whose B reads a key/value cache input take none of these: the cache must s
 place. A host cache is [kv_heads, positions, head_dim]; B is one KV head of it, cache[h]
 ([positions, head_dim]), or its transpose. Its window is the columns [h·head_dim,
 (h+1)·head_dim) of the token-row view [positions, kv_heads·head_dim]
-(residency.token_rows). A stage reading the cache runs all its instances in one round,
+(residency.token_rows). A kernel reading the cache runs all its instances in one round,
 one unit or more each, so when a group has more GEMMs than the target has units,
 consecutive windows are packed until it fits, the B becoming their union window, the
-heads side by side (cat of cache[h] along the columns; the stage reads the device region,
+heads side by side (cat of cache[h] along the columns; the kernel reads the device region,
 so this B is never built on the host):
   (4) transposed windows (B = window^T, window on B's k): rows of A stacked, each
       row zero outside its own window's columns  -> [A1 0; 0 A2] @ [W1 | W2]^T
@@ -82,7 +82,7 @@ class PackedGemm:
     mapping: GemmNormalization
     # 이 GEMM이 계산하는 원래 GEMM 이름
     sources: tuple
-    # 이어 붙여 만든 GEMM이면 (축 "m" 또는 "n", member (m, n, k)들, member stage의 instance 수), 아니면 None
+    # 이어 붙여 만든 GEMM이면 (축 "m" 또는 "n", member (m, n, k)들, member kernel의 instance 수), 아니면 None
     origin: tuple | None
 _LEAVES = (fx.Node, int, float, bool, str, type(None), torch.dtype, torch.device, torch.layout,
            torch.memory_format)
@@ -136,7 +136,7 @@ def cache_window(node, caches):
 
 def pack_gemms(graph_module, frozen, gemms, spec, separate, caches=frozenset(), packing=True):
     """caches: names of the placeholders that are key/value cache inputs. packing False applies
-    only rules (4)/(5), which the cache stages need."""
+    only rules (4)/(5), which the cache kernels need."""
     graph = graph_module.graph
     _eliminate_common_subexpressions(graph, gemms)
     if packing:
@@ -230,7 +230,7 @@ def _packed_entry(gemms, members, node, mnk, left, right, weight_target, origin)
         reshape_left=False, transpose_right=False,
     )
     sources = tuple(source for member in members for source in gemms[member.name].sources)
-    # build_layer_plan은 묶은 stage의 출력 metadata를 읽는다. member와 같은 fake mode로 만든다.
+    # build_layer_plan은 묶은 kernel의 출력 metadata를 읽는다. member와 같은 fake mode로 만든다.
     template = members[0].meta["val"]
     with template.fake_mode:
         node.meta["val"] = torch.empty((m, n), dtype=template.dtype)
@@ -260,7 +260,7 @@ def _concatenate_weights(graph_module, frozen, gemms, separate):
         sizes = [n for _, n, _ in shapes]
         targets = "+".join(gemms[member.name].mapping.normalized.right.weight_target for member in members)
         # host에 [W1 | W2 | ...]를 만들지 않는다. cat node는 graph 위의 표시이고 실행되지 않는다
-        # (model.build_layer_plan은 weight operand를 stage 인자로 넘기지 않는다).
+        # (model.build_layer_plan은 weight operand를 kernel 인자로 넘기지 않는다).
         with graph.inserting_before(members[-1]):
             weight = graph.call_function(aten.cat.default, (rights, 1))
             packed = graph.call_function(target, (left, weight))
@@ -309,7 +309,7 @@ def _stack_shared_rights(graph, gemms, members, spec):
         with graph.inserting_before(group[-1]):
             left = graph.call_function(aten.cat.default, ([gemm_operands(member)[0] for member in group], 0))
             packed = graph.call_function(group[0].target, (left, right))
-        # 쌓기 전에는 묶음 전체(members)가 instance 하나씩인 stage 하나였다. origin은 원래 member의
+        # 쌓기 전에는 묶음 전체(members)가 instance 하나씩인 kernel 하나였다. origin은 원래 member의
         # shape이다 (packing하지 않을 때 member_classes가 되돌린다).
         origin = ("m", ((m, n, k),), len(members))
         _packed_entry(gemms, group, packed, (rows, n, k), left, right, None, origin)
@@ -321,7 +321,7 @@ def _stack_shared_rights(graph, gemms, members, spec):
 def _cost(spec, problem):
     """Static packing cost at the most parallel frontier point; no execution seed is selected."""
     # 묶은 GEMM이 실제로 compile될 target(AiMX GEMM batch)으로 잰다.
-    spec = target_model(spec).stage_target(problem)
+    spec = target_model(spec).kernel_target(problem)
     engine = ConstraintEngine(problem, spec)
     model = target_model(spec)
     space = build_config_space(problem, spec)

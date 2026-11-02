@@ -236,7 +236,7 @@ struct upmem_model_group *upmem_model_group_create(uint32_t capacity, uint32_t z
 void upmem_model_group_add(struct upmem_model_group *group, struct upmem_model_kernel *kernel) {
     // pool은 batch slot 하나 분량만 weight를 담으므로 weight stage는 batch 하나여야 한다.
     if (kernel->instances > kernel->batch_size) {
-        fprintf(stderr, "UPMEM model group: weight stage spans %u instances in batches of %u\n",
+        fprintf(stderr, "UPMEM model group: weight kernel spans %u instances in batches of %u\n",
                 kernel->instances, kernel->batch_size);
         abort();
     }

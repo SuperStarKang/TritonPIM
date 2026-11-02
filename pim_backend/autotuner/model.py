@@ -133,7 +133,7 @@ class TargetModel:
     def unit_capacity(self):
         return self.profile.banks_per_unit * self.profile.bank_capacity_limit_bytes
 
-    def stage_target(self, problem):
+    def kernel_target(self, problem):
         """Target spec one GEMM of ``problem`` is tuned and compiled with."""
         return self.target
 
@@ -261,7 +261,7 @@ class AiMXModel(TargetModel):
         return (runtime.batch, 4096,
                 max(256, runtime.matmul_k_alignment or 4096 // runtime.batch))
 
-    def stage_target(self, problem):
+    def kernel_target(self, problem):
         """GEMM batch = M 이상인 가장 작은 2의 거듭제곱, spec의 batch가 상한이다.
 
         한 B 행을 batch 행이 함께 읽으므로 M ≥ batch이면 batch가 클수록 B 재읽기가 준다.

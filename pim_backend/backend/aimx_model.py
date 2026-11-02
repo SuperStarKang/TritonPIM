@@ -1,6 +1,6 @@
-"""Session-owned AiMX contexts and stage execution for compiled model layers.
+"""Session-owned AiMX contexts and kernel execution for compiled model layers.
 
-Each stage runs one model stub (--aimx-to-model-stub). Instances are batched over
+Each kernel runs one model stub (--aimx-to-model-stub). Instances are batched over
 FPGAs: job = batch slot * devices + device, and every job owns one context on
 one FPGA. Run calls stage activations; weights are staged only by pack calls,
 which write a group's weights into one host image per FPGA laid out like the
@@ -11,13 +11,13 @@ group: pack calls write host memory only, since PIM computation and DMA to the
 same FPGA cannot overlap. The only group of a phase (every layer resident) is
 uploaded once before anything runs, so it is packed and sent one region at a time
 with the same transfers, and the host holds one region's image instead of the group's.
-Stages that open the same stub .so share its timing globals and call mutex, so a
+Kernels that open the same stub .so share its timing globals and call mutex, so a
 run holds the .so's lock over its call and the read of its timing; the time it
 waits there for a background pack call is counted as pack_wait_ms, not as the run.
 
 Buffer addresses come from the memory table, laid out as the weights of every
 slot, the state of every slot (descriptor chain, PMM), the state of every layer's
-cache stages, then the activation scratch. The table is cut at slot boundaries
+cache kernels, then the activation scratch. The table is cut at slot boundaries
 into regions of at most one vendor allocation, one pim_malloc per region and
 FPGA. Every region also has a host
 shadow of the same size, and a buffer assembles its host copy at its table
@@ -25,17 +25,17 @@ offset there: the scratch copy is shared like the device scratch, and descriptor
 records are returned once uploaded (unless their addresses are patched later).
 Pack calls assemble weights straight into the group image, never the shadow.
 Descriptor chains, one per slot since they hold physical addresses, are built
-and uploaded at bind, before any request. A stage that reads the key/value cache
+and uploaded at bind, before any request. A kernel that reads the key/value cache
 has one chain per layer instead: its chain holds that layer's cache address, so
 it keeps its own context and state even when its layer shares a slot.
 
-A stage that reads the key/value cache runs every instance in one round, instance i
+A kernel that reads the key/value cache runs every instance in one round, instance i
 alone on FPGA base + i, so its cache window stays at one address. Its cache operand
 is a resident buffer at the layer's KEY/VALUE table entry, never staged by a run.
 write_kv assembles the written positions straight into the region's host shadow,
-in the stage's group layout (pim_model_slot_layout), and right before the next
-run of a cache stage pushes, per entry and FPGA, the byte span they cover. The
-first write of a stage checks that layout against the stub's own pack once.
+in the kernel's group layout (pim_model_slot_layout), and right before the next
+run of a cache kernel pushes, per entry and FPGA, the byte span they cover. The
+first write of a kernel checks that layout against the stub's own pack once.
 """
 
 import bisect
@@ -44,7 +44,7 @@ import threading
 import time
 
 from .compiler import _run_translate
-from .residency import INPUT, OUTPUT, STATE, WEIGHT, OperandRequirement, StageRequirement, token_rows
+from .residency import INPUT, OUTPUT, STATE, WEIGHT, OperandRequirement, KernelRequirement, token_rows
 from .runtime import GroupLoader, current_invocation, group_order
 
 # operand 시작 주소 정렬. data buffer는 16 KB 정렬이 필요하고(8 KB면 결과가 틀린다, batch 8 실측),
@@ -106,9 +106,9 @@ class AiMXResidentContext(ctypes.Structure):
 
 
 class ModelCompileInvocation:
-    def __init__(self, runtime, stage, physical_inputs):
+    def __init__(self, runtime, kernel, physical_inputs):
         self.runtime = runtime
-        self.stage = stage
+        self.kernel = kernel
         self.physical_inputs = physical_inputs
 
     def __enter__(self):
@@ -126,78 +126,78 @@ class ModelCompileInvocation:
 
         if launcher.pim_target != "aimx":
             raise ValueError("AiMX model compilation received a different target")
-        stage = self.stage
+        kernel = self.kernel
         host_arguments = [arguments[index] for index in launcher.arg_indices]
         source = _run_translate(bundle["target_ir"], "--aimx-to-model-stub")
         path = _build_aimx_model_so(source, bundle["descriptors"])
-        stage.library = ctypes.CDLL(path)
-        # 같은 .so를 연 stage들은 stub 전역(pim_timing_ms, pim_invoke_count)과 함수 mutex를 함께 쓴다.
-        stage.library_lock = self.runtime.library_locks.setdefault(path, threading.Lock())
-        stage.function = getattr(stage.library, entry)
+        kernel.library = ctypes.CDLL(path)
+        # 같은 .so를 연 kernel들은 stub 전역(pim_timing_ms, pim_invoke_count)과 함수 mutex를 함께 쓴다.
+        kernel.library_lock = self.runtime.library_locks.setdefault(path, threading.Lock())
+        kernel.function = getattr(kernel.library, entry)
         # host 함수는 kernel 인자 뒤에 grid 세 값을 받는다 (driver의 일반 launch와 같다).
-        stage.function.argtypes = [ctypes.POINTER(AiMXModelCall)] + [
+        kernel.function.argtypes = [ctypes.POINTER(AiMXModelCall)] + [
             ctypes.c_void_p if pointer else ctypes.c_int32
             for pointer in launcher.arg_is_pointer
         ] + [ctypes.c_int32] * 3
-        stage.function.restype = None
-        stage.timing_names = _STAGE_NAMES["aimx"]
-        stage.last_native_ms = dict.fromkeys(stage.timing_names, 0.0)
-        stage.last_pim_exec = 0
+        kernel.function.restype = None
+        kernel.timing_names = _STAGE_NAMES["aimx"]
+        kernel.last_native_ms = dict.fromkeys(kernel.timing_names, 0.0)
+        kernel.last_pim_exec = 0
 
-        library = stage.library
+        library = kernel.library
         slots = ctypes.c_uint32.in_dll(library, "pim_model_slot_count").value
         stub_arguments = ctypes.c_uint32.in_dll(library, "pim_model_argument_count").value
         if stub_arguments != len(host_arguments) + 3:
             raise RuntimeError(
-                f"{stage.name}: model stub takes {stub_arguments} arguments; the launcher "
+                f"{kernel.name}: model stub takes {stub_arguments} arguments; the launcher "
                 f"passes {len(host_arguments)} kernel arguments and 3 grid values")
-        stage.devices = ctypes.c_uint32.in_dll(library, "pim_model_device_count").value
-        config = stage.config
-        if stage.devices != config.p_m * config.p_n * config.p_k:
-            raise RuntimeError(f"{stage.name}: model stub devices differ from [p_m,p_n,p_k]")
-        stage.slot_bytes = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_bytes"))
+        kernel.devices = ctypes.c_uint32.in_dll(library, "pim_model_device_count").value
+        config = kernel.config
+        if kernel.devices != config.p_m * config.p_n * config.p_k:
+            raise RuntimeError(f"{kernel.name}: model stub devices differ from [p_m,p_n,p_k]")
+        kernel.slot_bytes = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_bytes"))
         slot_input = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_input"))
         slot_output = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_output"))
         slot_kinds = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_kind"))
 
         # 포인터 인자가 어느 GEMM operand인지: 0/1은 입력, 2는 출력.
-        stage.scalar_arguments = []
-        stage.pointer_operands = {}
+        kernel.scalar_arguments = []
+        kernel.pointer_operands = {}
         for index, (argument, pointer) in enumerate(zip(host_arguments, launcher.arg_is_pointer)):
             if pointer:
                 matches = [operand for operand, tensor in enumerate(self.physical_inputs)
                            if tensor.data_ptr() == argument.data_ptr()]
-                stage.pointer_operands[index] = matches[0] if matches else 2
-                stage.scalar_arguments.append(None)
+                kernel.pointer_operands[index] = matches[0] if matches else 2
+                kernel.scalar_arguments.append(None)
             else:
-                stage.scalar_arguments.append(ctypes.c_int32(int(argument)))
-        stage.scalar_arguments.extend(ctypes.c_int32(size) for size in grid)
-        # weight와 cache operand는 실행(upload 0) 호출에서 stage하지 않는다.
-        resident = tuple(weight or (stage.kv is not None and stage.kv[0] == operand)
-                         for operand, weight in enumerate(stage.weight_mask))
-        stage.argument_weights = tuple(
-            int(index in stage.pointer_operands and stage.pointer_operands[index] < 2
-                and resident[stage.pointer_operands[index]])
-            for index in range(len(stage.scalar_arguments)))
-        stage.slot_operands = tuple(
-            stage.pointer_operands.get(argument) if argument >= 0 else None
+                kernel.scalar_arguments.append(ctypes.c_int32(int(argument)))
+        kernel.scalar_arguments.extend(ctypes.c_int32(size) for size in grid)
+        # weight와 cache operand는 실행(upload 0) 호출에서 kernel하지 않는다.
+        resident = tuple(weight or (kernel.kv is not None and kernel.kv[0] == operand)
+                         for operand, weight in enumerate(kernel.weight_mask))
+        kernel.argument_weights = tuple(
+            int(index in kernel.pointer_operands and kernel.pointer_operands[index] < 2
+                and resident[kernel.pointer_operands[index]])
+            for index in range(len(kernel.scalar_arguments)))
+        kernel.slot_operands = tuple(
+            kernel.pointer_operands.get(argument) if argument >= 0 else None
             for argument in slot_input)
-        stage.slot_weights = tuple(
-            argument >= 0 and stage.argument_weights[argument] == 1
-            and stage.weight_mask[stage.pointer_operands[argument]]
+        kernel.slot_weights = tuple(
+            argument >= 0 and kernel.argument_weights[argument] == 1
+            and kernel.weight_mask[kernel.pointer_operands[argument]]
             for argument in slot_input)
         # [useful_rows, useful_cols, physical_rows, physical_cols, row_groups, col_groups, transpose]
         layouts = tuple((ctypes.c_int64 * (slots * 7)).in_dll(library, "pim_model_slot_layout"))
-        stage.slot_layouts = tuple(layouts[slot * 7:slot * 7 + 7] for slot in range(slots))
+        kernel.slot_layouts = tuple(layouts[slot * 7:slot * 7 + 7] for slot in range(slots))
         # cache operand를 담는 slot. layer의 KEY/VALUE 영역에 놓인다.
-        stage.kv_slot = None if stage.kv is None else stage.slot_operands.index(stage.kv[0])
+        kernel.kv_slot = None if kernel.kv is None else kernel.slot_operands.index(kernel.kv[0])
         # memory table 종류: weight, key/value cache, state(descriptor chain 1, PMM 2: 실행 사이에
         # 남아야 한다), output(unstage로 비우는 buffer), 나머지는 실행마다 다시 채우는 input
         # (activation, 상수 등)
-        stage.slot_table_kinds = tuple(
-            stage.kv[1] if slot == stage.kv_slot else WEIGHT if weight else STATE if kind in (1, 2)
+        kernel.slot_table_kinds = tuple(
+            kernel.kv[1] if slot == kernel.kv_slot else WEIGHT if weight else STATE if kind in (1, 2)
             else OUTPUT if output >= 0 else INPUT
-            for slot, (weight, kind, output) in enumerate(zip(stage.slot_weights, slot_kinds, slot_output)))
+            for slot, (weight, kind, output) in enumerate(zip(kernel.slot_weights, slot_kinds, slot_output)))
 
 
 class AiMXModelRuntime:
@@ -205,9 +205,9 @@ class AiMXModelRuntime:
         self.library = adapter.library
         self.base_fpga = adapter.spec.runtime_config.base_fpga
         self.units = adapter.spec.common_profile.num_units
-        # context를 가진 stage. slot을 공유하는 다른 layer의 stage는 여기 없다 (cache를 읽는
-        # stage는 layer마다 context를 가지므로 모두 있다).
-        self.stages = []
+        # context를 가진 kernel. slot을 공유하는 다른 layer의 kernel은 여기 없다 (cache를 읽는
+        # kernel은 layer마다 context를 가지므로 모두 있다).
+        self.kernels = []
         self.memory = None
         # table을 자른 region들의 (시작 offset, bytes). place가 만들고 bind가 FPGA마다 할당한다.
         self.chunks = []
@@ -229,30 +229,30 @@ class AiMXModelRuntime:
         self.totals = {"weight_bytes": 0, "invocations": 0, "run_wall_ms": 0.0, "chain_build_ms": 0.0,
                        "kv_bytes": 0, "kv_push_ms": 0.0, "kv_layout_check_ms": 0.0, "concat_ms": 0.0,
                        "background_concat_ms": 0.0, "pack_wait_ms": 0.0}
-        # stage -> [(cache, start, stop)]: 다음 cache stage 실행 전에 보낼 위치
+        # kernel -> [(cache, start, stop)]: 다음 cache kernel 실행 전에 보낼 위치
         self.kv_pending = {}
-        # "run:mm" 처럼 stage 이름마다 layer를 합친 호출 수, wall time, native 칸별 시간.
+        # "run:mm" 처럼 kernel 이름마다 layer를 합친 호출 수, wall time, native 칸별 시간.
         self.breakdown = {}
 
-    def compile_invocation(self, stage, physical_inputs):
-        return ModelCompileInvocation(self, stage, physical_inputs)
+    def compile_invocation(self, kernel, physical_inputs):
+        return ModelCompileInvocation(self, kernel, physical_inputs)
 
     @staticmethod
-    def _bytes(stage, kind):
-        return sum(size for size, table_kind in zip(stage.slot_bytes, stage.slot_table_kinds)
+    def _bytes(kernel, kind):
+        return sum(size for size, table_kind in zip(kernel.slot_bytes, kernel.slot_table_kinds)
                    if table_kind == kind)
 
     def requirements(self, plans):
-        # weight와 state(descriptor chain, PMM)는 layer의 slot에(cache를 읽는 stage의 state는 layer
-        # 전용 영역에), activation(input/output)은 모든 stage가 처음부터 함께 쓰는 scratch에, cache
+        # weight와 state(descriptor chain, PMM)는 layer의 slot에(cache를 읽는 kernel의 state는 layer
+        # 전용 영역에), activation(input/output)은 모든 kernel이 처음부터 함께 쓰는 scratch에, cache
         # operand는 layer의 KEY/VALUE 영역에 놓인다.
         # bytes를 OPERAND_ALIGNMENT 배수로 올려 모든 offset을 정렬한다.
         return [
-            StageRequirement(plan.index, stage.name, tuple(
+            KernelRequirement(plan.index, kernel.name, tuple(
                 OperandRequirement(index, kind,
                                    (size + OPERAND_ALIGNMENT - 1) // OPERAND_ALIGNMENT * OPERAND_ALIGNMENT)
-                for index, (size, kind) in enumerate(zip(stage.slot_bytes, stage.slot_table_kinds))))
-            for plan in plans for stage in plan.stages
+                for index, (size, kind) in enumerate(zip(kernel.slot_bytes, kernel.slot_table_kinds))))
+            for plan in plans for kernel in plan.kernels
         ]
 
     def place(self, plans, memory, keep_packed):
@@ -265,24 +265,24 @@ class AiMXModelRuntime:
         for plan in plans:
             self.plans_of_group.setdefault((plan.phase, self.layout.group_of_layer[plan.index]),
                                            []).append(plan)
-            plan.weight_bytes_per_unit = sum(self._bytes(stage, WEIGHT) for stage in plan.stages)
+            plan.weight_bytes_per_unit = sum(self._bytes(kernel, WEIGHT) for kernel in plan.kernels)
             plan.backend_plan = {
                 "phase": plan.phase,
                 "slot": self.layout.slot_of_layer[plan.index],
                 "group": self.layout.group_of_layer[plan.index],
                 "weight_bytes": plan.weight_bytes_per_unit,
-                "state_bytes": sum(self._bytes(stage, STATE) for stage in plan.stages),
+                "state_bytes": sum(self._bytes(kernel, STATE) for kernel in plan.kernels),
                 "scratch_bytes": self.layout.scratch_bytes,
                 "bytes_per_unit": memory.bytes_per_unit,
             }
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
         self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group,
                                   self._release_group, prefetch=not memory.shared_slot, keep=keep_packed)
-        # slot의 weight, slot의 state, layer마다 cache stage의 state, scratch 순서로 이어진 조각을
+        # slot의 weight, slot의 state, layer마다 cache kernel의 state, scratch 순서로 이어진 조각을
         # region 상한까지 묶는다. 조각 하나는 나누지 않으므로 한 slot의 weight는 언제나 한 region 안에 있다.
         start = 0
         for size in (*self.layout.slot_weight_bytes, *self.layout.slot_state_bytes,
-                     *self.layout.kv_stage_state_bytes, self.layout.scratch_bytes):
+                     *self.layout.kv_kernel_state_bytes, self.layout.scratch_bytes):
             if size > MAX_REGION_BYTES:
                 raise ValueError(f"a memory-table piece of {size} bytes exceeds one AiMX region "
                                  f"({MAX_REGION_BYTES} bytes)")
@@ -326,84 +326,84 @@ class AiMXModelRuntime:
         first = {}
         for plan in plans:
             owner = first.setdefault(self.layout.slot_of_layer[plan.index], plan)
-            for stage, slot_stage in zip(plan.stages, owner.stages):
-                # cache를 읽는 stage의 chain에는 그 layer의 cache 주소가 들어가므로 slot을 공유해도
+            for kernel, slot_kernel in zip(plan.kernels, owner.kernels):
+                # cache를 읽는 kernel의 chain에는 그 layer의 cache 주소가 들어가므로 slot을 공유해도
                 # layer마다 자기 context를 만든다 (state는 layer 전용 영역에 있다).
-                self._create_stage(plan, stage, stage if stage.kv is not None else slot_stage)
-        # chain에는 buffer의 물리 주소가 들어가므로 slot마다(cache stage는 layer마다) 하나다. 요청 전에 만들어 올린다
+                self._create_kernel(plan, kernel, kernel if kernel.kv is not None else slot_kernel)
+        # chain에는 buffer의 물리 주소가 들어가므로 slot마다(cache kernel은 layer마다) 하나다. 요청 전에 만들어 올린다
         # (아직 PIM 연산이 없으므로 업로드가 연산과 겹치지 않는다).
         start = time.perf_counter_ns()
-        for stage in self.stages:
-            self._call(stage, None, None, upload=3)
+        for kernel in self.kernels:
+            self._call(kernel, None, None, upload=3)
         self.totals["chain_build_ms"] += (time.perf_counter_ns() - start) / 1e6
 
-    def _create_stage(self, plan, stage, slot_stage):
-        jobs = stage.p_b * stage.devices
+    def _create_kernel(self, plan, kernel, slot_kernel):
+        jobs = kernel.p_b * kernel.devices
         if jobs > self.units:
-            raise ValueError(f"{stage.name}: {jobs} jobs exceed {self.units} FPGAs")
+            raise ValueError(f"{kernel.name}: {jobs} jobs exceed {self.units} FPGAs")
         # instance i가 FPGA 하나를 혼자 쓰고 그 cache window 전체를 가진다.
-        if stage.kv is not None and (stage.devices != 1 or stage.batch_rounds != 1):
-            raise ValueError(f"{stage.name}: an AiMX cache stage runs every instance on its own FPGA in "
-                             f"one round; got {stage.devices} devices per instance and {stage.batch_rounds} rounds")
-        arguments = len(stage.scalar_arguments)
-        entries = [self.memory.entries[(plan.phase, plan.index, stage.name, index)]
-                   for index in range(len(stage.slot_bytes))]
-        stage.offsets = tuple(entry.offset for entry in entries)
-        stage.kv_entry = None if stage.kv is None else entries[stage.kv_slot]
-        stage.kv_checked = False
-        if slot_stage is stage:
-            stage.fpgas = (ctypes.c_int * jobs)(*(self.base_fpga + job for job in range(jobs)))
-            stage.contexts = (ctypes.c_void_p * jobs)(*(
+        if kernel.kv is not None and (kernel.devices != 1 or kernel.batch_rounds != 1):
+            raise ValueError(f"{kernel.name}: an AiMX cache kernel runs every instance on its own FPGA in "
+                             f"one round; got {kernel.devices} devices per instance and {kernel.batch_rounds} rounds")
+        arguments = len(kernel.scalar_arguments)
+        entries = [self.memory.entries[(plan.phase, plan.index, kernel.name, index)]
+                   for index in range(len(kernel.slot_bytes))]
+        kernel.offsets = tuple(entry.offset for entry in entries)
+        kernel.kv_entry = None if kernel.kv is None else entries[kernel.kv_slot]
+        kernel.kv_checked = False
+        if slot_kernel is kernel:
+            kernel.fpgas = (ctypes.c_int * jobs)(*(self.base_fpga + job for job in range(jobs)))
+            kernel.contexts = (ctypes.c_void_p * jobs)(*(
                 self.library.aimx_model_create(
                     fpga, len(entries),
                     (ctypes.c_uint64 * len(entries))(*(self._address(entry, fpga, "va") for entry in entries)),
                     (ctypes.c_int64 * len(entries))(*(entry.bytes for entry in entries)),
                     (ctypes.c_void_p * len(entries))(*(self._address(entry, fpga, "host") for entry in entries)))
-                for fpga in stage.fpgas))
-            self.stages.append(stage)
+                for fpga in kernel.fpgas))
+            self.kernels.append(kernel)
         else:
             # 같은 slot의 context(device buffer, descriptor chain)를 쓰므로 배치가 같아야 한다.
-            if (stage.slot_bytes, stage.slot_table_kinds, stage.offsets, jobs) != (
-                    slot_stage.slot_bytes, slot_stage.slot_table_kinds, slot_stage.offsets,
-                    slot_stage.p_b * slot_stage.devices):
-                raise ValueError(f"{stage.name}: slot layout differs from {slot_stage.name} "
+            if (kernel.slot_bytes, kernel.slot_table_kinds, kernel.offsets, jobs) != (
+                    slot_kernel.slot_bytes, slot_kernel.slot_table_kinds, slot_kernel.offsets,
+                    slot_kernel.p_b * slot_kernel.devices):
+                raise ValueError(f"{kernel.name}: slot layout differs from {slot_kernel.name} "
                                  "of the shared memory slot")
-            stage.fpgas = slot_stage.fpgas
-            stage.contexts = slot_stage.contexts
-        stage.pointers = (ctypes.c_void_p * (stage.instance_count * arguments))()
-        stage.weight_flags = (ctypes.c_int * arguments)(*stage.argument_weights)
-        stage.call = AiMXModelCall(
-            ctypes.cast(stage.contexts, ctypes.POINTER(ctypes.c_void_p)),
-            ctypes.cast(stage.fpgas, ctypes.POINTER(ctypes.c_int)),
-            ctypes.cast(stage.pointers, ctypes.POINTER(ctypes.c_void_p)),
-            ctypes.cast(stage.weight_flags, ctypes.POINTER(ctypes.c_int)),
-            stage.instance_count, stage.p_b, arguments, 0, 0, None, None,
+            kernel.fpgas = slot_kernel.fpgas
+            kernel.contexts = slot_kernel.contexts
+        kernel.pointers = (ctypes.c_void_p * (kernel.instance_count * arguments))()
+        kernel.weight_flags = (ctypes.c_int * arguments)(*kernel.argument_weights)
+        kernel.call = AiMXModelCall(
+            ctypes.cast(kernel.contexts, ctypes.POINTER(ctypes.c_void_p)),
+            ctypes.cast(kernel.fpgas, ctypes.POINTER(ctypes.c_int)),
+            ctypes.cast(kernel.pointers, ctypes.POINTER(ctypes.c_void_p)),
+            ctypes.cast(kernel.weight_flags, ctypes.POINTER(ctypes.c_int)),
+            kernel.instance_count, kernel.p_b, arguments, 0, 0, None, None,
         )
-        self.breakdown.setdefault(f"run:{stage.name}", {
-            "calls": 0, "jobs": jobs, "wall_ms": 0.0, **dict.fromkeys(stage.timing_names, 0.0)})
+        self.breakdown.setdefault(f"run:{kernel.name}", {
+            "calls": 0, "jobs": jobs, "wall_ms": 0.0, **dict.fromkeys(kernel.timing_names, 0.0)})
 
-    def _call(self, stage, matrices, output, upload):
-        """One stub call; upload 0 runs the stage, 2 packs its weights into stage.pack_hosts,
+    def _call(self, kernel, matrices, output, upload):
+        """One stub call; upload 0 runs the kernel, 2 packs its weights into kernel.pack_hosts,
         3 builds and uploads its descriptor chains. A chain call reads no tensor, so it
-        passes no matrices and the stage keeps its previous pointers."""
-        arguments = len(stage.scalar_arguments)
+        passes no matrices and the kernel keeps its previous pointers."""
+        arguments = len(kernel.scalar_arguments)
         if matrices is not None:
-            for instance in range(stage.instance_count):
+            for instance in range(kernel.instance_count):
                 tensors = (*matrices[instance], output[instance])
-                for argument, operand in stage.pointer_operands.items():
-                    stage.pointers[instance * arguments + argument] = tensors[operand].data_ptr()
+                for argument, operand in kernel.pointer_operands.items():
+                    kernel.pointers[instance * arguments + argument] = tensors[operand].data_ptr()
         # 함수 인자의 포인터는 instance 0이다. stub은 job 안에서 instance별 표를 쓴다.
         call_arguments = [
-            ctypes.c_void_p(stage.pointers[index]) if value is None else value
-            for index, value in enumerate(stage.scalar_arguments)
+            ctypes.c_void_p(kernel.pointers[index]) if value is None else value
+            for index, value in enumerate(kernel.scalar_arguments)
         ]
-        stage.call.upload = upload
-        stage.function(ctypes.byref(stage.call), *call_arguments)
+        kernel.call.upload = upload
+        kernel.function(ctypes.byref(kernel.call), *call_arguments)
 
     def _pack_group(self, key):
         """Host images of one group's weight range, one per FPGA, for _push_group.
 
-        Pack calls write host memory only, so this may run while other stages compute.
+        Pack calls write host memory only, so this may run while other kernels compute.
         The only group of a phase (every layer resident) is uploaded once, before anything
         runs, so there is nothing to overlap: its packing is left to _push_group, which packs
         and sends one region at a time and so holds one region's image, not the group's.
@@ -416,37 +416,37 @@ class AiMXModelRuntime:
 
     def _pack_range(self, layers, start, stop):
         """Images of the weight table range [start, stop) of layers, one per FPGA; start is a
-        region start. A slot's weights never cross a region, so a stage is in or out whole."""
-        weight_stages = []
+        region start. A slot's weights never cross a region, so a kernel is in or out whole."""
+        weight_kernels = []
         for plan in layers:
-            for stage in plan.stages:
-                if not any(stage.weight_mask):
+            for kernel in plan.kernels:
+                if not any(kernel.weight_mask):
                     continue
-                entry = next(self.memory.entries[(plan.phase, plan.index, stage.name, index)]
-                             for index, kind in enumerate(stage.slot_table_kinds) if kind == WEIGHT)
+                entry = next(self.memory.entries[(plan.phase, plan.index, kernel.name, index)]
+                             for index, kind in enumerate(kernel.slot_table_kinds) if kind == WEIGHT)
                 if start <= entry.offset < stop:
-                    weight_stages.append((stage, entry))
-        # stage가 image 안 자기 buffer 자리에 바로 조립한다. 아무도 쓰지 않는 정렬 간격은 0으로 읽힌다.
+                    weight_kernels.append((kernel, entry))
+        # kernel이 image 안 자기 buffer 자리에 바로 조립한다. 아무도 쓰지 않는 정렬 간격은 0으로 읽힌다.
         images = {fpga: self.library.aimx_host_image_create(stop - start)
-                  for fpga in sorted({fpga for stage, _ in weight_stages for fpga in stage.fpgas})}
-        for stage, entry in weight_stages:
+                  for fpga in sorted({fpga for kernel, _ in weight_kernels for fpga in kernel.fpgas})}
+        for kernel, entry in weight_kernels:
             # stub은 weight buffer(VA v)를 host + (v - pack_va)에 쓴다. pack_va를 그 FPGA에서
             # table offset start가 있을 VA로 두면 image 안의 위치가 table offset - start가 된다.
-            stage.pack_hosts = (ctypes.c_void_p * len(stage.fpgas))(*(images[fpga] for fpga in stage.fpgas))
-            stage.pack_vas = (ctypes.c_uint64 * len(stage.fpgas))(
-                *(self._address(entry, fpga, "va") - entry.offset + start for fpga in stage.fpgas))
-            stage.call.pack_hosts = ctypes.cast(stage.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
-            stage.call.pack_vas = ctypes.cast(stage.pack_vas, ctypes.POINTER(ctypes.c_uint64))
+            kernel.pack_hosts = (ctypes.c_void_p * len(kernel.fpgas))(*(images[fpga] for fpga in kernel.fpgas))
+            kernel.pack_vas = (ctypes.c_uint64 * len(kernel.fpgas))(
+                *(self._address(entry, fpga, "va") - entry.offset + start for fpga in kernel.fpgas))
+            kernel.call.pack_hosts = ctypes.cast(kernel.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
+            kernel.call.pack_vas = ctypes.cast(kernel.pack_vas, ctypes.POINTER(ctypes.c_uint64))
             concat_start = time.perf_counter_ns()
-            matrices = stage.preparation_matrices
+            matrices = kernel.preparation_matrices
             concat_ms = (time.perf_counter_ns() - concat_start) / 1e6
             if threading.get_ident() == self.owner_thread:
                 self.totals["concat_ms"] += concat_ms
             else:
                 self.totals["background_concat_ms"] += concat_ms
-            with stage.library_lock:
-                self._call(stage, matrices, stage.preparation_output, upload=2)
-        # 이 thread의 host 조립 buffer를 돌려준다. 다른 thread는 계속 stage를 실행하고 있을 수 있다.
+            with kernel.library_lock:
+                self._call(kernel, matrices, kernel.preparation_output, upload=2)
+        # 이 thread의 host 조립 buffer를 돌려준다. 다른 thread는 계속 kernel을 실행하고 있을 수 있다.
         self.library.aimx_host_cache_clear_thread()
         return images, start, stop
 
@@ -496,49 +496,49 @@ class AiMXModelRuntime:
     def exit_layer(self, plan):
         """Slots stay allocated; the next group overwrites only the weights."""
 
-    def write_kv(self, stage, cache, start, stop):
-        """Queue positions [start, stop) of cache for the next run of any stage reading the cache.
+    def write_kv(self, kernel, cache, start, stop):
+        """Queue positions [start, stop) of cache for the next run of any kernel reading the cache.
 
-        cache is [kv_heads, positions, head_dim]; instance i reads the columns stage.kv_windows[i]
-        of its token-row view (residency.token_rows), transposed if stage.kv says so. cache must
+        cache is [kv_heads, positions, head_dim]; instance i reads the columns kernel.kv_windows[i]
+        of its token-row view (residency.token_rows), transposed if kernel.kv says so. cache must
         keep those positions until they are sent.
         """
-        operand, _, transposed = stage.kv
-        if operand != 1 or stage.slot_layouts[stage.kv_slot][6]:
-            raise ValueError(f"{stage.name}: AiMX writes a cache that is the B operand of a GEMM")
-        _, n, k = stage.shape
+        operand, _, transposed = kernel.kv
+        if operand != 1 or kernel.slot_layouts[kernel.kv_slot][6]:
+            raise ValueError(f"{kernel.name}: AiMX writes a cache that is the B operand of a GEMM")
+        _, n, k = kernel.shape
         # B는 [K, N]이다. 전치 cache operand(Kᵀ)는 열이 위치, 아니면 행이 위치다.
         positions, features = (n, k) if transposed else (k, n)
-        if ({window_stop - window_start for window_start, window_stop in stage.kv_windows} != {features}
+        if ({window_stop - window_start for window_start, window_stop in kernel.kv_windows} != {features}
                 or cache.shape[1] != positions
-                or max(window_stop for _, window_stop in stage.kv_windows) > cache.shape[0] * cache.shape[2]):
-            raise ValueError(f"{stage.name}: cache {tuple(cache.shape)} with windows {stage.kv_windows} "
-                             f"does not match the B operand of (M, N, K) = {stage.shape}")
+                or max(window_stop for _, window_stop in kernel.kv_windows) > cache.shape[0] * cache.shape[2]):
+            raise ValueError(f"{kernel.name}: cache {tuple(cache.shape)} with windows {kernel.kv_windows} "
+                             f"does not match the B operand of (M, N, K) = {kernel.shape}")
         if not 0 <= start < stop <= positions:
             raise ValueError(f"positions [{start}, {stop}) are outside the cache of {positions}")
-        self.kv_pending.setdefault(stage, []).append((cache, start, stop))
+        self.kv_pending.setdefault(kernel, []).append((cache, start, stop))
 
-    def _kv_offsets(self, stage, positions, features):
+    def _kv_offsets(self, kernel, positions, features):
         """Element offsets in the cache slot, [len(positions), len(features)].
 
         The placement of the stub's aimx.stage: B row r and column c sit in panel
         (r // useful_rows, c // useful_cols) of the row-major panel grid, at row
         r % useful_rows and column c % useful_cols of the panel.
         """
-        useful_rows, useful_cols, rows, cols, _, column_groups, _ = stage.slot_layouts[stage.kv_slot]
+        useful_rows, useful_cols, rows, cols, _, column_groups, _ = kernel.slot_layouts[kernel.kv_slot]
         # 전치 cache operand(Kᵀ)의 B 행은 feature, 열은 위치다.
-        if stage.kv[2]:
+        if kernel.kv[2]:
             row, col = features.reshape(1, -1), positions.reshape(-1, 1)
         else:
             row, col = positions.reshape(-1, 1), features.reshape(1, -1)
         return (((row // useful_rows) * column_groups + col // useful_cols) * (rows * cols)
                 + (row % useful_rows) * cols + col % useful_cols)
 
-    def _kv_values(self, stage, cache, positions, instance):
+    def _kv_values(self, kernel, cache, positions, instance):
         """BF16 bits of one instance's cache window at positions, [len(positions), width]."""
         import torch
 
-        return token_rows(cache, positions, *stage.kv_windows[instance]).to(torch.bfloat16).view(torch.int16)
+        return token_rows(cache, positions, *kernel.kv_windows[instance]).to(torch.bfloat16).view(torch.int16)
 
     @staticmethod
     def _int16_view(address, bytes):
@@ -546,36 +546,36 @@ class AiMXModelRuntime:
 
         return torch.frombuffer((ctypes.c_int16 * (bytes // 2)).from_address(address), dtype=torch.int16)
 
-    def _check_kv_layout(self, stage, cache):
+    def _check_kv_layout(self, kernel, cache):
         """Compare the computed placement of the whole cache with the stub's own pack; a mismatch raises."""
         import torch
 
         start = time.perf_counter_ns()
-        entry = stage.kv_entry
+        entry = kernel.kv_entry
         positions = torch.arange(cache.shape[1])
         offsets = self._kv_offsets(
-            stage, positions, torch.arange(stage.kv_windows[0][1] - stage.kv_windows[0][0])).flatten()
-        images = [self.library.aimx_host_image_create(entry.bytes) for _ in stage.fpgas]
+            kernel, positions, torch.arange(kernel.kv_windows[0][1] - kernel.kv_windows[0][0])).flatten()
+        images = [self.library.aimx_host_image_create(entry.bytes) for _ in kernel.fpgas]
         # pack은 VA v의 buffer를 image + (v - pack_va)에 쓴다. cache slot이 image 처음에 온다.
-        stage.pack_hosts = (ctypes.c_void_p * len(images))(*images)
-        stage.pack_vas = (ctypes.c_uint64 * len(images))(
-            *(self._address(entry, fpga, "va") for fpga in stage.fpgas))
-        stage.call.pack_hosts = ctypes.cast(stage.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
-        stage.call.pack_vas = ctypes.cast(stage.pack_vas, ctypes.POINTER(ctypes.c_uint64))
+        kernel.pack_hosts = (ctypes.c_void_p * len(images))(*images)
+        kernel.pack_vas = (ctypes.c_uint64 * len(images))(
+            *(self._address(entry, fpga, "va") for fpga in kernel.fpgas))
+        kernel.call.pack_hosts = ctypes.cast(kernel.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
+        kernel.call.pack_vas = ctypes.cast(kernel.pack_vas, ctypes.POINTER(ctypes.c_uint64))
         # pack은 cache operand만 조립한다. A 자리에는 아무 tensor나 둔다.
         placeholder = torch.empty((1, 1), dtype=cache.dtype)
-        windows = [token_rows(cache, slice(None), *window) for window in stage.kv_windows]
-        # stage는 cache operand를 연속 배치로 compile했다 (_LayerGemm.prepare).
-        matrices = tuple((placeholder, (window.t() if stage.kv[2] else window).contiguous())
+        windows = [token_rows(cache, slice(None), *window) for window in kernel.kv_windows]
+        # kernel은 cache operand를 연속 배치로 compile했다 (PIMKernel.prepare).
+        matrices = tuple((placeholder, (window.t() if kernel.kv[2] else window).contiguous())
                          for window in windows)
-        self._call(stage, matrices, stage.preparation_output, upload=2)
+        self._call(kernel, matrices, kernel.preparation_output, upload=2)
         for instance, image in enumerate(images):
             expected = torch.zeros(entry.bytes // 2, dtype=torch.int16)
-            expected[offsets] = self._kv_values(stage, cache, positions, instance).flatten()
+            expected[offsets] = self._kv_values(kernel, cache, positions, instance).flatten()
             equal = torch.equal(self._int16_view(image, entry.bytes), expected)
             self.library.aimx_host_image_destroy(image, entry.bytes)
             if not equal:
-                raise ValueError(f"{stage.name}: the computed cache placement differs from the stub's pack")
+                raise ValueError(f"{kernel.name}: the computed cache placement differs from the stub's pack")
         self.totals["kv_layout_check_ms"] += (time.perf_counter_ns() - start) / 1e6
 
     def _push_kv(self):
@@ -584,22 +584,22 @@ class AiMXModelRuntime:
 
         # (region index, FPGA, entry offset) -> region 안 byte 구간 [first, last)
         spans = {}
-        for stage, writes in self.kv_pending.items():
-            entry = stage.kv_entry
+        for kernel, writes in self.kv_pending.items():
+            entry = kernel.kv_entry
             index = self._chunk(entry.offset)
             # entry가 region 안에서 시작하는 byte
             base = entry.offset - self.chunks[index][0]
-            width = stage.kv_windows[0][1] - stage.kv_windows[0][0]
+            width = kernel.kv_windows[0][1] - kernel.kv_windows[0][0]
             for cache, start, stop in writes:
-                if not stage.kv_checked:
-                    self._check_kv_layout(stage, cache)
-                    stage.kv_checked = True
+                if not kernel.kv_checked:
+                    self._check_kv_layout(kernel, cache)
+                    kernel.kv_checked = True
                 positions = torch.arange(start, stop)
-                offsets = self._kv_offsets(stage, positions, torch.arange(width)).flatten()
+                offsets = self._kv_offsets(kernel, positions, torch.arange(width)).flatten()
                 first, last = base + 2 * offsets.min().item(), base + 2 * (offsets.max().item() + 1)
-                for instance, fpga in enumerate(stage.fpgas):
+                for instance, fpga in enumerate(kernel.fpgas):
                     self._int16_view(self._address(entry, fpga, "host"), entry.bytes)[offsets] = (
-                        self._kv_values(stage, cache, positions, instance).flatten())
+                        self._kv_values(kernel, cache, positions, instance).flatten())
                     previous = spans.get((index, fpga, entry.offset), (first, last))
                     spans[(index, fpga, entry.offset)] = (min(previous[0], first), max(previous[1], last))
         self.kv_pending.clear()
@@ -610,31 +610,31 @@ class AiMXModelRuntime:
             (ctypes.c_int64 * len(regions))(*(last - first for first, last in spans.values())))
         self.totals["kv_bytes"] += sum(last - first for first, last in spans.values())
 
-    def run(self, stage, matrices, output):
-        if stage.kv is not None and self.kv_pending:
-            # cache를 읽는 stage가 처음 돌기 전에 모든 layer의 대기 위치를 보낸다.
+    def run(self, kernel, matrices, output):
+        if kernel.kv is not None and self.kv_pending:
+            # cache를 읽는 kernel이 처음 돌기 전에 모든 layer의 대기 위치를 보낸다.
             start = time.perf_counter_ns()
             self._push_kv()
             self.totals["kv_push_ms"] += (time.perf_counter_ns() - start) / 1e6
         start = time.perf_counter_ns()
         # background pack이 같은 .so를 부르는 중이면 그 호출이 끝날 때까지 기다린다 (stub도 같은
         # 함수 호출을 mutex로 직렬화한다). 이 대기는 run 시간이 아니라 pack_wait_ms로 센다.
-        with stage.library_lock:
+        with kernel.library_lock:
             called = time.perf_counter_ns()
-            self._call(stage, matrices, output, upload=0)
+            self._call(kernel, matrices, output, upload=0)
             wall_ms = (time.perf_counter_ns() - called) / 1e6
             # stub이 호출마다 0으로 두고 누적한 native 시간. FPGA thread마다 따로 재서 더하므로
             # 여러 FPGA가 동시에 일하면 합이 wall time보다 클 수 있다(device 시간의 합).
             # 다음 호출(background pack 포함)이 0으로 지우므로 lock을 놓기 전에 읽는다.
-            timing = (ctypes.c_double * len(stage.timing_names)).in_dll(stage.library, "pim_timing_ms")
-            stage.last_native_ms = dict(zip(stage.timing_names, timing))
-            stage.last_pim_exec = ctypes.c_uint64.in_dll(stage.library, "pim_invoke_count").value
+            timing = (ctypes.c_double * len(kernel.timing_names)).in_dll(kernel.library, "pim_timing_ms")
+            kernel.last_native_ms = dict(zip(kernel.timing_names, timing))
+            kernel.last_pim_exec = ctypes.c_uint64.in_dll(kernel.library, "pim_invoke_count").value
         self.totals["pack_wait_ms"] += (called - start) / 1e6
-        record = self.breakdown[f"run:{stage.name}"]
+        record = self.breakdown[f"run:{kernel.name}"]
         record["calls"] += 1
         record["wall_ms"] += wall_ms
         # native는 FPGA thread 합이므로 job 수로 나눠 thread 평균으로 둔다. wall과 같은 척도다.
-        for name, milliseconds in stage.last_native_ms.items():
+        for name, milliseconds in kernel.last_native_ms.items():
             record[name] += milliseconds / record["jobs"]
         self.totals["run_wall_ms"] += wall_ms
         self.totals["invocations"] += 1
@@ -642,28 +642,28 @@ class AiMXModelRuntime:
     def weight_table(self, plans):
         table = {}
         for plan in plans:
-            for stage in plan.stages:
-                for operand, weight in enumerate(stage.weights):
+            for kernel in plan.kernels:
+                for operand, weight in enumerate(kernel.weights):
                     if weight is None:
                         continue
-                    table[(plan.phase, plan.index, stage.name, operand)] = {
+                    table[(plan.phase, plan.index, kernel.name, operand)] = {
                         "tensor": weight,
                         "bytes_per_unit": sum(
                             size for size, slot_operand, slot_weight in zip(
-                                stage.slot_bytes, stage.slot_operands, stage.slot_weights)
+                                kernel.slot_bytes, kernel.slot_operands, kernel.slot_weights)
                             if slot_weight and slot_operand == operand),
-                        "fpgas": tuple(stage.fpgas),
+                        "fpgas": tuple(kernel.fpgas),
                     }
         return table
 
     def memory_table(self, plans):
-        """One row per table entry on every FPGA of its stage.
+        """One row per table entry on every FPGA of its kernel.
 
         pa is the planned address (region + table offset); device_pa is the address the
-        stub allocated, 0 until the stage first runs. They must be equal once allocated.
-        Input/output rows of different stages share the scratch addresses. A stage that
+        stub allocated, 0 until the kernel first runs. They must be equal once allocated.
+        Input/output rows of different kernels share the scratch addresses. A kernel that
         reads the key/value cache has rows for every layer (its own context); the other
-        stages have rows for the first layer of each slot.
+        kernels have rows for the first layer of each slot.
         """
         first = {}
         layers = {}
@@ -674,16 +674,16 @@ class AiMXModelRuntime:
         rows = []
         for plan in plans:
             slot = self.layout.slot_of_layer[plan.index]
-            for stage in plan.stages:
-                if first[slot] is not plan and stage.kv is None:
+            for kernel in plan.kernels:
+                if first[slot] is not plan and kernel.kv is None:
                     continue
-                for fpga, context in zip(stage.fpgas, stage.contexts):
+                for fpga, context in zip(kernel.fpgas, kernel.contexts):
                     resident = ctypes.cast(context, ctypes.POINTER(AiMXResidentContext)).contents
-                    for index in range(len(stage.slot_bytes)):
-                        entry = self.memory.entries[(plan.phase, plan.index, stage.name, index)]
+                    for index in range(len(kernel.slot_bytes)):
+                        entry = self.memory.entries[(plan.phase, plan.index, kernel.name, index)]
                         rows.append({"slot": slot,
-                                     "layers": layers[slot] if stage.kv is None else [plan.index],
-                                     "stage": stage.name,
+                                     "layers": layers[slot] if kernel.kv is None else [plan.index],
+                                     "kernel": kernel.name,
                                      "unit": fpga, "buffer": index, "kind": entry.kind,
                                      "offset": entry.offset, "pa": self._address(entry, fpga, "pa"),
                                      "bytes": entry.bytes, "device_pa": resident.buffers[index].pa})
@@ -697,20 +697,20 @@ class AiMXModelRuntime:
         totals["breakdown"] = {key: dict(record) for key, record in self.breakdown.items()}
         totals["live_bytes"] = sum(
             self.library.aimx_model_live_bytes(context)
-            for stage in self.stages for context in stage.contexts)
+            for kernel in self.kernels for context in kernel.contexts)
         return totals
 
     def close(self):
         # background pack이 context를 읽고 있을 수 있으므로 먼저 끝낸다.
         if self.loader is not None:
             self.loader.close()
-        for stage in self.stages:
-            for context in stage.contexts:
+        for kernel in self.kernels:
+            for context in kernel.contexts:
                 self.library.aimx_model_destroy(context)
-        self.stages.clear()
+        self.kernels.clear()
         # context가 region 안의 buffer를 가리키므로 context를 먼저 해제한다.
         for region in self.regions.values():
             self.library.aimx_model_region_destroy(region)
         self.regions.clear()
-        # stage 호출이 남긴 host 조립 buffer를 돌려준다. 측정 후보마다 새 DSO가 올라와도 쌓이지 않는다.
+        # kernel 호출이 남긴 host 조립 buffer를 돌려준다. 측정 후보마다 새 DSO가 올라와도 쌓이지 않는다.
         self.library.aimx_host_cache_clear()

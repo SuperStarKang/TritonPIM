@@ -84,12 +84,12 @@ def _freeze_graph(exported_program):
 
 @dataclass
 class LayerPlan:
-    """One Torch block split into CPU partitions and PIM stages."""
+    """One Torch block split into CPU partitions and PIM kernels."""
 
     index: int
     graph: fx.GraphModule
     output_spec: object
-    stages: tuple
+    kernels: tuple
     example_inputs: tuple
     exported_graph: fx.GraphModule
     spec: object = None
@@ -100,8 +100,8 @@ class LayerPlan:
 
     def plan_model(self, spec, runtime):
         self.spec = spec
-        for stage in self.stages:
-            stage.prepare(spec, runtime)
+        for kernel in self.kernels:
+            kernel.prepare(spec, runtime)
 
     def compile_cpu(self):
         leaves, _ = _pytree.tree_flatten((self.example_inputs, {}))
@@ -115,11 +115,11 @@ class LayerPlan:
         return _pytree.tree_unflatten(list(outputs), self.output_spec)
 
 
-class _LayerGemm(torch.nn.Module):
+class PIMKernel(torch.nn.Module):
     def __init__(self, name, gemms, weights, torch_config, sources, origin, kv, kv_windows):
         super().__init__()
         self.name = name
-        # 이 stage가 계산하는 원래 GEMM 이름 (packing으로 여러 개일 수 있다)
+        # 이 kernel이 계산하는 원래 GEMM 이름 (packing으로 여러 개일 수 있다)
         self.sources = tuple(sources)
         # packing으로 이어 붙인 GEMM이면 그 축과 member shape (fx_packing.PackedGemm.origin)
         self.origin = origin
@@ -229,7 +229,7 @@ class _LayerGemm(torch.nn.Module):
 class _ReferenceLayer(fx.Interpreter):
     def call_module(self, target, args, kwargs):
         module = self.module.get_submodule(target)
-        if isinstance(module, _LayerGemm):
+        if isinstance(module, PIMKernel):
             return module.reference(*args)
         if isinstance(module, fx.GraphModule):
             return _ReferenceLayer(module).run(*args)
@@ -239,7 +239,7 @@ class _ReferenceLayer(fx.Interpreter):
 class CompileModelCPU(fx.Interpreter):
     def call_module(self, target, args, kwargs):
         module = self.module.get_submodule(target)
-        if any(isinstance(child, _LayerGemm) for child in module.modules()):
+        if any(isinstance(child, PIMKernel) for child in module.modules()):
             return _ReferenceLayer(module).run(*args)
         compiled = torch.compile(module, backend="inductor", fullgraph=True, dynamic=False)
         self.module.set_submodule(target, compiled)
@@ -253,13 +253,13 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
     the frozen graph (fx_packing, decided by spec's target model) unless their
     config sets pack=False; GEMMs packed together must share one config. Independent activation GEMMs of the same
     shape/config are then grouped; weight GEMMs remain stationary single-instance
-    stages. aten.bmm uses its explicit operand batch dimension.
+    kernels. aten.bmm uses its explicit operand batch dimension.
     kv maps KEY/VALUE to the tensors of example_inputs that are this block's host
     key/value cache, [kv_heads, positions, head_dim]; a GEMM operand that is one KV head of
-    it, cache[h], or its transpose then reads the device cache region (stage.kv,
-    stage.kv_windows); the stage takes the cache input itself in that operand's place.
+    it, cache[h], or its transpose then reads the device cache region (kernel.kv,
+    kernel.kv_windows); the kernel takes the cache input itself in that operand's place.
     packing False skips packing rules (1)-(3) and instance grouping: every GEMM is its own
-    stage, except the GEMMs that read the device cache, which stay grouped (rules (4)/(5)).
+    kernel, except the GEMMs that read the device cache, which stay grouped (rules (4)/(5)).
     """
     leaves, specification = _pytree.tree_flatten((example_inputs, {}))
     if specification != exported_program.call_spec.in_spec:
@@ -311,8 +311,8 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
                     or not (packing or any(sources))):
                 key = (node.name,)
             else:
-                # 같은 cache(KEY/VALUE, 전치 여부)를 같은 operand로 읽는 GEMM끼리만 한 stage가 된다.
-                # 모양이 같은 QK와 PV(MHA)가 한 stage로 묶이지 않게 한다.
+                # 같은 cache(KEY/VALUE, 전치 여부)를 같은 operand로 읽는 GEMM끼리만 한 kernel이 된다.
+                # 모양이 같은 QK와 PV(MHA)가 한 kernel로 묶이지 않게 한다.
                 key = (depth, gemm.op, gemm.mnk, gemm.left.dtype, configs[mapping.original.node],
                        tuple(None if source is None else source[:2] for source in sources))
             if key not in groups:
@@ -323,7 +323,7 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
 
     graph = fx.Graph()
     copied = {}
-    stages = []
+    kernels = []
 
     def emit(node):
         if node in copied:
@@ -341,13 +341,13 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
                                  f"with the same operand")
             if kv_operands and gemms[nodes[0].name].origin is not None:
                 raise ValueError(f"{nodes[0].name}: a packed GEMM cannot read the key/value cache")
-            # weight operand는 stage가 가지므로 넘기지 않는다(None). cache operand 자리에는 cache 입력을
+            # weight operand는 kernel이 가지므로 넘기지 않는다(None). cache operand 자리에는 cache 입력을
             # 넘긴다. 규칙 ②의 weight cat과 cache window(head cat 포함)는 host에서 만들지 않는다.
             arguments = tuple(None if operand in frozen
                               else emit(cache_window(operand, kv_inputs)[0]) if index in kv_operands
                               else emit(operand)
                               for member in nodes for index, operand in enumerate(gemm_operands(member)))
-            stage = _LayerGemm(
+            kernel = PIMKernel(
                 mapping.original.node,
                 tuple(gemms[member.name].mapping.normalized for member in nodes),
                 tuple(frozen[operand] if operand in frozen else None for operand in operands),
@@ -357,9 +357,9 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
                 (kv_operands[0], *cache_sources[kv_operands[0]][0][:2]) if kv_operands else None,
                 tuple(window for _, _, window in cache_sources[kv_operands[0]]) if kv_operands else None,
             )
-            name = "pim_stage_" + str(len(stages))
-            frozen_graph.add_module(name, stage)
-            stages.append(stage)
+            name = "pim_kernel_" + str(len(kernels))
+            frozen_graph.add_module(name, kernel)
+            kernels.append(kernel)
             call = graph.call_module(name, arguments)
             if len(nodes) == 1:
                 call.meta = nodes[0].meta.copy()
@@ -382,7 +382,7 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
     for node in grouped.graph.nodes:
         if node.op in ("placeholder", "get_attr", "output"):
             continue
-        if node.op == "call_module" and isinstance(grouped.get_submodule(node.target), _LayerGemm):
+        if node.op == "call_module" and isinstance(grouped.get_submodule(node.target), PIMKernel):
             partition += 1
             partitions[node] = partition
             partition += 1
@@ -391,6 +391,6 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
     split = split_module(grouped, grouped, partitions.__getitem__,
                          keep_original_order=True, keep_original_node_name=True)
     return LayerPlan(
-        index, split, exported_program.call_spec.out_spec, tuple(stages),
+        index, split, exported_program.call_spec.out_spec, tuple(kernels),
         tuple(example_inputs), exported_program.graph_module,
     )

@@ -68,31 +68,31 @@ def add_device_arguments(parser, cache_path):
     parser.add_argument("--fpgas", type=int, default=2)
     parser.add_argument("--base-fpga", type=int, default=0)
     parser.add_argument("--cache", default=cache_path, help="autotune cache JSON")
-    parser.add_argument("--max-benchmarks", type=int, default=50, help="autotune: per GEMM or stage class")
+    parser.add_argument("--max-benchmarks", type=int, default=50, help="autotune: per GEMM or kernel class")
 
 
-def stage_records(plan):
+def kernel_records(plan):
     return [{
-        "name": stage.name, "kind": "weight" if any(stage.weight_mask) else "activation",
-        "mnk": list(stage.shape), "instances": stage.instance_count, "p_b": stage.p_b,
-        "batch_rounds": stage.batch_rounds, "mnk_rounds": list(stage.mnk_rounds),
-        "config": asdict(stage.config),
+        "name": kernel.name, "kind": "weight" if any(kernel.weight_mask) else "activation",
+        "mnk": list(kernel.shape), "instances": kernel.instance_count, "p_b": kernel.p_b,
+        "batch_rounds": kernel.batch_rounds, "mnk_rounds": list(kernel.mnk_rounds),
+        "config": asdict(kernel.config),
         # 0 블록까지 포함해 PIM이 실제로 계산하는 연산 수
-        "executed_operations": 2 * stage.shape[0] * stage.shape[1] * stage.shape[2] * stage.instance_count,
-    } for stage in plan.stages]
+        "executed_operations": 2 * kernel.shape[0] * kernel.shape[1] * kernel.shape[2] * kernel.instance_count,
+    } for kernel in plan.kernels]
 
 
-def stage_rows(stages, kind, breakdowns):
-    """One row per stage of kind (stage_records): the mean over breakdowns (each a request's or a
-    step's "run:<stage>" records, summed over the layers) of its calls, wall time and native slots."""
+def kernel_rows(kernels, kind, breakdowns):
+    """One row per kernel of kind (kernel_records): the mean over breakdowns (each a request's or a
+    step's "run:<kernel>" records, summed over the layers) of its calls, wall time and native slots."""
     rows = []
-    for stage in stages:
-        if stage["kind"] != kind:
+    for kernel in kernels:
+        if kernel["kind"] != kind:
             continue
-        m, n, k = stage["mnk"]
-        row = {"stage": stage["name"], "m": m, "n": n, "k": k, "instances": stage["instances"]}
+        m, n, k = kernel["mnk"]
+        row = {"kernel": kernel["name"], "m": m, "n": n, "k": k, "instances": kernel["instances"]}
         for field in ("calls", "wall_ms", *SLOTS):
-            row[field] = statistics.mean(breakdown["run:" + stage["name"]][field] for breakdown in breakdowns)
+            row[field] = statistics.mean(breakdown["run:" + kernel["name"]][field] for breakdown in breakdowns)
         # native 칸 밖: ctypes 호출, lock, stub 안의 측정되지 않은 구간
         row["other_ms"] = row["wall_ms"] - sum(row[name] for name in SLOTS)
         rows.append(row)
@@ -116,7 +116,7 @@ def slot_totals(records):
     return totals
 
 
-def request_breakdown(before, after, weight_stages, layers_ms):
+def request_breakdown(before, after, weight_kernels, layers_ms):
     """One request from two session.stats(): counters, PIM wall, slot sums and the weight/activation/CPU split."""
     breakdown = {key: {field: value - before["breakdown"][key][field]
                        for field, value in record.items() if field != "jobs"}
@@ -126,7 +126,7 @@ def request_breakdown(before, after, weight_stages, layers_ms):
     phases = {kind: slot_totals([record for key, record in breakdown.items() if key.startswith(kind + ":")])
               for kind in ("run",)}
     weight_run_ms = sum(record["wall_ms"] for key, record in breakdown.items()
-                        if key.startswith("run:") and key.removeprefix("run:") in weight_stages)
+                        if key.startswith("run:") and key.removeprefix("run:") in weight_kernels)
     # weight의 pack(run이 background pack을 기다린 시간 포함)과 업로드는 weight를 올리는 비용이므로
     # weight GEMM에 넣는다.
     kinds = {

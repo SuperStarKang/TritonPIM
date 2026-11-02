@@ -25,7 +25,7 @@ target 구현은 [Silent-PIM 설계](Silent-PIM_Design.md), 모델 session과 �
 | CPU 부분 | FP32 (RMSNorm, RoPE, softmax, SwiGLU, residual) | `llama_workloads.py` |
 | head packing | 컴파일러가 결정 (`--qk-heads 1 --pv-heads 1` 기본) | `torch_backend/fx_packing.py` 규칙 (1)(3), decode는 (4)(5) |
 | KV 공유 | `--kv share` (query head h가 KV head h // group을 읽음) | `llama_workloads.py` |
-| autotune | stage class마다 최대 `--max-benchmarks`(50)회, 실행마다 `--cache` | `experiment_common.compile_session`, `scripts/experiments/*.sh` |
+| autotune | kernel class마다 최대 `--max-benchmarks`(50)회, 실행마다 `--cache` | `experiment_common.compile_session`, `scripts/experiments/*.sh` |
 | CPU thread | 8 | `torch.set_num_threads(8)` |
 | lm_head | 마지막 행만 CPU FP32 | `benchmark_e2e.py`, `benchmark_decode.py` |
 | prompt | `examples/upmem/e2e/prompt.txt` 앞에서 N token | 실험 스크립트 |
@@ -76,7 +76,7 @@ benchmark_e2e.py --fpgas N --layers 32 --seq S
  1. HF checkpoint 로드 (BF16), HF FP32로 32 layer 기준 출력 계산             [측정 밖]
  2. layer마다 LlamaAimxLayer 생성 (PrefillLinear: [in, out] 연속 BF16 사본 하나), HF layer 해제
  3. compile_model({"prefill": …}, units=N)                                   [측정 밖]
-      stage class별 autotune → packing/config 선택 → 32 layer compile → 메모리 배치
+      kernel class별 autotune → packing/config 선택 → 32 layer compile → 메모리 배치
  4. session open: FPGA region 할당, slot마다 descriptor chain 생성·업로드        [측정 밖]
  5. 요청 1 + --repeat(3)회
       tokenize → embed → 32 layer (group마다 weight pack/push, PIM GEMM, CPU) → norm/lm_head → argmax
@@ -99,9 +99,9 @@ TTFT = ttft_ms − group0_load_ms   (= ttft_without_group0_load_ms)
 | 파일 | 행 | 주요 열 |
 | --- | --- | --- |
 | `forward_breakdown.csv` | 요청별 (iter 0 = 첫 요청), `warm_mean`, `warm_median` | `ttft_ms`, `group0_load_ms`, `ttft_without_group0_load_ms`, `first_token_ms`, `layers_ms`, `h2d_ms`/`pim_ms`/`d2h_ms`/`cpu_ms`와 비율, `detail_*` |
-| `gemm.csv` | weight GEMM stage별 (q/k/v/o, gate/up, down. packing 후 이름) | `calls`, `wall_ms`, native 8칸, `other_ms` (32 layer 합, 이후 요청 평균) |
-| `attention.csv` | activation GEMM stage별 (QKᵀ, PV) | 같음 |
-| `report.json` | — | `memory` (slots, groups), `config_report`, `stages`, `calls`, `summary` |
+| `gemm.csv` | weight GEMM kernel별 (q/k/v/o, gate/up, down. packing 후 이름) | `calls`, `wall_ms`, native 8칸, `other_ms` (32 layer 합, 이후 요청 평균) |
+| `attention.csv` | activation GEMM kernel별 (QKᵀ, PV) | 같음 |
+| `report.json` | — | `memory` (slots, groups), `config_report`, `kernels`, `calls`, `summary` |
 | `log.txt` | — | 선택된 config, `matches=`, `logits_cosine=` |
 
 PIM-LLM 항목: `h2d` = weight pack + push + `desc_h2d` + `h2d`, `pim` = `invoke`, `d2h` = `d2h`,
@@ -140,8 +140,8 @@ benchmark_decode.py --fpgas N --prompt-tokens S --new-tokens 128
 | 파일 | 행 | 주요 열 |
 | --- | --- | --- |
 | `step_breakdown.csv` | step별 + `mean_after_first` | `step_ms`, `layers_ms`, `h2d_ms`/`pim_ms`/`d2h_ms`/`cpu_ms`와 비율, `detail_cpu_outside_layers_ms`, `detail_weight_upload_ms`, `detail_kv_push_ms`, `detail_run_*`, `detail_cpu_layers_ms` |
-| `gemm.csv` | weight GEMV stage별 | 첫 step을 뺀 step 평균 |
-| `attention.csv` | KV 상주 QK, PV stage별 | 같음 |
+| `gemm.csv` | weight GEMV kernel별 | 첫 step을 뺀 step 평균 |
+| `attention.csv` | KV 상주 QK, PV kernel별 | 같음 |
 | `log.txt` | — | `free: match=`, `forced: argmax match=`, `rel_l2` |
 
 PIM-LLM 항목은 UPMEM과 같은 규칙이다: `h2d` = weight upload + `desc_h2d` + `h2d`, KV 전송(`kv_push`)은
@@ -169,7 +169,7 @@ PIM 호출 하나가 된다. 장치 KV를 읽는 GEMM의 묶음(④⑤)은 KV �
 |---|---|---|---|
 | `base` | off | off | GEMM마다 호출 하나, weight·activation(·KV)을 매번 보냄 |
 | `S` | on | off | GEMM마다 호출 하나, weight·KV 상주 |
-| `P` | off | on | packing·묶음 후 stage마다 호출, 매번 보냄 |
+| `P` | off | on | packing·묶음 후 kernel마다 호출, 매번 보냄 |
 | `all` | on | on | 실험 6, 7과 같음 |
 
 ```bash
@@ -214,7 +214,7 @@ rm -rf results/prefill results/decode
 | --- | --- | --- |
 | FPGA 수 | 인자로 준 수보다 감지된 장치가 적으면 실패 | `backend/compiler.py` `base_fpga` 주석 |
 | 호스트 RAM | groups > 1이면 group 하나의 weight 전체를 host에서 pack한다. checkpoint(약 13 GB)에 group image가 더해짐 | `runtime.GroupLoader`, `aimx_model._pack_group` |
-| decode의 groups | KV를 읽는 stage는 layer끼리 slot을 공유할 수 없다. 32 layer weight가 다 들어가야 실행된다 (f1에서는 불가) | `aimx_model._create_stage` |
+| decode의 groups | KV를 읽는 kernel은 layer끼리 slot을 공유할 수 없다. 32 layer weight가 다 들어가야 실행된다 (f1에서는 불가) | `aimx_model._create_kernel` |
 | 장치 할당 한도 | FPGA당 runtime heap `0x1FEE00000` (8 GB − 18 MB) | [Silent-PIM 설계](Silent-PIM_Design.md) §1 |
 | prefill config 선택 | 요청 하나 기준(D = 1)이라 resident와 reloaded의 비용이 같고, E가 가장 작은 조합이 선택된다 | `model_compile.select_configs` |
 | 정확도 | prefill `logits_cosine`, decode `rel_l2`. 짧은 seq(128)는 처음 실행할 때 확인 | `log.txt` |

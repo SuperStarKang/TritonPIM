@@ -10,7 +10,7 @@ class ConstraintEngine:
         self.target = target
         self.model = target_model(target)
         # constraint(problem, config) -> 거부 사유 문자열 또는 None. 정적 검사를 모두
-        # 통과한 config에만 부른다 (예: residency policy가 정한 weight stage 조건).
+        # 통과한 config에만 부른다 (예: residency policy가 정한 weight kernel 조건).
         self.constraint = constraint
 
     def check(self, config):

@@ -255,7 +255,7 @@ def _build_aimx_so(stub_src: str, descriptors: str, base_fpga: int) -> str:
 
 
 def _aimx_resident_runtime_path() -> str:
-    # PIMSession loads the same runtime instance the stage stubs link against.
+    # PIMSession loads the same runtime instance the kernel stubs link against.
     includes = _aimx_include_dirs()
     library = os.path.realpath(os.path.join(includes[1], "..", "lib", "libpim.so"))
     return _build_aimx_resident_runtime(includes, library)

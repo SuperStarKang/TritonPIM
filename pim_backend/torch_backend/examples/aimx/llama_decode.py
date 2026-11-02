@@ -7,7 +7,7 @@ per query head h, reading its KV head h // group:
   QK  q_h [1, head_dim] @ key[h // group]^T   -> [1, capacity]
   PV  p_h [1, capacity] @ value[h // group]   -> [1, head_dim]
 The compiler packs them for the target (torch_backend/fx_packing.py, rules (4) and (5)):
-a cache stage runs one instance per unit in one round, so on AiMX (one unit per FPGA) the
+a cache kernel runs one instance per unit in one round, so on AiMX (one unit per FPGA) the
 heads of consecutive windows become one GEMM per FPGA over their union window, the query
 rows zero outside their own KV head (QK) and each output row keeping its own KV head's
 columns (PV). MHA and GQA differ only in how many rows read one KV head.

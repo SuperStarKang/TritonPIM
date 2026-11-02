@@ -145,7 +145,7 @@ seed, constraint, feature는 [model.py](../pim_backend/autotuner/model.py)의 `T
 - AiMX 할당(`aimx_runtime_allocations`)은 GEMM/GEMV 상주량의 하한 추정이다. scratch,
   상수, fusion 할당은 compile된 Common IR과 lowering의 할당 보고가 최종이다.
 - access 할당은 전송량 feature와 compute/byte에, overhead 할당은 용량 검사에만 쓴다.
-- `stage_target`: AiMX GEMM은 한 B 행을 batch 행이 함께 읽으므로 M ≥ batch이면 batch가
+- `kernel_target`: AiMX GEMM은 한 B 행을 batch 행이 함께 읽으므로 M ≥ batch이면 batch가
   클수록 B 재읽기가 줄고, M < 8이면 batch를 M에 맞춰야 output block 행이 0으로 채워지지
   않는다. 이 target이 같은 문제의 탐색, cache key, compile에 함께 쓰인다(9.2~9.4절).
 - `minimum_compute`는 target 연산 폭이 문제 전체에 강제하는 padding만 포함한다. 어떤
@@ -155,7 +155,7 @@ seed, constraint, feature는 [model.py](../pim_backend/autotuner/model.py)의 `T
 
 | 질의 | 쓰는 곳 | UPMEM | AiMX |
 |---|---|---|---|
-| `stage_target(problem)` | 모델 stage, torch 실행, packing 비용 | spec 그대로 | matmul: `batch = min(spec batch, M 이상인 가장 작은 2의 거듭제곱)`. 그 밖은 spec 그대로 |
+| `kernel_target(problem)` | 모델 kernel, torch 실행, packing 비용 | spec 그대로 | matmul: `batch = min(spec batch, M 이상인 가장 작은 2의 거듭제곱)`. 그 밖은 spec 그대로 |
 | `block(problem)` | A1 | `(8,16,16)` | matmul: `(min(8, batch),16,16)`, 그 밖: `(8,16,16)` |
 | `problem_reason` | 제약 | 없음 | matmul·matvec, bf16/fp16/fp32 |
 | `group_reason(extent)` | Block Group | `extent_m % lanes ≠ 0`이면 거부 | matmul: extent > `(batch, 4096, max(256, matmul_k_alignment 또는 4096/batch))`, matvec: extent > `(4096, 1, 256)`이면 거부 |
@@ -168,8 +168,8 @@ seed, constraint, feature는 [model.py](../pim_backend/autotuner/model.py)의 `T
 | `unit_capacity` | 제약 | `banks_per_unit × bank_capacity`(기본 60 MiB) | 같음 |
 | `num_units` | Partition | profile 값(기본 2048) | profile 값(기본 `/dev/pl_dma*` 수) |
 | `mapping_reason(p)` | Partition | 없음 | 없음(split-K `p_k > 1` 허용) |
-| `resident_operand_reason` | 모델 kv stage 제약 | 없음 | matmul: 상주 B의 저장 크기 `tile_k·⌈group_k⌉₂₅₆ × tile_n·⌈group_n⌉₄₀₉₆`가 `⌈K⌉₂₅₆ × ⌈N⌉₄₀₉₆`와 다르면 거부 |
-| `resident_operand_config` | 모델 kv stage 초기 후보 | None | Group `(batch, min(4096, ⌈N⌉_block_n), min(256, ⌈K⌉_block_k))`/Block, Tile이 문제 전체를 덮고 P=(1,1,1) |
+| `resident_operand_reason` | 모델 kv kernel 제약 | 없음 | matmul: 상주 B의 저장 크기 `tile_k·⌈group_k⌉₂₅₆ × tile_n·⌈group_n⌉₄₀₉₆`가 `⌈K⌉₂₅₆ × ⌈N⌉₄₀₉₆`와 다르면 거부 |
+| `resident_operand_config` | 모델 kv kernel 초기 후보 | None | Group `(batch, min(4096, ⌈N⌉_block_n), min(256, ⌈K⌉_block_k))`/Block, Tile이 문제 전체를 덮고 P=(1,1,1) |
 | `physical_pressure(plans)` | 측정 후 feature | 할당 합 / unit 용량 | bank interleave 바이트 / bank 용량 |
 | `launch_timing_name` | 단일 unit 측정 | `kernel` | `invoke` |
 | `gemm_profile_spec` | 단일 unit 측정 | Block (8,16,16), int8→int32, Group (lanes/8, 2, 1) | Block `(min(8,batch),16,16)`, fp16→fp32, Group = 연산 단위 / Block |
@@ -518,7 +518,7 @@ def gemm(a, b, *, config):
 
 **내용**
 
-`torch_backend/execution.py` `resolve_execution`은 target을 `stage_target(problem)`으로 바꾼
+`torch_backend/execution.py` `resolve_execution`은 target을 `kernel_target(problem)`으로 바꾼
 뒤 config를 다음 우선순위로 정한다.
 
 **근거**
@@ -535,29 +535,29 @@ def gemm(a, b, *, config):
 | 2 | `autotune_cache_path`의 best (template `TORCH_GEMM_TEMPLATE_VERSION`, miss면 오류) |
 | 3 | `_seed_config`: `heuristic_seeds`의 첫 유효 후보 |
 
-### 9.3 모델 stage 경로
+### 9.3 모델 kernel 경로
 
 **내용**
 
-`torch_backend/model_compile.py` `compile_model`은 phase마다 첫 layer를 stage class로 나누고
+`torch_backend/model_compile.py` `compile_model`은 phase마다 첫 layer를 kernel class로 나누고
 (`model_policy.py` `analyze_layer`), class마다 측정 후보를 모은 뒤(`tune_phase`), packing과
 class별 config를 함께 고르고(`select_phase`), 모든 layer를 그 config로 compile한다. 측정은
 weight 또는 key/value cache가 이미 상주한 상태의 실행 시간 E와 weight 업로드 시간 U다.
 
 **근거**
 
-- `StageKey` 종류(`label`): weight operand가 있으면 weight, 장치 key/value cache를 그대로
+- `KernelKey` 종류(`label`): weight operand가 있으면 weight, 장치 key/value cache를 그대로
   읽으면 kv, 둘 다 아니면 activation.
-- `tune_stage_class`: `stage_target(problem)`으로 탐색·기록하고, `initial` =
+- `tune_kernel_class`: `kernel_target(problem)`으로 탐색·기록하고, `initial` =
   `widened_configs` + `fitted_configs` + (kv class면) `resident_operand_config`. cache hit으로
   `tune`이 탐색하지 않으면 아직 재지 않은 `initial` 후보를 따로 재서 기록에 더한다. 측정
   프로세스가 실패한 기록(`correctness=False`)과 현재 제약을 통과하지 못한 기록은 후보에서 뺀다.
-- `stage_config_space`: `partition_axes = (True, True, mapping_reason(p=(1,1,2)) is None)`,
+- `kernel_config_space`: `partition_axes = (True, True, mapping_reason(p=(1,1,2)) is None)`,
   `instance_units = max(1, num_units // instances)`, weight/kv class는
   `initial_round_patterns = ((1,1,1),)`.
-- `stage_constraint`(`model_policy.py`): weight·kv stage는 M/N/K round 1개, kv stage는
+- `kernel_constraint`(`model_policy.py`): weight·kv kernel은 M/N/K round 1개, kv kernel은
   `instances × p_m·p_n·p_k ≤ num_units`(모든 instance가 한 batch round)와
-  `resident_operand_reason` 통과, 모든 stage는 round ≤ `max_initial_scheduling_rounds`(4).
+  `resident_operand_reason` 통과, 모든 kernel은 round ≤ `max_initial_scheduling_rounds`(4).
   `p_k`는 target의 `mapping_reason`에 맡긴다.
 - `widened_configs`: packed class가 이어 붙인 member class의 best에서 packed 축 tile만 늘린
   후보. Block m이 다른 member(M이 작아 batch가 다른 경우)는 쓰지 않는다. `fitted_configs`:
@@ -571,14 +571,14 @@ weight 또는 key/value cache가 이미 상주한 상태의 실행 시간 E와 w
 
 ```text
 compile_model(phases, repeats={phase: 실행 횟수})     # None이면 모든 phase 1
-  1 tune_phase       class마다 tune_stage_class (packed class는 member class를 먼저)
+  1 tune_phase       class마다 tune_kernel_class (packed class는 member class를 먼저)
   2 kv_bytes_bound   layers × Σ kv class (count × 측정 후보 중 최대 kv 바이트)
                      → 첫 kv phase부터 capacity = unit 용량 − 모든 phase의 최대 bound
   3 select_phase     packed class(origin이 있는 class: 같은 activation의 weight를 n으로
                      이어 붙인 QKV·gate/up, 같은 B를 읽는 GEMM을 m으로 쌓은 것)마다
                      pack/separate 2^n 조합 전부에 select_configs → 한 layer 시간 최소
   4 session.compile  configure_with(choice): class의 config, pack=GEMM이 separate가 아님
-                     compile된 layer 0의 stage가 고른 class와 같은지 검사
+                     compile된 layer 0의 kernel이 고른 class와 같은지 검사
 ```
 
 `select_configs(classes, candidates, capacity, layers, repeats)`는 class마다 측정 후보 하나를
@@ -598,10 +598,10 @@ plan마다 용량을 만족하는 가장 빠른 선택 → 두 plan 중 엄격�
 repeats = 1이면 두 시간이 같아 reloaded가 남는다
 ```
 
-session 실행 시 `select_layer_config`(`execution.py`)는 `stage_target`으로 바꾼 target에서
+session 실행 시 `select_layer_config`(`execution.py`)는 `kernel_target`으로 바꾼 target에서
 config를 정한다. compile된 layer는 고른 config를 그대로 받고, `autotune_cache_path`만 주면
-측정 기록 중 실제 unit 수에 맞는 것을 `batch rounds × total_ms` 최소로 고른다. weight stage는
-instance 1개·round 1개, kv stage는 M/N/K round 1개·batch round 1개여야 한다
+측정 기록 중 실제 unit 수에 맞는 것을 `batch rounds × total_ms` 최소로 고른다. weight kernel은
+instance 1개·round 1개, kv kernel은 M/N/K round 1개·batch round 1개여야 한다
 (`p_b = min(instances, num_units // units)`, `batch rounds = ceil(instances / p_b)`).
 
 ### 9.4 GEMM packing 비용 — `fx_packing._cost`
@@ -613,7 +613,7 @@ instance 1개·round 1개, kv stage는 M/N/K round 1개·batch round 1개여야 
 
 **근거**
 
-- `_cost(spec, problem)`: `stage_target(problem)`에서 `rank_block_groups` 상위 Block Group의
+- `_cost(spec, problem)`: `kernel_target(problem)`에서 `rank_block_groups` 상위 Block Group의
   `tile_ladder` 마지막 점(가장 병렬인 점)과 `best_partitions` 첫 유효 partition으로
   `(tiles × scheduled_compute, tiles × Σ access_allocations)`를 낸다.
 - 묶음 수 count마다 비용 × (member 수 / count)를 비교한다. compute가 묶지 않을 때 이하인

@@ -7,7 +7,7 @@ Torch 모델을 PIM에서 실행하는 경로의 Torch 쪽 설계를 다룬다. 
 2. **Torch runtime memory management**: 요청 단계(phase)마다 layer를 slot과 group에 대응시키고,
    key/value cache를 장치에 상주시키는 메모리 table과 그 실행 규칙.
 3. **단일 GEMM `torch.compile` 경로** (§6): Inductor의 `aten.mm`/`aten._int_mm`을 PIM GEMM/GEMV
-   template으로 바꾸는 lowering, config 선택, offline autotuning. 모델 경로의 stage도 이 경로로 compile한다.
+   template으로 바꾸는 lowering, config 선택, offline autotuning. 모델 경로의 kernel도 이 경로로 compile한다.
 
 template 이후의 compile과 lowering(TTIR → TTShared → PIM Common IR → Target IR, stub·descriptor·program
 생성)은 이 문서의 범위 밖이다. 대상 코드는 `torch_backend/`와 session
@@ -20,14 +20,14 @@ target별 차이는 autotuner의 target model(`autotuner/model.py`)이 공개하
                                    │
 ═══════════════════════ COMPILE TIME (장치 할당 없음) ═══════════════════════════
  1. Target spec        target_spec(target, num_units, **runtime_options), 용량 C
- 2. FX 분석            phase마다 첫 layer: export → normalize → freeze → packing (§2) → stage class
+ 2. FX 분석            phase마다 첫 layer: export → normalize → freeze → packing (§2) → kernel class
  3. 튜닝               class마다 weight(또는 cache) 상주 E, 첫 업로드 U, footprint 측정 (§4.1)
  4. cache 예약         측정 후보의 가장 큰 cache footprint로 KV 상한 (kv_bytes_bound)
  5. 선택               phase마다 packing과 class별 config (§4.2)
  6. 컴파일             PIMSession.compile: 모든 phase의 모든 layer, plan_memory (§3)
 ═══════════════════════ RUNTIME ═════════════════════════════════════════════════
- 7. open / bind        장치 할당, unit 수 확인, stage handle/context 생성
- 8. write_kv           host cache 위치 범위 → 다음 cache stage 실행 직전에 장치로 전송
+ 7. open / bind        장치 할당, unit 수 확인, kernel handle/context 생성
+ 8. write_kv           host cache 위치 범위 → 다음 cache kernel 실행 직전에 장치로 전송
  9. run_model(phase)   layer 진입: (phase, group)이 바뀌면 그 group의 weight 업로드
 10. close              해제
 ```
@@ -40,16 +40,16 @@ target별 차이는 autotuner의 target model(`autotuner/model.py`)이 공개하
 |---|---|
 | unit | 장치 하나. AiMX는 FPGA, UPMEM은 DPU |
 | phase | 요청 단계(prefill, decode). `PIMSession.plans[phase]`, `LayerPlan.phase` |
-| stage | `LayerPlan` 안의 PIM 실행 단위(`_LayerGemm`). weight GEMM 하나, 또는 같은 shape의 독립 activation/cache GEMM 묶음 하나 |
-| instance | stage 안의 독립 GEMM 하나. `bmm`은 batch 차원이 instance |
-| stage class | `StageKey`(`(m, n, k)`, dtype, op, weight mask, instance 수, cache mask, cache 전치)가 같은 stage의 모음. 튜닝과 config의 단위 |
+| kernel | `LayerPlan` 안의 PIM 실행 단위(`PIMKernel`). weight GEMM 하나, 또는 같은 shape의 독립 activation/cache GEMM 묶음 하나 |
+| instance | kernel 안의 독립 GEMM 하나. `bmm`은 batch 차원이 instance |
+| kernel class | `KernelKey`(`(m, n, k)`, dtype, op, weight mask, instance 수, cache mask, cache 전치)가 같은 kernel의 모음. 튜닝과 config의 단위 |
 | packing | 독립 GEMM 여러 개를 GEMM 하나로 합치는 FX 변환 (§2) |
-| slot | layer 하나의 stage들이 쓰는 weight + state 영역 |
+| slot | layer 하나의 kernel들이 쓰는 weight + state 영역 |
 | group | 함께 업로드되는 layer 묶음. layer l은 slot `l mod slots`, group `⌊l / slots⌋` |
-| scratch | 모든 stage가 처음부터 함께 쓰는 input/output 영역 |
+| scratch | 모든 kernel이 처음부터 함께 쓰는 input/output 영역 |
 | KV 영역 | layer마다 KEY, VALUE 영역. phase와 무관하게 같은 offset |
-| E | weight(또는 cache)가 상주한 상태에서 stage 한 번의 실행 시간 |
-| U | stage weight를 한 번 올리는 시간 (pack + 전송) |
+| E | weight(또는 cache)가 상주한 상태에서 kernel 한 번의 실행 시간 |
+| U | kernel weight를 한 번 올리는 시간 (pack + 전송) |
 | repeats | 한 요청이 그 phase를 실행하는 횟수. prefill 1, decode 생성 token 수 − 1 |
 | C | unit 하나의 용량 = `banks_per_unit × bank_capacity_limit_bytes` |
 
@@ -64,8 +64,8 @@ torch.export(layer)
   → normalize_fx_gemms        linear / addmm → mm
   → _freeze_graph             weight와 weight만 읽는 view를 상수로
   → pack_gemms                CSE → ② n 잇기 → ① m 쌓기 → ③ block-diagonal → ④/⑤ cache window
-  → build_layer_plan          같은 depth·shape·config·cache 읽기의 독립 activation GEMM → instance 묶음 stage
-  → analyze_layer             stage class와 원래 GEMM 이름 → class 대응
+  → build_layer_plan          같은 depth·shape·config·cache 읽기의 독립 activation GEMM → instance 묶음 kernel
+  → analyze_layer             kernel class와 원래 GEMM 이름 → class 대응
 ```
 
 모델 코드는 head마다 `mm`을 쓰거나 Hugging Face 방식(`repeat_kv` + `matmul`)을 그대로
@@ -118,7 +118,7 @@ B operand가 **같은 FX node**인 GEMM들을 쌓는다(`_stack_shared_rights`).
 같은 입력 x를 쓰는 weight GEMM은 weight를 n 방향으로 이어 GEMM 하나로 만들고, 출력을 열
 방향으로 나눈다(`_concatenate_weights`). host에는 이어 붙인 행렬을 두지 않는다: packed B는 원래
 frozen weight들의 `ConcatenatedWeight`이고, 연속 행렬은 weight 업로드(또는 reference 계산) 동안에만
-`tensor()`로 만든다. stage 실행 인자로는 weight를 넘기지 않는다.
+`tensor()`로 만든다. kernel 실행 인자로는 weight를 넘기지 않는다.
 
 ```text
                 ┌──────────┬──────┬──────┐       ┌──────────┬──────┬──────┐
@@ -129,17 +129,17 @@ frozen weight들의 `ConcatenatedWeight`이고, 연속 행렬은 weight 업로�
 gate/up:  x @ [Wg | Wu] → [g | u] → silu(g) * u
 ```
 
-입력 A의 전송이 1/3(q/k/v), 1/2(gate/up)로 줄고 stage 수가 준다. AiMX는 B를 n 4096 폭으로
+입력 A의 전송이 1/3(q/k/v), 1/2(gate/up)로 줄고 kernel 수가 준다. AiMX는 B를 n 4096 폭으로
 저장하므로(`AiMXModel._compute_unit`) n이 작은 GQA의 Wk, Wv의 저장 낭비가 줄어든다.
 
-frozen weight는 checkpoint tensor 또는 그 전치 view일 수 있다. 사본 여부는 stage 종류가 정한다.
+frozen weight는 checkpoint tensor 또는 그 전치 view일 수 있다. 사본 여부는 kernel 종류가 정한다.
 
-| stage | weight operand | 근거 |
+| kernel | weight operand | 근거 |
 |---|---|---|
-| GEMM (matmul) | view를 `contiguous()` 사본으로 바꿔 compile·업로드 | `_LayerGemm.prepare`, lowering의 `require_contiguous` |
+| GEMM (matmul) | view를 `contiguous()` 사본으로 바꿔 compile·업로드 | `PIMKernel.prepare`, lowering의 `require_contiguous` |
 | GEMV (matvec) | view를 stride대로 compile하고 업로드 때 그대로 읽음 | `lowering.make_pim_gemm_lowering` |
 
-GEMM stage의 사본은 frozen graph가 가진 원본과 별도로 남으므로 view weight는 host에 두 벌이 된다.
+GEMM kernel의 사본은 frozen graph가 가진 원본과 별도로 남으므로 view weight는 host에 두 벌이 된다.
 
 ### 2.5 ③ block-diagonal
 
@@ -165,7 +165,7 @@ GEMM은 제외). ③의 묶음 수 p는 autotuner 공개 API로 계산한 정적
 
 ```text
 for p in instance 수의 약수:
-    problem_p  = gemm_problem(m, p·n, p·k)        (stage_target spec으로)
+    problem_p  = gemm_problem(m, p·n, p·k)        (kernel_target spec으로)
     config_p   = rank_block_groups 상위 Block Group의 tile_ladder 마지막 점(최대 병렬)
                  + best_partitions 첫 partition
     compute(p) = (I / p) · useful_tiles · scheduled_compute(problem_p, config_p)
@@ -183,11 +183,11 @@ p* = argmin (bytes(p), −p)     단, compute(p) ≤ compute(1)
 **내용**
 host key/value cache는 layer마다 `[kv_heads, positions, head_dim]`이다. B가 KV head 하나 `cache[h]`
 (또는 그 전치)인 GEMM에는 ①~③을 적용하지 않는다. cache는 장치에 그대로 있어야 하므로 B를
-잇거나 대각으로 만들 수 없다. cache stage는 instance마다 unit 하나 이상을 쓰고 모든 instance가 한
+잇거나 대각으로 만들 수 없다. cache kernel은 instance마다 unit 하나 이상을 쓰고 모든 instance가 한
 round에 돌아야 하므로, 한 묶음의 GEMM 수가 unit 수보다 많을 때만 이어진 KV head를 읽는 GEMM끼리
 묶어 B를 그 head들의 합집합 window(`cat(cache[h], dim=1)`)로 만든다. 묶음 수는 unit 수 이하의 가장
 큰 약수다. window는 token-row view `[positions, kv_heads·head_dim]`의 열 범위로 적는다
-(`stage.kv_windows`, `residency.token_rows`). stage는 cache operand 자리에 host cache 자체를 받으므로
+(`kernel.kv_windows`, `residency.token_rows`). kernel은 cache operand 자리에 host cache 자체를 받으므로
 합집합 window는 host에서 만들지 않는다(reference 계산만 만든다).
 
 **근거**
@@ -215,7 +215,7 @@ host cache의 위치는 토큰 위치 그대로이고 물리 배치는 adapter�
 
 packing 후에는 원래 GEMM 여러 개가 packed GEMM 하나가 된다. `build_layer_plan`은 원래 GEMM
 이름마다 config를 요구하고, 한 packing에 속한 원래 GEMM은 같은 config여야 한다(다르면 예외).
-`analyze_layer`의 대응표(원래 이름 → stage class)도 packed 기준으로 만든다. 모든 layer의
+`analyze_layer`의 대응표(원래 이름 → kernel class)도 packed 기준으로 만든다. 모든 layer의
 GEMM 이름이 분석한 layer와 같아야 하며, 없는 이름은 `KeyError`로 드러난다(`compile_model.configure_with`).
 
 ### 2.9 UPMEM에서의 instance 배치
@@ -246,12 +246,12 @@ offset 0                                                   kv_base              
 
 | 항목 | key (`MemoryTable.entries`) | 규칙 |
 |---|---|---|
-| weight / state | `(phase, layer, stage, operand)` | slot과 group에 속함. 같은 slot의 layer는 같은 offset |
-| input / output | `(phase, layer, stage, operand)` | phase의 scratch. 크기는 stage 최댓값 |
-| KEY / VALUE operand | `(phase, layer, stage, operand)` | 그 layer cache 항목의 offset을 그대로 씀 |
+| weight / state | `(phase, layer, kernel, operand)` | slot과 group에 속함. 같은 slot의 layer는 같은 offset |
+| input / output | `(phase, layer, kernel, operand)` | phase의 scratch. 크기는 kernel 최댓값 |
+| KEY / VALUE operand | `(phase, layer, kernel, operand)` | 그 layer cache 항목의 offset을 그대로 씀 |
 | cache | `("kv", layer, KEY/VALUE)` | phase 없음. layer마다 key, value 순서로 용량에서 아래로 |
 
-- cache 영역 크기는 그 영역을 읽는 stage operand가 보고한 unit당 bytes이며, 같은 영역을 읽는 stage는 bytes가 같아야 한다(다르면 예외).
+- cache 영역 크기는 그 영역을 읽는 kernel operand가 보고한 unit당 bytes이며, 같은 영역을 읽는 kernel은 bytes가 같아야 한다(다르면 예외).
 - cache를 처음 읽는 phase 전의 phase는 cache 범위까지 unit 전체를 쓰고, 그 phase부터는 `kv_base` 아래에서 끝난다.
 - `bytes_per_unit`은 한 시점에 unit이 담는 최대 bytes(cache 전 phase 영역, 또는 cache + 그 뒤 phase 영역)이다.
 
@@ -259,7 +259,7 @@ offset 0                                                   kv_base              
 |---|---|---|
 | state | slot마다 descriptor chain, PMM | 0 (program은 IRAM) |
 | operand bytes | 256 KiB 배수로 올림 (`OPERAND_ALIGNMENT`) | binding 크기 그대로 |
-| 주소 | table을 slot 경계에서 잘라 region(≤ `1023 × 2 MiB`)으로 묶고 FPGA마다 `aimx_model_region_create`. cache 항목은 별도 region | `MRAM_BASE + offset`으로 stage program을 link (`_build_program`) |
+| 주소 | table을 slot 경계에서 잘라 region(≤ `1023 × 2 MiB`)으로 묶고 FPGA마다 `aimx_model_region_create`. cache 항목은 별도 region | `MRAM_BASE + offset`으로 kernel program을 link (`_build_program`) |
 | phase | 하나만 (`place`가 `NotImplementedError`) | 모두 |
 
 ### 3.2 slot, group과 대응표
@@ -287,24 +287,24 @@ group 업로드는 unit마다 전송 한 번(UPMEM) 또는 region마다 전송 �
 
 ```text
 compile (prepare_model)
-  UPMEM: stage마다 table offset으로 program link
+  UPMEM: kernel마다 table offset으로 program link
   AiMX : table을 region으로 자름 (chunks)
 
 open / bind (bind_model)
-  UPMEM: stage마다 native handle (upmem_model_create)
-  AiMX : FPGA마다 region 할당 → slot 첫 layer의 stage마다 job별 context (aimx_model_create)
-         같은 slot의 다른 layer stage는 context를 공유. slot_bytes, 종류, offset, job 수가 다르면 예외
+  UPMEM: kernel마다 native handle (upmem_model_create)
+  AiMX : FPGA마다 region 할당 → slot 첫 layer의 kernel마다 job별 context (aimx_model_create)
+         같은 slot의 다른 layer kernel은 context를 공유. slot_bytes, 종류, offset, job 수가 다르면 예외
          모든 slot의 descriptor chain을 만들고 업로드 (upload=3, chain_build_ms)
 
 run_model(phase) — layer마다
   enter_layer: GroupLoader.enter((phase, group(l)))
-    UPMEM pack: stage pool에 weight 배치(PACK, DPU 접근 없음) + SG block 표
-          push: 첫 stage program 적재 → upmem_model_group_push (dpu_push_sg_xfer_symbol 1회)
+    UPMEM pack: kernel pool에 weight 배치(PACK, DPU 접근 없음) + SG block 표
+          push: 첫 kernel program 적재 → upmem_model_group_push (dpu_push_sg_xfer_symbol 1회)
     AiMX  pack: FPGA마다 group weight 범위의 host image에 stub이 직접 조립 (upload=2)
           push: region마다 aimx_model_push
           groups = 1: pack을 push로 미뤄 region 하나씩 pack → push → 해제 (host에 region 하나만)
-  stage 실행
-  exit_layer: AiMX 없음, UPMEM은 그 layer stage의 host pool 해제
+  kernel 실행
+  exit_layer: AiMX 없음, UPMEM은 그 layer kernel의 host pool 해제
 
 release (측정 경로, §4.1)
   model runtime만 해제. 장치는 남고 다시 prepare할 수 있다
@@ -317,19 +317,19 @@ close
 (`backend/runtime.py`). pack은 host 메모리만 쓰고, push는 같은 장치의 PIM 연산과 겹칠 수 없다.
 마지막 phase의 마지막 group 다음에는 그 phase의 첫 group을 pack한다(decode step 반복).
 
-AiMX에서 cache stage의 KEY/VALUE operand offset은 layer마다 다르므로 slot을 공유하면 bind의 배치 비교에서
+AiMX에서 cache kernel의 KEY/VALUE operand offset은 layer마다 다르므로 slot을 공유하면 bind의 배치 비교에서
 예외가 난다. 따라서 AiMX decode는 groups = 1이어야 한다.
 
 ### 3.4 key/value cache 규칙
 
 **내용**
 host cache가 원본이다. `PIMSession.write_kv(layer, kind, cache, start, stop)`는 위치 범위를 그 layer에서
-해당 cache를 읽는 stage의 adapter에 넘기고, adapter는 대기열에 넣었다가 cache stage가 다음에 실행되기
+해당 cache를 읽는 kernel의 adapter에 넘기고, adapter는 대기열에 넣었다가 cache kernel이 다음에 실행되기
 직전(`run`)에 모든 layer의 대기 위치를 보낸다. 처음 보낼 때 host 배치식을 생성 코드의 pack과 한 번 대조한다.
 
 **근거**
 - `aimx_model.write_kv`/`_push_kv`/`_check_kv_layout`, `upmem_model.write_kv`/`_push_kv`/`_check_kv_layout`.
-- 측정(`measure_stage`)은 cache를 쓰지 않는다. E는 cache 값과 무관하다.
+- 측정(`measure_kernel`)은 cache를 쓰지 않는다. E는 cache 값과 무관하다.
 
 **예시**
 
@@ -354,7 +354,7 @@ layer가 host cache에서 읽어 CPU에서 attention에 합친다. tail이 `TAIL
 
 ### 3.5 성능 식
 
-phase 하나에서 class별 stage 수를 `count`, 선택 후보의 E와 U를 쓰면 한 요청의 layer 하나 시간은 다음과
+phase 하나에서 class별 kernel 수를 `count`, 선택 후보의 E와 U를 쓰면 한 요청의 layer 하나 시간은 다음과
 같다(`model_compile.select_configs`).
 
 ```text
@@ -375,31 +375,31 @@ runtime에서 groups > 1이면 phase를 실행할 때마다 모든 group을 다�
 ```text
 compile_model(phases, target, units, kv_inputs, repeats, runtime_options, cache_path, …)
   1. spec = target_spec(target, num_units=units, **runtime_options)
-  2. tune_phase (phase마다)     analyze_layer(첫 layer) → class마다 tune_stage_class
+  2. tune_phase (phase마다)     analyze_layer(첫 layer) → class마다 tune_kernel_class
                                 packed class는 member class를 먼저 tune
   3. kv_bytes_bound             layers × Σ count × max(후보 cache footprint), phase 중 최댓값
   4. capacity                   첫 cache reader 전 phase: C, 그 뒤: C − KV 상한
   5. select_phase (phase마다)   packing 유지/분리 조합마다 select_configs, 가장 짧은 시간
   6. PIMSession.compile         모든 phase의 모든 layer를 고른 config로 컴파일 (장치 할당 없음)
-                                phase마다 layer 0이 tune한 class와 같은 stage인지,
-                                모든 layer의 stage 구성이 layer 0과 같은지 검사
+                                phase마다 layer 0이 tune한 class와 같은 kernel인지,
+                                모든 layer의 kernel 구성이 layer 0과 같은지 검사
   7. plan_memory                slot, group, 대응표, KV 항목 (§3)
   8. CompiledModel(session, report)
 ```
 
 ### 4.1 측정
 
-stage class마다 stage 하나만 담은 Torch module(`StageModule`)을 만들고, class 하나의 후보들을
-측정 프로세스 하나에서 잰다(`StageMeasurer`). 측정 프로세스는 spawn으로 띄우고 장치를 한 번만 연다.
+kernel class마다 kernel 하나만 담은 Torch module(`KernelModule`)을 만들고, class 하나의 후보들을
+측정 프로세스 하나에서 잰다(`KernelMeasurer`). 측정 프로세스는 spawn으로 띄우고 장치를 한 번만 연다.
 
 ```text
 측정 프로세스 (class마다 1개, 첫 measure 호출에서 시작)
   weight 난수 생성 1회, PIMSession open 1회
   후보마다 (Pipe로 config 수신)
-    torch._dynamo.reset → session.prepare({"stage": ...}, kv_inputs)   cache class는 첫 입력이 cache
-    stage shape와 instance 수가 class와 같은지 검사
+    torch._dynamo.reset → session.prepare({"kernel": ...}, kv_inputs)   cache class는 첫 입력이 cache
+    kernel shape와 instance 수가 class와 같은지 검사
     enter_layer (첫 업로드 = U)
-    run_model("stage") × warmup(기본 1) → × repeat(기본 3) → 중앙값 = E
+    run_model("kernel") × warmup(기본 1) → × repeat(기본 3) → 중앙값 = E
     session.release → 결과 송신
   config = None 수신 → close
 ```
@@ -408,13 +408,13 @@ stage class마다 stage 하나만 담은 Torch module(`StageModule`)을 만들�
 |---|---|
 | 측정값 | E, 첫 업로드(`weight_upload`), footprint(weight, state, input, output, cache class는 cache bytes) |
 | 실패 | 결과 전에 측정 프로세스가 끝나면 `correctness=False`, `exit_code`로 기록하고 선택에서 제외. 다음 후보는 새 프로세스 |
-| 제약 | `stage_constraint`: weight stage와 cache stage는 M/N/K round 1, cache stage는 모든 instance가 한 batch round(`instances × P ≤ units`)이고 `resident_operand_reason`을 만족, 나머지는 round ≤ `max_initial_scheduling_rounds`(기본 4) |
-| seed 공간 | `partition_axes`: target이 k를 나눌 수 없으면 k partition은 1. `instance_units = max(1, units / instances)`. weight/cache stage의 초기 round 패턴은 (1, 1, 1)만 |
+| 제약 | `kernel_constraint`: weight kernel과 cache kernel은 M/N/K round 1, cache kernel은 모든 instance가 한 batch round(`instances × P ≤ units`)이고 `resident_operand_reason`을 만족, 나머지는 round ≤ `max_initial_scheduling_rounds`(기본 4) |
+| seed 공간 | `partition_axes`: target이 k를 나눌 수 없으면 k partition은 1. `instance_units = max(1, units / instances)`. weight/cache kernel의 초기 round 패턴은 (1, 1, 1)만 |
 | budget | class마다 `max_benchmarks`(기본 20), `max_generations`(기본 10) |
 | cache | 기본 `workspace/Experiment/Autotuner/autotune_cache.json`. context는 `<template>\|model\|<op>\|w<weight mask>\|x<instances>`, cache class는 `\|kv<mask>[t]`를 덧붙임 |
 
 cache에 있는 후보만 쓰면 측정 프로세스를 띄우지 않는다. 측정 대상과 조회 key는
-`target_model(spec).stage_target(problem)`(AiMX GEMM batch)이다.
+`target_model(spec).kernel_target(problem)`(AiMX GEMM batch)이다.
 
 ### 4.2 선택
 
@@ -422,7 +422,7 @@ phase마다 packed class의 유지/분리 조합(`product((True, False), …)`)�
 member class로 바꾸고, member key가 다른 class와 같으면 하나로 합친다. 조합마다 `select_configs`가 class별
 후보 하나를 고른다.
 
-- reloaded와 resident 두 계획(§3.5)을 각각 푼다. slot bytes는 stage마다 더하고 scratch는 최대 input + 최대 output이므로, slot bytes·input·output·시간 모두에서 지지 않는 부분 선택만 남기는 multiple-choice knapsack이다.
+- reloaded와 resident 두 계획(§3.5)을 각각 푼다. slot bytes는 kernel마다 더하고 scratch는 최대 input + 최대 output이므로, slot bytes·input·output·시간 모두에서 지지 않는 부분 선택만 남기는 multiple-choice knapsack이다.
 - 용량 조건을 만족하는 것 중 시간이 가장 짧은 계획을 쓴다. 들어가는 선택이 없으면 그 조합은 제외하고, 모든 조합이 제외되면 예외.
 - 분리를 고른 GEMM은 `PIMTorchConfig(pack=False)`로 컴파일한다. 조합별 결과는 `report["phases"][phase]["packing"]`에 남는다.
 
@@ -450,7 +450,7 @@ compiled = compile_model(
     kv_inputs={"decode": decode_kv_inputs},          # kv(index, inputs) -> {KEY: cache, VALUE: cache}
     repeats={"prefill": 1, "decode": new_tokens - 1},
     runtime_options={"nr_tasklets": 16}, cache_path=..., max_benchmarks=20,
-    # False: FX packing ①②③과 instance 묶음 없이 GEMM마다 stage 하나 (cache 묶음 ④⑤는 유지)
+    # False: FX packing ①②③과 instance 묶음 없이 GEMM마다 kernel 하나 (cache 묶음 ④⑤는 유지)
     packing=True,
     # False: slot 하나를 모든 layer가 차례로 씀 (layer마다 weight 재업로드, prefetch 없음),
     #        reloaded 계획만 선택, kv_inputs 없이 cache는 host
@@ -467,10 +467,10 @@ with compiled.session as session:
 | `report` 항목 | 내용 |
 |---|---|
 | `memory` | `kv_bytes`, `kv_base`, `kv_bytes_bound`, `phase_capacity_bytes`, `kv_regions`, `bytes_per_unit`, `capacity_bytes`, `phases`(slots, groups, slot_of_layer, group_of_layer, slot_bytes, scratch_bytes, bytes) |
-| `phases[phase]` | `layers`, `repeats`, `estimated_execution_ms`(상주 실행 시간 합), `analysis_ms`, `tuning_ms`, `selection_ms`, `packing`, `stage_classes`(선택 config, E, 첫 업로드, footprint) |
+| `phases[phase]` | `layers`, `repeats`, `estimated_execution_ms`(상주 실행 시간 합), `analysis_ms`, `tuning_ms`, `selection_ms`, `packing`, `kernel_classes`(선택 config, E, 첫 업로드, footprint) |
 
-`memory_table()` 행: UPMEM은 table 항목마다 `kind, phase, layer, stage, operand, slot, group, pa, bytes`,
-AiMX는 slot 첫 layer의 stage 항목마다 FPGA별 `slot, layers, stage, unit, buffer, kind, offset, pa, bytes, device_pa`.
+`memory_table()` 행: UPMEM은 table 항목마다 `kind, phase, layer, kernel, operand, slot, group, pa, bytes`,
+AiMX는 slot 첫 layer의 kernel 항목마다 FPGA별 `slot, layers, kernel, unit, buffer, kind, offset, pa, bytes, device_pa`.
 
 ### 5.2 adapter 계약
 
@@ -478,14 +478,14 @@ AiMX는 slot 첫 layer의 stage 항목마다 FPGA별 `slot, layers, stage, unit,
 |---|---|---|
 | `begin_model()` | compile | target model runtime 생성 (Session마다 하나) |
 | `resources()` | compile | unit 수와 용량 C |
-| `requirements(plans)` | compile | stage operand별 종류와 unit당 bytes |
+| `requirements(plans)` | compile | kernel operand별 종류와 unit당 bytes |
 | `prepare_model(plans, memory)` | compile | table offset 배치. UPMEM은 program link, AiMX는 region 분할 |
-| `model.compile_invocation(stage, inputs)` | compile | stage의 native artifact 생성 (lowering 경로) |
+| `model.compile_invocation(kernel, inputs)` | compile | kernel의 native artifact 생성 (lowering 경로) |
 | `open()` | runtime | 장치 확보, `num_units` |
-| `bind_model(plans)` | runtime | stage handle/context 생성. AiMX는 region 할당과 descriptor chain 업로드 |
+| `bind_model(plans)` | runtime | kernel handle/context 생성. AiMX는 region 할당과 descriptor chain 업로드 |
 | `weight_table(plans)` / `memory_table(plans)` | runtime | weight 배치, table 행과 장치 주소 |
 | `model.enter_layer` / `run` / `exit_layer` | runtime | group이 바뀔 때만 업로드, 실행 |
-| `model.write_kv(stage, cache, start, stop)` | runtime | cache 위치 대기열, 다음 cache stage 실행 전 전송 |
+| `model.write_kv(kernel, cache, start, stop)` | runtime | cache 위치 대기열, 다음 cache kernel 실행 전 전송 |
 | `end_model()` | runtime | model runtime 해제, 장치 유지 (`PIMSession.release()`) |
 | `stats()` / `close()` | runtime | 누적 통계 / 해제 |
 
@@ -495,9 +495,9 @@ AiMX는 slot 첫 layer의 stage 항목마다 FPGA별 `slot, layers, stage, unit,
 |---|---|
 | `torch_backend/fx_analysis.py`, `fx_normalization.py` | GEMM 찾기, `linear`/`addmm` → `mm` |
 | `torch_backend/fx_packing.py` | CSE, 규칙 ①~⑤, ③의 target model 판정, `ConcatenatedWeight` |
-| `torch_backend/model.py` | `_freeze_graph`, `build_layer_plan`, `LayerPlan`, `_LayerGemm`, `CompileModelCPU` |
-| `torch_backend/model_policy.py` | `StageKey`, `analyze_layer`, `stage_constraint` |
-| `torch_backend/model_compile.py` | `StageMeasurer`, `select_configs`, `select_phase`, `compile_model` |
+| `torch_backend/model.py` | `_freeze_graph`, `build_layer_plan`, `LayerPlan`, `PIMKernel`, `CompileModelCPU` |
+| `torch_backend/model_policy.py` | `KernelKey`, `analyze_layer`, `kernel_constraint` |
+| `torch_backend/model_compile.py` | `KernelMeasurer`, `select_configs`, `select_phase`, `compile_model` |
 | `torch_backend/execution.py` | `gemm_problem`, `select_layer_config` |
 | `torch_backend/lowering.py`, `template.py`, `backend.py` | `mm`/`_int_mm` → PIM GEMM/GEMV template, Inductor 설정 override |
 | `backend/residency.py` | `plan_memory`, `MemoryTable`, `token_rows` |
@@ -526,7 +526,7 @@ torch.compile(fn, backend=PIMInductorBackend(PIMTorchConfig(...)), fullgraph=Tru
   aten.mm (FP32 → FP32, BF16 → BF16) / aten._int_mm (INT8 → INT32)
     → validate_pim_gemm      rank 2, dtype, CPU, static 양의 M/N/K
     → gemm_problem           M = 1 또는 N = 1이면 matvec, 아니면 matmul
-    → resolve_execution      stage_target spec, config 선택 (§6.3), ConstraintEngine 검사
+    → resolve_execution      kernel_target spec, config 선택 (§6.3), ConstraintEngine 검사
     → matmul: require_contiguous(A, B) → pim_gemm_template
       matvec: stride 그대로 → pim_gemv_template
     → Triton source → TTIR → TTShared → PIM Common IR → UPMEM | AiMX
@@ -594,7 +594,7 @@ cache에 남긴다. cache context에 Torch template version이 들어가므로, 
 **근거**
 - `examples/autotune_torch.py` (`--target upmem|aimx`, `--num-units`, `--dtype int8|float32|bfloat16`, `--m/--n/--k`, `--retune`)
 - 기본 cache 경로: `autotuner/artifacts.py` `DEFAULT_CACHE_PATH` (`workspace/Experiment/Autotuner/autotune_cache.json`)
-- 모델 경로는 이 측정이 아니라 stage class마다 weight 상주 상태로 따로 잰다 (§4.1).
+- 모델 경로는 이 측정이 아니라 kernel class마다 weight 상주 상태로 따로 잰다 (§4.1).
 
 **예시**
 ```bash
@@ -628,11 +628,11 @@ python examples/autotune_torch.py --target aimx --num-units 1 --dtype bfloat16 -
 
 ## 7. 제한
 
-- 한 phase의 모든 layer는 분석한 첫 layer와 stage 구성이 같아야 한다. 같은 class의 stage는 같은 config를 쓴다.
+- 한 phase의 모든 layer는 분석한 첫 layer와 kernel 구성이 같아야 한다. 같은 class의 kernel은 같은 config를 쓴다.
 - slot을 공유하는(groups > 1) layer는 operand별 종류와 bytes가 같아야 한다.
-- AiMX는 Session 하나에 phase 하나만 배치한다. cache stage는 slot을 공유할 수 없으므로 AiMX decode는 groups = 1이어야 한다.
-- cache stage는 M/N/K round 1, 모든 instance가 batch round 1이어야 한다. AiMX는 instance마다 FPGA 하나를 쓴다.
+- AiMX는 Session 하나에 phase 하나만 배치한다. cache kernel은 slot을 공유할 수 없으므로 AiMX decode는 groups = 1이어야 한다.
+- cache kernel은 M/N/K round 1, 모든 instance가 batch round 1이어야 한다. AiMX는 instance마다 FPGA 하나를 쓴다.
 - weight를 가진 `bmm`은 지원하지 않는다.
-- 측정은 stage를 하나씩 실행한다. stage 사이의 host 작업 겹침은 반영하지 않는다.
+- 측정은 kernel을 하나씩 실행한다. kernel 사이의 host 작업 겹침은 반영하지 않는다.
 - group의 push는 PIM 연산과 겹치지 않는다. 겹치는 것은 다음 group의 host pack뿐이다.
 - compile 결과는 프로세스 메모리(`CompiledModel.session`)에 있다. 프로세스 사이의 저장은 지원하지 않는다.

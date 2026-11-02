@@ -33,7 +33,7 @@ sends the prompt cache and checks the cache layout once), step_ms in PIM-LLM's i
 (weight pack + push, runs waiting for a background pack, desc_h2d, h2d), pim (invoke), d2h and
 cpu (the rest, the cache push included as on UPMEM), their shares, then every breakdown item as detail_* (they add up to
 step_ms). gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have
-one row per PIM stage, summed over the layers and averaged over the steps after the first.
+one row per PIM kernel, summed over the layers and averaged over the steps after the first.
 
   python benchmark_decode.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
       --prompt-tokens 1024 --new-tokens 33 --layers 4 --report-dir decode_report
@@ -49,7 +49,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
-    SLOTS, VARIANTS, add_device_arguments, slot_totals, stage_records, stage_rows, write_csv,
+    SLOTS, VARIANTS, add_device_arguments, slot_totals, kernel_records, kernel_rows, write_csv,
 )
 from llama_decode import LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, generate, prefill_caches
 from llama_workloads import load_llama
@@ -137,9 +137,9 @@ def main():
     memory = compiled.session.memory
     print(f"kv_bytes_per_fpga={memory.kv_bytes} bytes_per_fpga={memory.bytes_per_unit} "
           f"capacity={memory.capacity_bytes}", flush=True)
-    for stage in compiled.session.plans["decode"][0].stages:
-        print(f"  stage {stage.name} mnk={tuple(stage.shape)} x{stage.instance_count} kv={stage.kv} "
-              f"p_b={stage.p_b} rounds={stage.batch_rounds} config={stage.config.key()}", flush=True)
+    for kernel in compiled.session.plans["decode"][0].kernels:
+        print(f"  kernel {kernel.name} mnk={tuple(kernel.shape)} x{kernel.instance_count} kv={kernel.kv} "
+              f"p_b={kernel.p_b} rounds={kernel.batch_rounds} config={kernel.config.key()}", flush=True)
 
     with compiled.session as session:
         if stationary:
@@ -152,7 +152,7 @@ def main():
                 session.write_kv(layer, KEY, cache[0], start, stop)
                 session.write_kv(layer, VALUE, cache[1], start, stop)
 
-        stages = stage_records(session.plans["decode"][0])
+        kernels = kernel_records(session.plans["decode"][0])
         runtime = session.backend.model
         step_layers_ms = []
         step_counters = []
@@ -168,7 +168,7 @@ def main():
             outputs = session.run_model("decode", *inputs)
             step_layers_ms.append((time.perf_counter_ns() - start) / 1e6)
             after = counters()
-            # kv_push_ms: 이전 step 끝에 store한 위치를 이 step의 첫 cache stage 앞에서 보낸 시간
+            # kv_push_ms: 이전 step 끝에 store한 위치를 이 step의 첫 cache kernel 앞에서 보낸 시간
             step_counters.append({
                 **{name: after[name] - before[name]
                    for name in ("pack_wall_ms", "upload_wall_ms", "pack_wait_ms", "kv_push_ms", "run_wall_ms",
@@ -239,8 +239,8 @@ def main():
     write_csv(args.report_dir / "step_breakdown.csv", rows)
     # 첫 step은 prompt cache 전송과 배치 대조를 포함하므로 뺀 step 평균이다.
     breakdowns = [counter["breakdown"] for counter in step_counters[1:]]
-    write_csv(args.report_dir / "gemm.csv", stage_rows(stages, "weight", breakdowns))
-    write_csv(args.report_dir / "attention.csv", stage_rows(stages, "activation", breakdowns))
+    write_csv(args.report_dir / "gemm.csv", kernel_rows(kernels, "weight", breakdowns))
+    write_csv(args.report_dir / "attention.csv", kernel_rows(kernels, "activation", breakdowns))
     print(f"csv={args.report_dir} (step_breakdown.csv, gemm.csv, attention.csv)", flush=True)
 
 
