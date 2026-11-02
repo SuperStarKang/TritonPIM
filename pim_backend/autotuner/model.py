@@ -224,6 +224,13 @@ class UPMEMModel(TargetModel):
         return PIMGemvProfileSpec(
             (block_rows, 1, 64), "int32", "int32", (group_rows, 1, 1))
 
+    def block(self, problem):
+        # tasklet은 출력 m 행을 나누므로 n은 Block n보다 작아도 된다. n이 작은 matmul(decode에서
+        # KV head 하나를 읽는 query head들을 전치해 쌓은 attention)은 Block n을 n에 맞춰 0을 계산하지 않는다.
+        if problem.compute_kind == "matmul" and problem.N < TRITON_BLOCK[1]:
+            return (TRITON_BLOCK[0], 1 << (problem.N - 1).bit_length(), TRITON_BLOCK[2])
+        return TRITON_BLOCK
+
     def group_reason(self, problem, extent):
         runtime = self.target.runtime_config
         assert isinstance(runtime, UPMEMRuntimeConfig)

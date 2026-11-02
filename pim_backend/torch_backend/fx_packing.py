@@ -7,7 +7,8 @@ operand allows:
   (1) shared B             [A1; A2] @ B                -> [C1; C2]    m axis, no zeros
   (3) nothing shared       [A1 | A2] @ blockdiag(B1, B2) -> [C1 | C2]  zeros off the diagonal
 
-(1) and (2) never add computation and always apply. (2) does not build [W1 | W2] on the
+(1) and (2) never add computation. (2) always applies; (1) applies when the target can run
+the stacked GEMM, else the members stay apart. (2) does not build [W1 | W2] on the
 host: the packed B is a ConcatenatedWeight of the frozen weights, built only for an upload. (3) packs p GEMMs only when
 the target model schedules no more computation than p separate GEMMs, which
 holds when the zero blocks fill padding the target computes anyway.
@@ -290,20 +291,28 @@ def _instance_groups(graph, frozen, gemms, separate, caches, reading):
 
 
 def _stack_shared_rights(graph, gemms, members, spec):
-    """(1) Members that read the same B become one GEMM over the stacked A rows."""
+    """(1) Members that read the same B become one GEMM over the stacked A rows when that runs
+    on the target; otherwise they stay apart."""
     shared = {}
     for member in members:
         shared.setdefault(gemm_operands(member)[1], []).append(member)
     for right, group in shared.items():
         if len(group) < 2:
             continue
-        m, n, k = gemms[group[0].name].mapping.normalized.mnk
+        info = gemms[group[0].name].mapping.normalized
+        m, n, k = info.mnk
+        rows = len(group) * m
+        dtypes = {"input_dtype": str(info.left.dtype).removeprefix("torch."),
+                  "output_dtype": str(info.output_dtype).removeprefix("torch.")}
+        if _cost(spec, gemm_problem(rows, n, k, **dtypes)) is None:
+            continue
         with graph.inserting_before(group[-1]):
             left = graph.call_function(aten.cat.default, ([gemm_operands(member)[0] for member in group], 0))
             packed = graph.call_function(group[0].target, (left, right))
-        # 쌓기 전에는 묶음 전체(members)가 instance 하나씩인 stage 하나였다.
-        _packed_entry(gemms, group, packed, (len(group) * m, n, k), left, right, None,
-                      ("m", ((m, n, k),), len(members)))
+        # 쌓기 전에는 묶음 전체(members)가 instance 하나씩인 stage 하나였다. origin은 원래 member의
+        # shape이다 (packing하지 않을 때 member_classes가 되돌린다).
+        origin = ("m", ((m, n, k),), len(members))
+        _packed_entry(gemms, group, packed, (rows, n, k), left, right, None, origin)
         _replace_outputs(graph, packed, group, 0, [m] * len(group))
 
 
