@@ -50,7 +50,6 @@ _STAGE_NAMES = {
     "aimx": ("alloc", "build", "desc_h2d", "layout_in", "h2d", "invoke", "d2h", "layout_out"),
 }
 TIMING_STAGES = _STAGE_NAMES["upmem"]
-TIMING_VERSION = UPMEM_TIMING_VERSION
 timing = [0.0] * len(TIMING_STAGES)
 # 마지막 launch의 pim_exec 호출 수. aimx만 낸다(upmem은 0으로 둔다). execution tile 하나의
 # throughput은 invoke 시간을 이 값으로 나눠야 나오는데, host에서 tile 산술을 다시 하면
@@ -77,8 +76,7 @@ def _build_upmem_runtime() -> str:
     #   둘이 되어 DPU 예약이 두 벌 잡히므로, 위의 "1개만 적재"가 성립하지 않는다.
     backend_dir = os.path.dirname(os.path.abspath(__file__))
     rt_c = os.path.join(backend_dir, "upmem_runtime.c")
-    runtime_sources = ("upmem_runtime.c", "upmem_runtime.h",
-                       "upmem_resident.c", "upmem_resident.h",
+    runtime_sources = ("upmem_runtime.c", "upmem_runtime.h", "upmem_resident.h",
                        "upmem_model.c", "upmem_model.h")
     key = hashlib.sha256(("upmem_runtime|" + "".join(
         Path(backend_dir, name).read_text() for name in runtime_sources
@@ -91,8 +89,7 @@ def _build_upmem_runtime() -> str:
             so_tmp = os.path.join(tmp, so_name)
             subprocess.check_call(
                 ["gcc", "-O2", "-fPIC", "-shared", f"-Wl,-soname,{so_name}",
-                 rt_c, os.path.join(backend_dir, "upmem_resident.c"),
-                 os.path.join(backend_dir, "upmem_model.c"),
+                 rt_c, os.path.join(backend_dir, "upmem_model.c"),
                  *_upmem_host_flags(), "-o", so_tmp])
             so_path = cache.put(Path(so_tmp).read_bytes(), so_name, binary=True)
     return so_path
@@ -379,9 +376,8 @@ class PIMLauncher(object):
         # ── PIM_TIMING (임시): 생성된 host 코드가 단계별 시간을 전역 배열에 남긴다.
         # 성능 판단이 끝나면 이 블록과 위의 PIM_TIMING 정의, UPMEMToHost.cpp / AiMXToRuntimeStub.cpp의
         # 같은 표시를 지운다. 단계 이름은 target마다 다르므로 같이 놓는다.
-        global TIMING_STAGES, TIMING_VERSION, invokes
+        global TIMING_STAGES, invokes
         TIMING_STAGES = _STAGE_NAMES[self.pim_target]
-        TIMING_VERSION = UPMEM_TIMING_VERSION if self.pim_target == "upmem" else None
         timing[:] = list((ctypes.c_double * len(TIMING_STAGES)).in_dll(lib, "pim_timing_ms"))
         # 이 전역은 AiMXToRuntimeStub.cpp만 낸다. upmem .so에서 in_dll을 부르면
         # ValueError로 launch 자체가 실패하므로 target을 보고 부른다.

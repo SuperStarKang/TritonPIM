@@ -49,10 +49,4 @@ void upmem_bind_instances(struct dpu_set_t set, uint32_t num_axes,
 }
 #endif
 
-#ifdef UPMEM_RESIDENT_HOST
-#define dpu_prepare_xfer upmem_resident_prepare_xfer
-#define dpu_push_xfer upmem_resident_push_xfer
-#define dpu_launch upmem_resident_launch
-#endif
-
 #endif  // UPMEM_RUNTIME_H

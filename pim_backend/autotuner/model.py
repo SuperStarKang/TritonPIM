@@ -101,10 +101,6 @@ def aimx_runtime_allocations(problem, target, config):
 class TargetModel:
     """Target-neutral defaults: logical footprint, no padding, any mapping."""
 
-    # True면 activation input/output buffer를 모든 stage가 같은 영역으로 공유한다.
-    # False면 stage마다 자기 buffer를 가져 state로 상주한다.
-    shared_activation_scratch = False
-
     @property
     def launch_timing_name(self):
         raise NotImplementedError("target must name its synchronous device invocation timing")
@@ -197,8 +193,6 @@ class TargetModel:
 
 class UPMEMModel(TargetModel):
     launch_timing_name = "kernel"
-    # 모든 stage가 MRAM의 같은 input/output 영역을 쓴다 (upmem_model.place).
-    shared_activation_scratch = True
 
     def _profile_rows(self):
         runtime = self.target.runtime_config

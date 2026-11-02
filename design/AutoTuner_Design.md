@@ -172,7 +172,6 @@ seed, constraint, feature는 [model.py](../pim_backend/autotuner/model.py)의 `T
 | `resident_operand_config` | 모델 kv stage 초기 후보 | None | Group `(batch, min(4096, ⌈N⌉_block_n), min(256, ⌈K⌉_block_k))`/Block, Tile이 문제 전체를 덮고 P=(1,1,1) |
 | `physical_pressure(plans)` | 측정 후 feature | 할당 합 / unit 용량 | bank interleave 바이트 / bank 용량 |
 | `launch_timing_name` | 단일 unit 측정 | `kernel` | `invoke` |
-| `shared_activation_scratch` | 모델 runtime | True | False |
 | `gemm_profile_spec` | 단일 unit 측정 | Block (8,16,16), int8→int32, Group (lanes/8, 2, 1) | Block `(min(8,batch),16,16)`, fp16→fp32, Group = 연산 단위 / Block |
 | `gemv_profile_spec` | 단일 unit 측정 | Block (2^a,1,64), int32→int32, Group (lanes/2^a,1,1) | Block (8,1,16), fp16→fp32, Group (512,1,16) |
 

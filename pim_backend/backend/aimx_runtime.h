@@ -126,8 +126,6 @@ aimx_resident_buffer *aimx_resident_alloc(aimx_resident_context *context,
                                          size_t slot, int64_t bytes,
                                          int64_t alignment, int kind);
 void aimx_resident_release(aimx_resident_context *context);
-// Call only outside a lease; this frees our allocations, not the vendor driver.
-void aimx_resident_reset();
 }
 
 // Model-session stage call (--aimx-to-model-stub). One entry call runs one stage

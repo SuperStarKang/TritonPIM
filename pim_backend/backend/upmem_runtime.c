@@ -5,8 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// ResidentBlock도 이 집합 전체를 사용하며, 소유 중에는 다른 호출이 교체하지 못한다.
-
 static int g_have = 0;
 static uint32_t g_num_units = 0;
 static struct dpu_set_t g_set;
@@ -138,7 +136,7 @@ struct dpu_set_t upmem_runtime_reserve(uint32_t num_units) {
 }
 
 void upmem_session_open(uint32_t num_units) {
-    if (!num_units || g_session_open || g_have || upmem_resident_owns_set()) {
+    if (!num_units || g_session_open || g_have) {
         fprintf(stderr, "UPMEM session requires exclusive ownership of an unallocated runtime\n");
         abort();
     }
@@ -147,8 +145,8 @@ void upmem_session_open(uint32_t num_units) {
 }
 
 void upmem_session_close(void) {
-    if (!g_session_open || !g_have || upmem_resident_owns_set()) {
-        fprintf(stderr, "UPMEM session close requires all resident layers to be released\n");
+    if (!g_session_open || !g_have) {
+        fprintf(stderr, "UPMEM session close requires an open session\n");
         abort();
     }
     upmem_free_set();
@@ -176,8 +174,6 @@ int upmem_runtime_load(const char *binary_path) {
 }
 
 struct dpu_set_t upmem_acquire(uint32_t num_units, const char *binary_path) {
-    if (upmem_resident_owns_set())
-        return upmem_resident_acquire(num_units);
     if (g_session_open) {
         fprintf(stderr, "UPMEM session execution requires a bound resident layer\n");
         abort();

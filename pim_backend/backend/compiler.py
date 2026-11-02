@@ -250,7 +250,6 @@ def _aimx_to_artifact(aimx_ir: str, metadata, options) -> bytes:
     ]
     if not allocations:
         raise RuntimeError("AiMX target IR에 물리 allocation 계획이 없습니다")
-    metadata["aimx_allocations"] = allocations
     # base_fpga는 컴파일이 아니라 빌드 때 -D로 들어간다. launcher가 읽도록 번들에 싣는다.
     # target_ir은 PIMSession 모델 경로가 --aimx-to-model-stub으로 다시 번역할 때 쓴다.
     return json.dumps({"stub": stub_src, "descriptors": descriptors,

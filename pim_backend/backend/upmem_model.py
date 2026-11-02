@@ -116,7 +116,6 @@ class UPMEMModelRuntime:
         self.path = adapter.path
         self.library = adapter.library
         self.stages = []
-        self.loaded_program = None
         self.memory = None
         # (phase, group) -> 그 group의 layer plan들 (실행 순서). place가 만들고 group 업로드가 쓴다.
         self.plans_of_group = {}
@@ -294,7 +293,6 @@ class UPMEMModelRuntime:
 
     def load_program(self, stage):
         self.totals["program_loads"] += self.library.upmem_runtime_load(stage.program.encode())
-        self.loaded_program = stage.program
 
     def invoke(self, stage, matrices, output, *, upload_weights=0):
         argument_count = len(stage.scalar_arguments)

@@ -384,8 +384,7 @@ __host struct _pim_metadata_t _pim_metadata;   // DPU 쪽 선언
 
 - `upmem_runtime.c` `upmem_runtime_reserve`, `upmem_runtime_load`. 새 집합은
   `dpu_alloc(n, "sgXferEnable=true,sgXferMaxBlocksPerDpu=1024")`로 잡는다.
-- 상주 블록이 집합을 소유하면 `upmem_resident_acquire`로 넘기고, session이 열린 상태에서
-  상주 블록 없이 호출하면 abort한다(`upmem_acquire`).
+- session이 열린 상태에서 호출하면 abort한다(`upmem_acquire`).
 - 계측 슬롯: prepare, h2d, kernel, d2h, reduction, buffer_alloc, buffer_free, acquire,
   buffer_init, layout_a, layout_b, layout_other, layout_c. h2d는 prepare+push를 포함한다.
 - `operand_role`이 `lhs`/`rhs`인 stage는 layout_a/layout_b, 그 밖의 입력(matvec 포함)은

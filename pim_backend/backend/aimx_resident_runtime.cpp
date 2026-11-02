@@ -243,16 +243,6 @@ extern "C" void aimx_resident_release(aimx_resident_context *context) {
   state.mutex.unlock();
 }
 
-extern "C" void aimx_resident_reset() {
-  Registry &r = registry();
-  checkProcess(r);
-  std::lock_guard<std::mutex> registryLock(r.mutex);
-  for (auto &entry : r.devices) {
-    std::lock_guard<std::mutex> lock(entry.second->mutex);
-    clear(*entry.second);
-  }
-}
-
 // ── Model-session contexts ───────────────────────────────────────────────────
 // PIMSession owns these. Unlike aimx_resident_acquire there is no per-FPGA plan
 // key, so contexts of different stages coexist on one FPGA until released.
