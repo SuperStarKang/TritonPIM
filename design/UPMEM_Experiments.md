@@ -6,11 +6,11 @@ target lowering은 [UPMEM Target 구현](UPMEMTarget_Implementation.md), 모델 
 
 | 근거 | 경로 |
 | --- | --- |
+| 실행 스크립트 | `scripts/experiments/run_upmem_prefill.sh`, `scripts/experiments/run_upmem_decode.sh` |
 | 실행 wrapper | `pim_backend/torch_backend/examples/upmem/cmd.sh` |
 | prefill breakdown | `examples/upmem/run_upmem.py`, `examples/upmem/upmem_workloads.py` |
 | prefill + decode | `examples/upmem/e2e/benchmark_model_llama_generate.py`, `e2e/llama_generation.py` |
 | Llama layer | `examples/upmem/e2e/llama_workloads.py` (`LlamaPrefillLayer`), `e2e/benchmark_model_llama_ttft.py` (`ModelPrefillLayer`) |
-| 길이 sweep | `examples/upmem/run_upmem_compare.sh`, `examples/upmem/summarize_compare.py` |
 | block 단위 | `examples/upmem/attention/`, `examples/upmem/transformer/`, `examples/upmem/model_benchmark_common.py` |
 | kernel 단위 | `pim_backend/examples/upmem/` |
 
@@ -23,12 +23,14 @@ target lowering은 [UPMEM Target 구현](UPMEMTarget_Implementation.md), 모델 
 | 장치 | DPU 2048개, tasklet 16 | `run_upmem.py` `RUNTIME_OPTIONS = {"nr_tasklets": 16}`, `--units 2048` |
 | GEMM | INT8 × INT8 → INT32 (W8A8) | weight는 출력 채널별 absmax/127, activation은 token별 absmax/127 (`e2e/llama_workloads.py`) |
 | CPU 부분 | FP32, Inductor C++ (`cpu_backend="cpp"`) | `run_upmem.py` `INDUCTOR_OVERRIDES` |
-| WRAM | `--local-capacity-limit-bytes 46680` (Block Group buffer, 나머지는 tasklet stack) | `run_upmem_compare.sh` |
-| CPU thread | `OMP_NUM_THREADS=8` | `run_upmem_compare.sh` |
+| WRAM | `--local-capacity-limit-bytes 46680` (Block Group buffer, 나머지는 tasklet stack) | `run_upmem_{prefill,decode}.sh` |
+| CPU thread | `OMP_NUM_THREADS=8`, `OMP_DYNAMIC=false` | `run_upmem_{prefill,decode}.sh` |
 | lm_head | 마지막 행만 CPU FP32 | `upmem_workloads.run_request` |
 | 실행 | `./cmd.sh <script> …` = `sudo -E … UPMEM_BACKEND=hw LD_LIBRARY_PATH=<override> python …` | `cmd.sh` (LD_LIBRARY_PATH의 override 경로는 서버마다 맞춘다) |
 
-`conda activate pim_triton` 후 `examples/upmem/`에서 실행한다.
+U5~U7은 `scripts/experiments/run_upmem_{prefill,decode}.sh`로 실행한다(`scripts/env.sh`가 conda env와 경로를
+잡는다). 두 스크립트는 DPU 개수, prompt 길이, 모델, 구성(`--variant`), config 출처 등을 옵션으로 받고, 결과는
+`$ROOT/results/upmem/{prefill,decode}/<model>/d<N>[_<구성>…]/s<seq>/`에 둔다(옵션 전체는 스크립트 머리 주석).
 
 ---
 
@@ -40,9 +42,9 @@ target lowering은 [UPMEM Target 구현](UPMEMTarget_Implementation.md), 모델 
 | U2 | Attention kernel | `attention/benchmark_model_attention_kernel.py --heads 1\|32` | 합성 INT8, seq 1024 | `attention/model_kernel_*/report.json` |
 | U3 | Attention layer | `attention/benchmark_model_attention_layer.py` | 합성, Q/K/V/O projection 포함 | `attention/model_attention_layer_*/` |
 | U4 | Transformer block | `transformer/benchmark_model_transformer_block.py` | 합성, projection 7개 상주 | `transformer/model_block_*/` |
-| U5 | Llama prefill TTFT breakdown | `run_upmem.py llama --seq S` | checkpoint, prompt S token | `report.json`, `forward_breakdown.csv`, `gemm.csv` |
-| U6 | Llama prefill + decode | `e2e/benchmark_model_llama_generate.py --prompt-tokens S` | checkpoint, S token + 127 step | `report.json`, `step_breakdown.csv`, `gemm.csv` |
-| U7 | 길이 sweep (U5 + U6) | `run_upmem_compare.sh` | llama2/3 × 128/256/512/1024 | `e2e/compare/<model>_s<seq>_{prefill,decode}/`, `summary.md` |
+| U5 | Llama prefill TTFT breakdown | `run_upmem_prefill.sh` (`run_upmem.py llama`) | checkpoint, prompt S token | `report.json`, `forward_breakdown.csv`, `gemm.csv` |
+| U6 | Llama prefill + decode | `run_upmem_decode.sh` (`e2e/benchmark_model_llama_generate.py`) | checkpoint, S token + 127 step | `report.json`, `step_breakdown.csv`, `gemm.csv` |
+| U7 | 길이·DPU 수·구성 sweep (U5, U6) | 두 스크립트의 `--seq`, `--units`, `--variant` 등 | llama2/3 × 128/256/512/1024 | `results/upmem/{prefill,decode}/…` |
 | U8 | 정확도 | `e2e/verify_llama_layer.py`, `e2e/check_llama_accuracy.py`, `e2e/check_llama_generate_cpu.py`, `e2e/verify_decode_gemv.py` | checkpoint 또는 U6 report | stdout, report |
 
 U2~U4의 `--gemm-config`는 `baseline`(head 하나에 DPU 2048개)과 `batched`(head당 64 DPU,
@@ -88,10 +90,8 @@ cpu(나머지)로 나누고, 그 뒤에 `detail_*`로 모든 breakdown 항목을
 ### 3.3 실행
 
 ```bash
-cd examples/upmem
-export OMP_NUM_THREADS=8
-./cmd.sh run_upmem.py llama --checkpoint <Llama-2-7b> --seq 1024 --repeat 3 \
-    --local-capacity-limit-bytes 46680 --report-dir e2e/llama2_s1024_prefill
+./triton_shared/scripts/experiments/run_upmem_prefill.sh --units 2048 --models llama2 --seq 1024
+# -> results/upmem/prefill/llama2/d2048/s1024/  (첫 요청 1회 + 이후 요청 3회 = run_upmem.py --repeat 4)
 ```
 
 ---
@@ -123,35 +123,41 @@ compile_model({"prefill": …, "decode": …})                       [측정 밖
 ### 4.3 실행
 
 ```bash
-./cmd.sh e2e/benchmark_model_llama_generate.py --checkpoint <ckpt> --prompt-file e2e/prompt.txt \
-    --prompt-tokens 512 --max-new-tokens 128 --local-capacity-limit-bytes 46680 \
-    --report-dir e2e/llama2_s512_decode
+./triton_shared/scripts/experiments/run_upmem_decode.sh --units 2048 --models llama2 --seq 512
+# -> results/upmem/decode/llama2/d2048/s512/  (--steps 4면 처음 4 step만, 이름에 _steps4)
 ```
 
 ---
 
-## 5. U7: 길이 sweep
+## 5. U7: 길이·DPU 수·구성 sweep
 
-`run_upmem_compare.sh`는 llama2, llama3 × 128/256/512/1024 token마다 U5(`--repeat 3`)와 U6을
-돌리고, 마지막에 `summarize_compare.py`로 PIM-LLM 결과와 함께 표를 만든다.
+두 스크립트가 목록 옵션의 모든 조합(DPU 개수 × 모델 × 길이 × 구성)을 차례로 돈다. 이전의 길이 sweep,
+e2e prefill, ablation, DPU scaling 스크립트는 이 옵션으로 대신한다.
 
 ```bash
-cd examples/upmem
-./run_upmem_compare.sh          # 스크립트 안의 CHECKPOINTS 경로를 서버에 맞춘다
-python summarize_compare.py --ours e2e/compare --pimllm <PIM-LLM>/results_run_llm
+E=./triton_shared/scripts/experiments
+$E/run_upmem_prefill.sh --units 2048 --seq 128,256,512,1024              # 길이 sweep
+$E/run_upmem_decode.sh  --units 2048 --seq 128,256,512,1024
+$E/run_upmem_prefill.sh --units 2048 --variant base,S,P,all --prefill-repeats 3   # ablation
+$E/run_upmem_decode.sh  --units 2048 --variant base,S,P,all --steps 4
+$E/run_upmem_decode.sh  --units 1024,512,256 --steps 4 --triton-cache $ROOT/dump  # DPU scaling
+$E/run_upmem_prefill.sh --units 2048 --config-source analytical                    # analytical config
 ```
 
-| 결과 | 위치 |
+| 옵션 | 결과 폴더 이름 (기본값이면 생략) |
 | --- | --- |
-| prefill | `e2e/compare/<model>_s<seq>_prefill/{report.json,forward_breakdown.csv,gemm.csv,run.log}` |
-| decode | `e2e/compare/<model>_s<seq>_decode/{report.json,step_breakdown.csv,gemm.csv,run.log}` |
-| 비교표 | `e2e/compare/{summary.md,compare_prefill.csv,decode.csv}` |
+| `--units N` | `d<N>` |
+| `--variant V` | `_<V>` (all 생략) |
+| `--prefill-repeats R` (prefill) | `_r<R>` (1 생략) |
+| `--steps N` (decode) | `_steps<N>` (0 = 전부 생략) |
+| `--max-benchmarks B` | `_b<B>` (20 생략) |
+| `--config-source analytical` | `_analytical` |
+| `--tag T` | `_<T>` |
 
-`summarize_compare.py`의 prefill 비교는 둘 다 tokenize를 뺀 값이다 (PIM-LLM은 측정한 forward 평균,
-TritonPIM은 `warm_mean` 행). PIM-LLM은 lm_head를 모든 prompt 행에 대해 DPU에서 계산하고 TritonPIM은
-마지막 행만 CPU에서 계산하므로, layers 열은 decoder layer만 비교한다.
-
-`run_upmem_llama.sh`는 1024 token prefill만 llama2/3에 대해 돌린다 (`e2e/<model>_ttft_upmem/`).
+`summarize_compare.py`는 이전 배치(`e2e/compare/<model>_s<seq>_{prefill,decode}/`)를 읽는다. 새 결과 위치를
+읽게 바꾸기 전에는 `--ours`에 그 배치로 모은 폴더를 준다. prefill 비교는 둘 다 tokenize를 뺀 값이다
+(PIM-LLM은 측정한 forward 평균, TritonPIM은 `warm_mean` 행). PIM-LLM은 lm_head를 모든 prompt 행에 대해
+DPU에서 계산하고 TritonPIM은 마지막 행만 CPU에서 계산하므로, layers 열은 decoder layer만 비교한다.
 
 ---
 
