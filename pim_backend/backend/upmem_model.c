@@ -45,6 +45,11 @@ struct upmem_model_kernel *upmem_model_create(
         kernel->pointers[binding] = model_allocate(
             (size_t)batch_size * kernel->logical_units * sizeof(void *));
     }
+    uint32_t spare_bytes = metadata_bytes;
+    for (uint32_t binding = 0; binding < 3; ++binding)
+        if (sizes[binding] > spare_bytes)
+            spare_bytes = sizes[binding];
+    kernel->spare = model_allocate(spare_bytes);
     // pool은 쓰는 동안에만 잡는다 (upmem_model_pools_acquire).
     kernel->pool_count = pool_count;
     kernel->pools = model_allocate(pool_count * sizeof(void *));
@@ -135,23 +140,20 @@ void upmem_model_transfer(struct upmem_model_kernel *kernel, uint32_t binding,
         return;
     struct dpu_symbol_t symbol = {kernel->addresses[binding], kernel->sizes[binding]};
     dpu_xfer_t direction = output ? DPU_XFER_FROM_DPU : DPU_XFER_TO_DPU;
+    // 쓰지 않는 DPU에도 spare를 주어 집합 전체를 한 번에 민다. DPU마다 따로 밀면 DPU마다 고정 비용이 든다.
+    // 그 DPU는 _pim_model_active가 0이라 kernel을 건너뛰므로, 보낸 0과 받아 온 값은 쓰이지 않는다.
     uint32_t active = 0;
     for (uint32_t physical = 0; physical < kernel->units; ++physical) {
-        if (!model_active(kernel, physical))
-            continue;
-        DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical],
-            kernel->pointers[binding][kernel->mapping[physical]]));
-        ++active;
+        if (model_active(kernel, physical)) {
+            DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical],
+                kernel->pointers[binding][kernel->mapping[physical]]));
+            ++active;
+        } else {
+            DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical], kernel->spare));
+        }
     }
-    if (active == kernel->units) {
-        DPU_ASSERT(dpu_push_xfer_symbol(kernel->set, direction, symbol, 0,
-                                      symbol.size, DPU_XFER_DEFAULT));
-    } else {
-        for (uint32_t physical = 0; physical < kernel->units; ++physical)
-            if (model_active(kernel, physical))
-                DPU_ASSERT(dpu_push_xfer_symbol(kernel->dpus[physical], direction,
-                    symbol, 0, symbol.size, DPU_XFER_DEFAULT));
-    }
+    DPU_ASSERT(dpu_push_xfer_symbol(kernel->set, direction, symbol, 0,
+                                  symbol.size, DPU_XFER_DEFAULT));
     uint64_t bytes = (uint64_t)active * symbol.size;
     if (output)
         kernel->stats.output_bytes += bytes;
@@ -164,24 +166,20 @@ void upmem_model_transfer(struct upmem_model_kernel *kernel, uint32_t binding,
 void upmem_model_metadata(struct upmem_model_kernel *kernel, const char *symbol) {
     if (kernel->upload_weights)
         return;
+    // upmem_model_transfer와 같이 쓰지 않는 DPU에는 spare를 주고 집합 전체를 한 번에 민다.
     uint32_t active = 0;
     for (uint32_t physical = 0; physical < kernel->units; ++physical) {
-        if (!model_active(kernel, physical))
-            continue;
-        DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical],
-            (unsigned char *)kernel->metadata
-                + (size_t)kernel->mapping[physical] * kernel->metadata_bytes));
-        ++active;
+        if (model_active(kernel, physical)) {
+            DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical],
+                (unsigned char *)kernel->metadata
+                    + (size_t)kernel->mapping[physical] * kernel->metadata_bytes));
+            ++active;
+        } else {
+            DPU_ASSERT(dpu_prepare_xfer(kernel->dpus[physical], kernel->spare));
+        }
     }
-    if (active == kernel->units) {
-        DPU_ASSERT(dpu_push_xfer(kernel->set, DPU_XFER_TO_DPU, symbol, 0,
-                                kernel->metadata_bytes, DPU_XFER_DEFAULT));
-    } else {
-        for (uint32_t physical = 0; physical < kernel->units; ++physical)
-            if (model_active(kernel, physical))
-                DPU_ASSERT(dpu_push_xfer(kernel->dpus[physical], DPU_XFER_TO_DPU,
-                    symbol, 0, kernel->metadata_bytes, DPU_XFER_DEFAULT));
-    }
+    DPU_ASSERT(dpu_push_xfer(kernel->set, DPU_XFER_TO_DPU, symbol, 0,
+                            kernel->metadata_bytes, DPU_XFER_DEFAULT));
     kernel->stats.metadata_bytes += (uint64_t)active * kernel->metadata_bytes;
 }
 
@@ -215,6 +213,7 @@ void upmem_model_close(struct upmem_model_kernel *kernel) {
     free(kernel->pools);
     free(kernel->pool_bytes);
     free(kernel->metadata);
+    free(kernel->spare);
     free(kernel->kv_jobs);
     free(kernel->mapping);
     free(kernel->active);

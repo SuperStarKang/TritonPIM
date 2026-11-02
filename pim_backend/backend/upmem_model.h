@@ -34,6 +34,8 @@ struct upmem_model_kernel {
     uint32_t pool_count;
     void *metadata;
     uint32_t metadata_bytes;
+    // 이 stage가 쓰지 않는 DPU의 전송 버퍼 (operand와 metadata 중 가장 큰 크기, 0으로 시작)
+    void *spare;
     void **arguments;
     uint32_t argument_count;
     // [batch_size * logical_units], KV_PACK에서 pack할 job

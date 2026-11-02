@@ -439,7 +439,10 @@ class UPMEMModelRuntime:
                     self._check_kv_layout(pending, cache)
                     pending.kv_checked = True
                 slot_bytes = self._kv_bytes(pending, start, stop)
-                self.kv_image[:, base + slot_bytes] = self._kv_images(pending, cache, slot_bytes)[pending.kv_jobs]
+                images = self._kv_images(pending, cache, slot_bytes)
+                # job이 없는 DPU(mapping = UINT32_MAX)는 이 stage의 cache를 읽지 않으므로 그 행은 그대로 둔다
+                units = torch.nonzero(pending.kv_jobs < len(images)).flatten()
+                self.kv_image[units[:, None], base + slot_bytes] = images[pending.kv_jobs[units]]
         self.kv_pending.clear()
         self.library.upmem_model_kv_push_region(stage.handle, MRAM_BASE + memory.kv_base,
                                                 self.kv_image.data_ptr(), memory.kv_bytes)
