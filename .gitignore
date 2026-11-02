@@ -10,3 +10,5 @@ build/*
 *.csv
 *.xlsx
 *.dot
+
+examples/
