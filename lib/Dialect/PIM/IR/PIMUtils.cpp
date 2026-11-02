@@ -51,16 +51,6 @@ SmallVector<int64_t, 3> mlir::pim::groupShape(Operation *op) {
   return shape;
 }
 
-SmallVector<int64_t, 3> mlir::pim::executionTileShape(Operation *op) {
-  SmallVector<int64_t, 3> shape = groupShape(op);
-  auto tile = lookupPlanAttr<ExecutionTileAttr>(op, "pim.execution_tile");
-  if (shape.size() != 3 || !tile)
-    return {};
-  for (unsigned i = 0; i < 3; ++i)
-    shape[i] *= tile.getGroups().asArrayRef()[i];
-  return shape;
-}
-
 std::optional<int64_t>
 mlir::pim::unitCapacityLimitBytes(TargetProfileAttr profile) {
   if (!profile)

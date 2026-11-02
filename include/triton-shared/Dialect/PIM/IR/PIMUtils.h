@@ -23,7 +23,6 @@ TargetProfileAttr targetProfile(Operation *op);
 // 저장하지 않는다.
 SmallVector<int64_t, 3> blockShape(Operation *op);
 SmallVector<int64_t, 3> groupShape(Operation *op);
-SmallVector<int64_t, 3> executionTileShape(Operation *op);
 
 // homogeneous bank topology의 device 전체 capacity limit. profile이 없거나
 // 곱이 int64 범위를 넘으면 nullopt다.

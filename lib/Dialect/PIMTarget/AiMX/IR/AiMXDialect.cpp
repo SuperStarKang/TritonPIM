@@ -131,25 +131,10 @@ static LogicalResult verifyPitched(Operation *op, size_t origin, size_t sizes,
   return success();
 }
 
-// Optional periodic physical padding; an identity mapping is also valid.
-static LogicalResult verifyGroup(Operation *op, DenseI64ArrayAttr g,
-                                 StringRef name) {
-  if (!g)
-    return success();
-  ArrayRef<int64_t> v = g.asArrayRef();
-  if (v.size() != 2 || v[0] <= 0 || v[0] > v[1])
-    return op->emitOpError(name)
-           << " must be [useful, phys] with 0 < useful <= phys";
-  return success();
-}
-
-static LogicalResult verifyGroupLayout(Operation *op, DenseI64ArrayAttr layout,
-                                       DenseI64ArrayAttr rows, DenseI64ArrayAttr cols) {
+static LogicalResult verifyGroupLayout(Operation *op, DenseI64ArrayAttr layout) {
   if (!layout) return success();
   auto shape = layout.asArrayRef();
   int64_t elements;
-  if (rows || cols)
-    return op->emitOpError("group_layout cannot be combined with periodic group padding");
   if (shape.size() != 6 || shape[0] <= 0 || shape[1] <= 0 ||
       shape[2] < shape[0] || shape[3] < shape[1] ||
       !checkedProduct({shape[2], shape[3], shape[4], shape[5]}, elements) ||
@@ -168,9 +153,7 @@ LogicalResult StageOp::verify() {
   if (getPadTo().size() != kPitchedRank)
     return emitOpError("pad_to describes the 2-D PIM layout and must have rank ")
            << kPitchedRank;
-  if (failed(verifyGroup(*this, getGroupRowsAttr(), "group_rows")) ||
-      failed(verifyGroup(*this, getGroupColsAttr(), "group_cols")) ||
-      failed(verifyGroupLayout(*this, getGroupLayoutAttr(), getGroupRowsAttr(), getGroupColsAttr())))
+  if (failed(verifyGroupLayout(*this, getGroupLayoutAttr())))
     return failure();
   if (auto shared = getSharedOverAttr()) {
     auto foreach = dyn_cast<ForeachDeviceOp>((*this)->getParentOp());
@@ -187,10 +170,7 @@ LogicalResult UnstageOp::verify() {
   if (failed(verifyPitched(*this, getOrigin().size(), getSizes().size(),
                            getStrides().size(), getElementType())))
     return failure();
-  if (failed(verifyGroup(*this, getGroupRowsAttr(), "group_rows")) ||
-      failed(verifyGroupLayout(*this, getGroupLayoutAttr(), getGroupRowsAttr(), getGroupColsAttr())))
-    return failure();
-  return verifyGroup(*this, getGroupColsAttr(), "group_cols");
+  return verifyGroupLayout(*this, getGroupLayoutAttr());
 }
 
 LogicalResult DescriptorProgramOp::verify() {

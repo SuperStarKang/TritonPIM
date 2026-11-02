@@ -171,8 +171,8 @@ Common loop 제거.
 
 `group_layout = [useful_rows, useful_cols, physical_rows, physical_cols, row_groups,
 col_groups]`은 **물리 순서**다. Group panel은 group grid에서 row-major로 이어진다.
-`transpose`가 붙으면 host 행이 물리 열, host 열이 물리 행이다. dialect에는 주기 배치
-`group_rows`/`group_cols`도 있고 stub이 처리하지만, 현재 lowering은 `group_layout`만 낸다.
+`transpose`가 붙으면 host 행이 물리 열, host 열이 물리 행이다. `aimx.unstage`에는 언제나
+`group_layout`이 있고, `aimx.stage`는 scalar 상수를 채울 때만 `group_layout` 없이 쓴다.
 
 ### 4.3 descriptor program
 
@@ -218,7 +218,7 @@ scf.for (Common scheduling rounds)                ← 그대로 유지
   실행 시점에 검사하고, 상주 runtime은 모든 buffer 쌍이 겹치지 않는지 검사한다.
 - 용량: 할당마다 `ceil(bytes/8192) × 32`를 bank 사용량으로 더해 `bank_capacity_limit_bytes`를
   넘으면 오류다. 할당 하나가 `kMaxRuntimeAllocationBytes`를 넘어도 오류다. 결과는
-  `aimx.allocations`, `aimx.bank_bytes`, `aimx.descriptor_bytes` 속성에 남는다.
+  `aimx.allocations`, `aimx.descriptor_bytes` 속성에 남는다.
 - chain 크기 = descriptor group 수 × 512 B. group 수는 program이 desc를 내는 자리에서 loop
   반복 수를 곱해 센다(`ProgramBuilder::desc`, `DeviceLowering::append`).
 

@@ -125,7 +125,6 @@ public:
     SmallVector<int64_t> allocationBytes;
     body->walk([&](aimx::AllocOp allocation) { allocationBytes.push_back(allocation.getBytes()); });
     foreach->setAttr("aimx.allocations", setup.getDenseI64ArrayAttr(allocationBytes));
-    foreach->setAttr("aimx.bank_bytes", setup.getI64IntegerAttr(bankBytes));
     foreach->setAttr("aimx.descriptor_bytes", setup.getI64IntegerAttr(chainBytes));
     host.setInsertionPointAfter(construction);
     // Common 전송 계획 순서 그대로: broadcast/scatter → launch → gather.
@@ -786,7 +785,7 @@ private:
         ValueRange{c(b, placement.rows), c(b, placement.cols)}, c(b, placement.cols),
         placement.view.buffer, TypeAttr::get(b.getBF16Type()),
         placement.view.layout.transposed ? b.getUnitAttr() : UnitAttr(),
-        DenseI64ArrayAttr(), DenseI64ArrayAttr(), sharedOver, groupLayout(b, placement));
+        sharedOver, groupLayout(b, placement));
   }
   void unstage(OpBuilder &b, const Placement &placement) {
     Value accumulate = c(b, 0);
@@ -816,7 +815,7 @@ private:
         hostValues(b, place.getStrides(), 0), c(b, placement.cols), accumulate,
         TypeAttr::get(b.getBF16Type()),
         placement.view.layout.transposed ? b.getUnitAttr() : UnitAttr(),
-        DenseI64ArrayAttr(), DenseI64ArrayAttr(), groupLayout(b, placement));
+        groupLayout(b, placement));
     if (deviceReduction) unstaged->setAttr("aimx.device_reduction", b.getUnitAttr());
   }
   FailureOr<View> accessView(pim::AccessOp access) {
@@ -916,7 +915,7 @@ private:
         ValueRange{c(setup, rows), c(setup, cols)},
         ValueRange{zero, zero}, ValueRange{c(setup, layout.rows), c(setup, layout.cols)},
         c(setup, layout.cols), view.buffer, TypeAttr::get(setup.getBF16Type()), UnitAttr(),
-        DenseI64ArrayAttr(), DenseI64ArrayAttr(), ArrayAttr(), DenseI64ArrayAttr());
+        ArrayAttr(), DenseI64ArrayAttr());
     return success();
   }
   FailureOr<View> valueView(Value value) {

@@ -195,13 +195,7 @@ def AiMX_AllocOp : AiMX_Op<"alloc"> {
 // pad_to 는 결과의 행/열 수다. sizes 보다 크면 남는 자리를 0 으로 채운다 — 그 0 이
 // 누산에 그대로 더해지므로 padding 은 성능 최적화가 아니라 정확성 요구사항이다.
 //
-// group_rows / group_cols 는 block group 의 주기 배치다 (`[useful, phys]`,
-// useful < phys). 논리 index i 가 물리 칸 `(i/useful)*phys + i%useful` 로 가고,
-// 각 phys 구간의 나머지 `phys - useful` 칸은 0 이다 — Triton block 이 하드웨어
-// 단위를 딱 채우지 못할 때 그 어긋남이 이 0 이 된다 (#aimx.tile_group). padding 이
-// 없는 축은 attr 를 아예 싣지 않는다. sizes 와 origin 은 논리(유효) 단위이고
-// pad_to 와 pitch 는 물리 단위다.
-// group_layout selects contiguous groups instead of periodic row padding:
+// group_layout selects contiguous groups:
 // [useful_rows, useful_cols, physical_rows, physical_cols, row_groups, col_groups].
 // Groups are row-major in the group grid; each group is a pitched 2-D panel.
 // pad_to/pitch describe the allocation envelope, not a descriptor's panel pitch.
@@ -216,14 +210,11 @@ def AiMX_StageOp : AiMX_Op<"stage", [AttrSizedOperandSegments]> {
                        Variadic<Index>:$strides, Variadic<Index>:$pad_to,
                        Index:$pitch, AiMX_BufferType:$dst,
                        TypeAttr:$element_type, UnitAttr:$transpose,
-                       OptionalAttr<DenseI64ArrayAttr>:$group_rows,
-                       OptionalAttr<DenseI64ArrayAttr>:$group_cols,
                        OptionalAttr<StrArrayAttr>:$shared_over,
                        OptionalAttr<DenseI64ArrayAttr>:$group_layout);
   let assemblyFormat = [{
     $src `origin` `[` $origin `]` `sizes` `[` $sizes `]`
     `strides` `[` $strides `]` `pad_to` `[` $pad_to `]` `pitch` $pitch
-    (`group_rows` $group_rows^)? (`group_cols` $group_cols^)?
     (`transpose` $transpose^)? `into` $dst
     attr-dict `:` type($src) `->` type($dst)
   }];
@@ -246,9 +237,7 @@ def AiMX_StageOp : AiMX_Op<"stage", [AttrSizedOperandSegments]> {
 // reduction 은 vACC 안에서 끝난다 — vACC 는 출력 block 하나 깊이라 invoke 를 건너 살아남지
 // 못하므로, k 를 나누는 순간 부분합은 반드시 PIM 밖으로 나온다.
 //
-// group_rows / group_cols 는 aimx.stage 와 같은 block group 주기 배치다. C 의
-// padding 자리는 계산 결과 자체가 0 이고(0 인 A 행·0 인 B 열의 곱) 여기서 읽지
-// 않는다 — 행은 m group, 열은 n group 의 어긋남이다.
+// group_layout 은 aimx.stage 와 같은 contiguous group 배치이고 unstage 에는 언제나 있다.
 def AiMX_UnstageOp : AiMX_Op<"unstage", [AttrSizedOperandSegments]> {
   let summary = "Scatter a pitched PIM DRAM array back into a strided host region";
   let arguments = (ins AiMX_BufferType:$src,
@@ -257,13 +246,10 @@ def AiMX_UnstageOp : AiMX_Op<"unstage", [AttrSizedOperandSegments]> {
                        Variadic<Index>:$strides, Index:$pitch,
                        Index:$accumulate,
                        TypeAttr:$element_type, UnitAttr:$transpose,
-                       OptionalAttr<DenseI64ArrayAttr>:$group_rows,
-                       OptionalAttr<DenseI64ArrayAttr>:$group_cols,
-                       OptionalAttr<DenseI64ArrayAttr>:$group_layout);
+                       DenseI64ArrayAttr:$group_layout);
   let assemblyFormat = [{
     $src `into` $dst `origin` `[` $origin `]` `sizes` `[` $sizes `]`
     `strides` `[` $strides `]` `pitch` $pitch `accumulate` $accumulate
-    (`group_rows` $group_rows^)? (`group_cols` $group_cols^)?
     (`transpose` $transpose^)?
     attr-dict `:` type($src) `,` type($dst)
   }];

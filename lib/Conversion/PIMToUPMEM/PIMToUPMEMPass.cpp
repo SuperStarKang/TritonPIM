@@ -232,8 +232,7 @@ struct ConvertPIMToUPMEMPass
     }
 
     SmallVector<Axis> axes;
-    if (failed(collectAxes(device, axes)))
-      return signalPassFailure();
+    collectAxes(device, axes);
     scf::ForOp sourceKAxis;
     device.walk([&](scf::ForOp loop) {
       if (auto axis = loop->getAttrOfType<pim::AxisAttr>("pim.axis"))
@@ -376,15 +375,7 @@ struct ConvertPIMToUPMEMPass
             "combiner");
         return WalkResult::interrupt();
       }
-      StringAttr kind = combine->getAttrOfType<StringAttr>("kind");
-      StringAttr &known = combineOf[access.getId()];
-      if (known && known != kind) {
-        combine->emitError(
-            "convert-pim-to-upmem: combines for one access disagree on "
-            "their kind");
-        return WalkResult::interrupt();
-      }
-      known = kind;
+      combineOf[access.getId()] = combine->getAttrOfType<StringAttr>("kind");
       return WalkResult::advance();
     });
     if (combineResult.wasInterrupted())
@@ -709,7 +700,7 @@ struct ConvertPIMToUPMEMPass
   // 실제로 존재하는 m/n output loop와, 그 loop가 device 몫으로 좁혀지며 생긴
   // 상한 및 전역 좌표 복원 op을 canonical 순서로 모은다. K는 별도 pim.axis가
   // 아니라 pim.temporal_reduction loop이므로 위에서 독립적으로 처리한다.
-  LogicalResult collectAxes(pim::PartitionOp device, SmallVectorImpl<Axis> &axes) {
+  void collectAxes(pim::PartitionOp device, SmallVectorImpl<Axis> &axes) {
     StringRef canonical[] = {"m", "n"};
     for (StringRef axisName : canonical) {
       auto name = StringAttr::get(&getContext(), axisName);
@@ -723,7 +714,6 @@ struct ConvertPIMToUPMEMPass
         continue;
       axes.push_back({name, loop, loop.getUpperBound(), deviceOrigin(loop)});
     }
-    return success();
   }
 
   // Common fixed slot의 정확한 byte 수를 UPMEM __mram_noinit 배열 타입으로 옮긴다.
