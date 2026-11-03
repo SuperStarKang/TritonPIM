@@ -184,7 +184,7 @@ class UPMEMDevice:
         kernel.kv_jobs = None if kernel.kv is None else torch.tensor(list(kernel.physical_mapping), dtype=torch.long)
         kernel.kv_checked = False
 
-    def load_state(self, phase):
+    def enter_phase(self, phase):
         """UPMEM keeps no state in MRAM; run() loads each kernel's program."""
 
     def pack(self, key, start, stop):
@@ -366,16 +366,13 @@ class UPMEMDevice:
         loaded = time.perf_counter_ns()
         self._invoke(kernel, matrices, output)
         end = time.perf_counter_ns()
+        # 이번 실행의 host pool(입력 배치, 출력 회수)을 놓는다. 다음 실행이 다시 잡는다.
+        self.library.upmem_model_pools_release(kernel.handle)
         load_ms = (loaded - acquired) / 1e6
         invoke_ms = (end - loaded + acquired - start) / 1e6
         self.totals["program_load_ms"] += load_ms
         self.totals["invoke_ms"] += invoke_ms
         return {"program_load_ms": load_ms, "invoke_ms": invoke_ms}
-
-    def exit_layer(self, plan):
-        """다음 group이 같은 weight 영역을 덮어쓴다. 이번 요청에서 다시 돌지 않는 layer의 host pool을 놓는다."""
-        for kernel in plan.kernels:
-            self.library.upmem_model_pools_release(kernel.handle)
 
     def _native(self):
         totals = dict(self.closed)

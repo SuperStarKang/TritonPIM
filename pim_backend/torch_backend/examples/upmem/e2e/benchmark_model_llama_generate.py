@@ -82,7 +82,7 @@ def step_breakdown(step_ms, layers_ms, totals, partitions):
         "host_layout_ms": sum(native[name] for name in HOST_LAYOUT_STAGES),
         "invoke_outside_native_ms": totals["invoke_ms"] - sum(native.values()),
     }
-    # partition 사이 FX 처리, PIMKernel의 입력 contiguous·출력 할당, exit_layer
+    # partition 사이 FX 처리, PIMKernel의 입력 contiguous·출력 할당
     breakdown["other_ms"] = step_ms - sum(breakdown.values())
     return breakdown
 

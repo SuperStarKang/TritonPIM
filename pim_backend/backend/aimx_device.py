@@ -20,8 +20,8 @@ Kernels of the layers that share a slot in one phase share the context of the sl
 first layer, so its buffers and descriptor chain are built once. A kernel that reads
 the key/value cache has its own context in every layer: its chain holds that layer's
 cache address. Descriptor chains hold physical addresses and live in the phase area,
-which the phases overlay, so entering a phase builds and uploads its chains
-(load_state).
+which the phases overlay, so entering a phase builds its chains in the region host
+shadows (enter_phase) and the session sends them through their host column.
 
 A kernel that reads the key/value cache runs every instance in one round, instance i
 alone on FPGA base + i, so its cache window stays at one address. Its cache operand
@@ -159,6 +159,8 @@ class AiMXDevice:
         kernel.slot_layouts = tuple(layouts[slot * 7:slot * 7 + 7] for slot in range(slots))
         # cache operand를 담는 slot. layer의 KEY/VALUE 영역에 놓인다.
         kernel.kv_slot = None if kernel.kv is None else [kind for kind, _ in kernel.operands].index(kernel.kv[1])
+        # slot마다 state 종류: 1 host에 배치하는 descriptor chain, 2 장치에만 있는 PMM
+        kernel.state_kinds = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_kernel_operand_state"))
 
     def place(self, kernel):
         """AiMX binds addresses at open, when the regions exist."""
@@ -225,17 +227,28 @@ class AiMXDevice:
         self.breakdown.setdefault(f"run:{kernel.name}", {
             "calls": 0, "jobs": jobs, "wall_ms": 0.0, **dict.fromkeys(kernel.timing_names, 0.0)})
 
-    def load_state(self, phase):
-        """Build and upload the descriptor chains of the phase's contexts (no PIM operation runs)."""
+    def enter_phase(self, phase):
+        """Build the descriptor chains of the phase's contexts in the region host shadows and fill
+        the host column of their entries; the session sends them (no PIM operation runs)."""
+        import torch
+
         start = time.perf_counter_ns()
+        hosts = self.session.memory.hosts
         for kernel in self.phase_kernels.get(phase, ()):
             with kernel.library_lock:
                 self._call(kernel, None, None, upload=3)
+            # operand 표 state 1: stub이 host에 배치하는 chain. 2(PMM)는 장치에만 있다.
+            for entry, state in zip(kernel.entries, kernel.state_kinds):
+                if state == 1:
+                    column = torch.zeros(self.num_units, dtype=torch.int64)
+                    for fpga in kernel.fpgas:
+                        column[fpga - self.base_fpga] = self._address(entry, fpga, "host")
+                    hosts[entry] = column
         self.totals["chain_build_ms"] += (time.perf_counter_ns() - start) / 1e6
 
     def _call(self, kernel, matrices, output, upload):
         """One stub call; upload 0 runs the kernel, 2 packs its weights into kernel.pack_hosts,
-        3 builds and uploads its descriptor chains. A chain call reads no tensor, so it
+        3 builds its descriptor chains in the region host shadows. A chain call reads no tensor, so it
         passes no matrices and the kernel keeps its previous pointers."""
         arguments = len(kernel.scalar_arguments)
         if matrices is not None:
@@ -410,9 +423,6 @@ class AiMXDevice:
         self.totals["run_wall_ms"] += wall_ms
         self.totals["invocations"] += 1
         return {"invoke_ms": wall_ms}
-
-    def exit_layer(self, plan):
-        """Slots stay allocated; the next group overwrites only the weights."""
 
     def free(self):
         for kernel in self.kernels:

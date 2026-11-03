@@ -62,7 +62,9 @@ class Device(Protocol):
                                    (kernel_operands reads the Kernel ABI operand table)
       place(kernel)                compile: what the target fixes from kernel.entries before open
       bind(plan, kernel)           open: the kernel's native handle at its table addresses
-      load_state(phase)            entering a phase: the state its kernels keep on the device
+      enter_phase(phase)           entering a phase: what the target does before the phase runs
+                                   (UPMEM loads the phase program, AiMX builds its descriptor
+                                   chains on the host and fills their host column)
       pack(key, start, stop)       lay the weights of layer group key in the table range
                                    [start, stop) out on the host and fill their host column;
                                    touches no device (it may run while kernels compute)
@@ -72,7 +74,6 @@ class Device(Protocol):
                                    kernel's cache entry, whose host column is set; returns
                                    [(entry, first, last)], the byte spans written in the entry
       run(kernel, ...)             one kernel call; returns its times in ms
-      exit_layer(plan)             after the layer's last kernel of a request step
       free()                       release the bound kernels, keep the units
       stats(native)                counters; native=False reads Python counters only
     """
@@ -86,12 +87,11 @@ class Device(Protocol):
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs): ...
     def place(self, kernel): ...
     def bind(self, plan, kernel): ...
-    def load_state(self, phase): ...
+    def enter_phase(self, phase): ...
     def pack(self, key, start, stop): ...
     def drop(self, packed): ...
     def write_kv(self, kernel, cache, start, stop) -> list: ...
     def run(self, kernel, matrices, output) -> dict: ...
-    def exit_layer(self, plan): ...
     def free(self): ...
     def stats(self, native=True) -> dict: ...
 
@@ -363,7 +363,7 @@ class PIMSession:
         # release한 모델까지 합친 통계. kv_push_ms는 대기 위치를 반영하고 보낸 시간이다.
         # weight_bytes와 kv_bytes는 pim_device_push가 보낸 bytes(unit 합), weight_pushes는 group 업로드
         # 수, resource_opens/closes는 장치를 열고 닫은 수다.
-        self.totals = {"kv_push_ms": 0.0, "weight_bytes": 0, "kv_bytes": 0, "weight_pushes": 0,
+        self.totals = {"kv_push_ms": 0.0, "weight_bytes": 0, "kv_bytes": 0, "state_bytes": 0, "weight_pushes": 0,
                        "resource_opens": 0, "resource_closes": 0, **dict.fromkeys(GROUP_LOAD_STATS, 0)}
         self.kv_table = {}
 
@@ -589,8 +589,12 @@ class PIMSession:
         return getattr(region, field) + entry.offset - region.start
 
     def _load_phase(self, phase):
-        # phase 영역은 offset 0부터 겹쳐 쓰므로, phase가 바뀌면 그 phase의 state를 다시 올린다.
-        self.device.load_state(phase)
+        # phase 영역은 offset 0부터 겹쳐 쓰므로, phase가 바뀌면 target이 그 phase를 준비하고
+        # host 열을 가진 그 phase의 state 항목(AiMX descriptor chain)을 보낸다.
+        self.device.enter_phase(phase)
+        self.totals["state_bytes"] += self._push(sorted(
+            ((entry, 0, entry.bytes) for entry in self.memory.hosts
+             if entry.kind == STATE and entry.phase == phase), key=lambda row: row[0].offset))
         self.loaded_phase = phase
 
     def run_model(self, phase, *inputs, after_layer=None):
@@ -606,7 +610,6 @@ class PIMSession:
         for plan in self.plans[phase]:
             self.enter_layer(plan)
             outputs = plan.run_model(*inputs)
-            self.device.exit_layer(plan)
             if after_layer is not None:
                 after_layer(plan.index, outputs)
             inputs = outputs if isinstance(outputs, tuple) else (outputs,)

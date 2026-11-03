@@ -190,11 +190,10 @@ target의 native runtime은 Device ABI([pim_device.h](../pim_backend/backend/pim
 | `link(kernel, bundle, entry, launcher, arguments, physical_inputs)` | kernel compile | 생성 코드 적재, `kernel.operands = runtime.kernel_operands(kernel, library)` |
 | `place(kernel)` | compile time | `kernel.entries`로 open 전에 정할 것 (UPMEM: program link) |
 | `bind(plan, kernel)` | session 진입 | table 주소에 kernel handle/context 생성 |
-| `load_state(phase)` | phase 진입 | phase의 kernel이 장치에 두는 state (AiMX descriptor chain) |
+| `enter_phase(phase)` | phase 진입 (open 때는 첫 phase) | phase 실행 준비. state 1 operand가 있으면 host에 만들고 그 항목의 host 열을 채운다(AiMX chain). 전송은 Session이 한다. UPMEM은 phase program 적재 |
 | `pack(key, start, stop)`, `drop(packed)` | layer group 진입 | table 범위 안 group weight의 host 배치와 host 열 채우기, 해제 |
 | `write_kv(kernel, cache, start, stop)` | cache kernel 실행 직전 | 대기 위치를 cache의 host 사본에 쓰고 (cache 항목, first, last) 구간 반환 |
-| `run(kernel, matrices, output)` | 실행 | kernel 호출 하나, 시간(ms) dict 반환 |
-| `exit_layer(plan)` | layer 끝 | layer 뒤 해제 (UPMEM host pool) |
+| `run(kernel, matrices, output)` | 실행 | kernel 호출 하나, 시간(ms) dict 반환. 실행에 필요한 host 자원은 이 안에서 잡고 놓는다 |
 | `free()` | release / close | bind한 kernel 해제, unit 유지 |
 | `stats(native)` | 언제든 | device 통계. `native=False`는 Python 계수만 |
 

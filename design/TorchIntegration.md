@@ -260,7 +260,7 @@ Session은 operand bytes를 device의 `alignment`로 올려 table에 넣고, tab
 
 | | AiMX | UPMEM |
 |---|---|---|
-| state | slot마다 descriptor chain, PMM (phase 진입 때 올림) | 0 (program은 IRAM) |
+| state | slot마다 descriptor chain(state 1, phase 진입 때 Session이 보냄), PMM(state 2, 장치만 씀) | 0 (program은 IRAM) |
 | `alignment` | 256 KiB (`OPERAND_ALIGNMENT`) | 8 B (binding 크기 그대로) |
 | `region_limit` | `1023 × 2 MiB` | MRAM 용량 |
 | region 주소 (`pim_device_region_create`) | FPGA마다 `pim_malloc` + host shadow | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`_build_program`) |
@@ -300,9 +300,12 @@ open (PIMSession.__enter__, _bind)
     UPMEM: native handle (upmem_model_create)
     AiMX : (phase, slot) 첫 layer의 kernel마다 job별 context (aimx_model_create)
            같은 phase·slot의 다른 layer kernel은 context를 공유. 종류·bytes, offset, job 수가 다르면 예외
-  첫 phase의 state (device.load_state; AiMX descriptor chain, upload=3, chain_build_ms)
+  첫 phase 진입 (_load_phase)
+    device.enter_phase(phase)
+      AiMX : descriptor chain을 region host shadow에 만듦 (upload=3, 장치 접근 없음), state 항목 host 열 채움
+    state 항목 _push (state_bytes)
 
-run_model(phase) — phase가 바뀌면 device.load_state(phase), 그 뒤 layer마다
+run_model(phase) — phase가 바뀌면 _load_phase(phase), 그 뒤 layer마다
   enter_layer: GroupLoader.enter((phase, group(l)))
     pack (Session._pack_group → device.pack): weight 항목을 host에 배치하고 memory table host 열을 채움
       UPMEM: kernel pool에 배치(PACK, DPU 접근 없음), host 열 = DPU마다 pool block (같은 tile은 공유)
@@ -490,9 +493,9 @@ Device는 target 고유 동작만 구현한다([AddingTarget.md](AddingTarget.md
 |---|---|---|---|
 | `compile(phases, ...)` | compile | LayerPlan, table, region 분할 | `link`, `alignment`, `place`, `region_limit` |
 | `compile_invocation(kernel, inputs)` | compile | kernel의 native artifact 연결 (lowering 경로) | `link` |
-| `__enter__` | runtime | 장치 확보, region, kernel bind, 첫 phase state | `library`(Device ABI), `first_unit`, `bind`, `load_state` |
+| `__enter__` | runtime | 장치 확보, region, kernel bind, 첫 phase 진입 | `library`(Device ABI), `first_unit`, `bind`, `enter_phase` |
 | `prepare(phases)` | runtime | 열린 session에서 compile + bind (측정) | 위 둘 |
-| `run_model(phase, ...)` / `enter_layer(plan)` | runtime | phase state, group이 바뀔 때만 업로드, 실행 | `load_state`, `pack`/`drop`, `library`(push), `exit_layer` |
+| `run_model(phase, ...)` / `enter_layer(plan)` | runtime | phase 진입, group이 바뀔 때만 업로드, 실행 | `enter_phase`, `pack`/`drop`, `library`(push) |
 | `run_kernel(kernel, ...)` | runtime | cache 대기열 반영, kernel 호출, `kernel_times` | `write_kv`, `library`(push), `run` |
 | `write_kv(layer, kind, cache, start, stop)` | runtime | 위치 검사, 대기열 | – |
 | `requirements(plans)`, `memory_table()` | 언제든 | operand별 bytes, table 행과 장치 주소 | `alignment` |

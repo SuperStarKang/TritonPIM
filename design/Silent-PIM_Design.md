@@ -481,17 +481,17 @@ group 업로드, phase state, cache 대기열)는 `PIMSession`이 맡는다([Mod
 | 호출 종류 (`upload`) | 0 실행 (activation·상수 stage, invoke, unstage), 1 weight를 device에 stage, 2 pack (weight를 job의 host image에만 조립, device 접근 없음), 3 chain build·업로드만. Python은 0, 2, 3을 쓴다 |
 | 표 | Kernel ABI operand 표 `pim_kernel_operand_count`와 slot마다 `pim_kernel_operand_bytes/argument/output/state`(`runtime.kernel_operands`가 읽음), AiMX만의 `pim_kernel_operand_layout`(`group_layout` 6칸 + transpose), stub 호출 인자 `pim_model_argument_count/device_count` |
 
-### 8.2 주소와 context (`AiMXDevice.region` / `bind` / `load_state`)
+### 8.2 주소와 context (`AiMXDevice.region` / `bind` / `enter_phase`)
 
 | 항목 | 내용 |
 | --- | --- |
-| phase | 여러 phase가 offset 0부터 영역을 겹쳐 쓴다. phase에 들어갈 때 그 phase의 chain을 만들어 올린다(`load_state`) |
+| phase | 여러 phase가 offset 0부터 영역을 겹쳐 쓴다. phase에 들어갈 때 그 phase의 chain을 만들어 올린다(`enter_phase` + Session `_push`) |
 | memory table | slot들의 weight → slot들의 state(chain, PMM) → layer별 cache kernel state → activation scratch. key/value cache는 그 위 `[kv_base, capacity)` |
 | region | `PIMSession._chunks`가 table을 조각 경계에서 잘라 region 하나 ≤ 1023 × 2 MiB(`region_limit` = `MAX_REGION_BYTES`). `region`이 FPGA마다 `pim_malloc` 하나 + 같은 크기의 host shadow를 잡는다. cache 항목은 별도 region에 묶는다 |
 | 정렬 | `alignment` = 256 KiB(`OPERAND_ALIGNMENT`). Session이 operand 크기를 이 배수로 올려 모든 offset을 정렬한다 |
 | context | `aimx_model_create`가 slot마다 buffer를 table 주소(va), 용량, host shadow 위치에 놓는다 |
 | slot 공유 | 한 phase에서 slot을 공유하는 layer들은 그 slot 첫 layer의 context·descriptor chain을 함께 쓴다. `bind`는 operand 종류·bytes, offset, job 수가 같아야 한다. cache kernel은 layer마다 자기 context를 만든다 |
-| chain | 물리 주소를 담으므로 slot마다 하나. phase에 들어갈 때(`load_state`, open 때는 첫 phase) 그 phase의 context 주인 kernel마다 `upload=3`으로 만들어 올린다(`chain_build_ms`) |
+| chain | 물리 주소를 담으므로 slot마다 하나. phase에 들어갈 때(`enter_phase`, open 때는 첫 phase) 그 phase의 context 주인 kernel마다 `upload=3`으로 region host shadow에 만들고(`chain_build_ms`), operand 표 state가 1인 항목의 host 열을 채운다. Session이 그 항목을 `pim_device_push`로 보낸다(`state_bytes`). PMM(state 2)은 장치만 쓴다 |
 
 resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`select_layer_config`).
 여러 round가 같은 buffer에 다른 weight tile을 올리면 상주가 성립하지 않기 때문이다.

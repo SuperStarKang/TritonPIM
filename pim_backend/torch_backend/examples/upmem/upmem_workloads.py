@@ -197,7 +197,7 @@ def run_request(session, model, tokenizer, prompt, seq, timer):
         "host_layout_ms": sum(native[name] for name in HOST_LAYOUT_STAGES),
         "invoke_outside_native_ms": transfers["invoke_ms"] - sum(native.values()),
     }
-    # Python, partition 사이 FX 처리, PIMKernel의 입력 contiguous·출력 할당, exit_layer
+    # Python, partition 사이 FX 처리, PIMKernel의 입력 contiguous·출력 할당
     breakdown["other_ms"] = ttft_ms - sum(breakdown.values())
 
     return {

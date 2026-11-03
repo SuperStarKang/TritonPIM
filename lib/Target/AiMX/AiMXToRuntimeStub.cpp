@@ -796,10 +796,12 @@ struct StubEmitter {
     mark(kBuild, depth);
     // Address patches update the retained host records. The current transfer
     // API uploads one contiguous chain; this is not sparse device-side DMA.
+    // model 의 chain(3) 호출은 host shadow 에 만들기만 한다. session 이 그 host 열로 보낸다.
+    std::string upload = model ? " && _model->upload != 3" : "";
     for (Value value : chains) {
       const Buffer &chain = buffers[value];
       e.indent(depth);
-      os() << "if (" << chain.idx << " != 0)\n";
+      os() << "if (" << chain.idx << " != 0" << upload << ")\n";
       e.indent(depth + 1);
       os() << "aimx_require(aimx_copy_to_pim((void*)" << chain.va << ", " << chain.host
            << ", sizeof(pim_isa_32_t) * (size_t)" << chain.idx
@@ -807,10 +809,13 @@ struct StubEmitter {
     }
     // 그대로 재사용하는 chain 은 올린 뒤 host record 를 다시 읽지 않으므로 page 를 돌려준다.
     // 다시 만들 때는 0 page 에 처음부터 쓴다. 주소만 고치는 chain 은 record 를 고쳐 다시 올린다.
+    // model chain(3) 호출의 record 는 session 이 보낼 때까지 남는다.
     if (persistentBody && reuse == DescriptorReuse::Unchanged) {
       for (Value value : chains) {
         const Buffer &chain = buffers[value];
         e.indent(depth);
+        if (model)
+          os() << "if (_model->upload != 3) ";
         os() << "aimx_require(madvise(" << chain.host << ", " << chain.bytes
              << "ull, MADV_DONTNEED) == 0, \"descriptor host release failed\");\n";
       }

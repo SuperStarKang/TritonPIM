@@ -67,7 +67,7 @@ PIMSession.compile(phases)                       (장치 없음)
     │
 with session:                                    pim_device_open → unit 수 확인 → _bind
     _bind                                        unit·region마다 pim_device_region_create
-                                                 → kernel마다 device.bind → 첫 phase의 state (device.load_state)
+                                                 → kernel마다 device.bind → 첫 phase 진입 (_load_phase)
     session.write_kv(...)                        대기열
     session.run_model(phase, *inputs)
     │
@@ -128,13 +128,16 @@ kernel 앞뒤에서 graph를 잘라(`split_module`) CPU partition과 PIM kernel�
 
 **내용**
 `run_model(phase, *inputs, after_layer=None)`은 그 phase의 layer를 순서대로 실행하고 tuple 출력을 다음
-layer의 positional 입력으로 넘긴다. phase가 바뀌면 먼저 그 phase의 state를 올린다(`device.load_state`).
-layer마다 `enter_layer` → `plan.run_model` → `device.exit_layer` 순서이며, `enter_layer`는 `(phase, group)`이
-바뀔 때만 그 group의 weight를 올린다. group 업로드 순서와 background pack은 `GroupLoader`가 맡는다.
+layer의 positional 입력으로 넘긴다. phase가 바뀌면 먼저 `_load_phase`가 `device.enter_phase(phase)`를 부르고,
+host 열을 가진 그 phase의 state 항목을 `_push`로 보낸다. layer마다 `enter_layer` → `plan.run_model` 순서이며,
+`enter_layer`는 `(phase, group)`이 바뀔 때만 그 group의 weight를 올린다. group 업로드 순서와 background pack은
+`GroupLoader`가 맡는다.
 
 **근거**
 - phase 영역은 offset 0부터 서로 덮어쓴다. weight는 다음 phase의 첫 group이 덮어쓰고, state(AiMX descriptor
-  chain)는 phase 진입 때 다시 만들어 올린다. UPMEM은 MRAM에 state가 없다(program은 실행 전 IRAM 적재).
+  chain)는 phase 진입 때 다시 만들어 올린다.
+  - AiMX `enter_phase`: chain을 region host shadow에 만들고(stub `upload=3`, 장치 접근 없음) 그 state 항목의 host
+    열을 채운다. 전송은 Session이 다른 항목과 같은 `_push`로 한다(`state_bytes`).
 - `group_order(memory)`: 한 요청이 들어가는 `(phase, group)` 순서.
 - `GroupLoader.enter`: 이미 올라간 key면 아무것도 하지 않는다. 아니면 pack 결과(background 결과 또는 즉시
   pack) → push → host 사본 해제 → 다음 key의 pack을 thread로 시작한다. callback은 Session의
@@ -154,7 +157,7 @@ layer마다 `enter_layer` → `plan.run_model` → `device.exit_layer` 순서이
 order = [(prefill, 0), (prefill, 1), ..., (decode, 0), ...]
 
 run_model(phase)
-  phase != loaded_phase    → device.load_state(phase)
+  phase != loaded_phase    → _load_phase: device.enter_phase(phase) → state 항목 _push
   layer마다 enter(key)
     key == loaded          → 업로드 없음
     else                   → pack(대개 background에서 끝남) → push → release
@@ -168,7 +171,7 @@ run_model(phase)
 | groups > 1 | phase를 실행할 때마다 모든 group 재업로드 |
 | 여러 phase | phase가 바뀔 때 그 phase의 state, 다음 phase의 첫 group이 앞 phase 영역을 덮어씀 |
 
-`exit_layer`: AiMX는 아무것도 해제하지 않는다. UPMEM은 그 layer kernel의 host pool을 놓는다.
+UPMEM kernel의 host pool(입력 배치, 출력 회수)은 `run`이 잡고 실행 직후 놓는다.
 `weight_pushes`는 weight 항목이 있는 group 업로드 수다.
 
 ## 메모리 table과 region
@@ -197,7 +200,7 @@ offset 0                                              kv_base                cap
 | target | alignment | region_limit | state | region |
 |---|---|---|---|---|
 | UPMEM | 8 B | MRAM 용량 | 0 (program은 IRAM) | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`place`) |
-| AiMX | 256 KiB | 1023 × 2 MiB | descriptor chain, PMM | FPGA마다 `pim_malloc`, host shadow 포함 |
+| AiMX | 256 KiB | 1023 × 2 MiB | descriptor chain(state 1), PMM(state 2) | FPGA마다 `pim_malloc`, host shadow 포함 |
 
 ## 전송: memory table의 host 열과 Device ABI
 
@@ -211,6 +214,7 @@ unit마다 `hosts[unit] + start`에서 읽어 보낸다.
 **근거**
 - host 열을 채우는 곳:
   - weight: `device.pack`이 채우고, 전송 뒤 `_drop_piece`가 지운다(`keep_packed`면 group을 놓을 때까지 유지).
+  - state: AiMX `enter_phase`가 chain을 region host shadow에 만든 뒤 채운다(state 1인 operand만).
   - key/value cache: 첫 쓰기(UPMEM, DPU별 host 사본) 또는 bind(AiMX, region host shadow) 때 채우고 Session 동안 유지한다.
 - KV 항목은 cache 항목 `("kv", layer, KEY/VALUE)`이 host 열을 갖는다. kernel의 KEY/VALUE operand 항목은 같은 offset을 가리킨다.
 - `pim_device_push`:
@@ -306,6 +310,6 @@ with session:
 
 | 출처 | 통계 |
 |---|---|
-| Session | `kv_push_ms`, `weight_bytes`, `kv_bytes`, `weight_pushes`, `resource_opens`, `resource_closes`, `GROUP_LOAD_STATS` |
+| Session | `kv_push_ms`, `weight_bytes`, `kv_bytes`, `state_bytes`, `weight_pushes`, `resource_opens`, `resource_closes`, `GROUP_LOAD_STATS` |
 | UPMEM | `TransferStats`(`activation_bytes`, `output_bytes`, `metadata_bytes`, `launches`, `activation_hits`; native), `program_loads`, `device_compiles`, `program_load_ms`, `invoke_ms`, `kv_layout_check_ms` |
 | AiMX | `invocations`, `run_wall_ms`, `chain_build_ms`, `kv_layout_check_ms`, `concat_ms`, `background_concat_ms`, `pack_wait_ms`, `breakdown`(kernel 이름별 호출 수·wall·native 시간), `live_bytes`(native), `units` |
