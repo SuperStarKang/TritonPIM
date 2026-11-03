@@ -478,7 +478,7 @@ group 업로드, phase state, cache 대기열)는 `PIMSession`이 맡는다([Mod
 | --- | --- |
 | 인자 | `aimx_model_call *` + kernel 인자 + grid 3개. context와 FPGA 번호는 session이 넘긴다(`AIMX_BASE_FPGA`, `AIMX_KERNEL_KEY` 없음) |
 | 실행 단위 | job = batch slot × device. job마다 FPGA 하나, context 하나. instance를 `batch_size`개씩 돈다 |
-| 호출 종류 (`upload`) | 0 실행 (activation·상수 stage, invoke, unstage), 1 weight를 device에 stage, 2 pack (weight를 job의 host image에만 조립, device 접근 없음), 3 chain build·업로드만. Python은 0, 2, 3을 쓴다 |
+| 호출 종류 (`upload`) | 0 실행 (activation·상수 stage, invoke, unstage), 1 weight를 device에 stage, 2 pack (weight를 job의 host image에만 조립, device 접근 없음. `kv_lo < kv_hi`면 cache 위치 범위만), 3 chain build만 (region host shadow에, device 접근 없음). Python은 0, 2, 3을 쓴다 |
 | 표 | Kernel ABI operand 표 `pim_kernel_operand_count`와 slot마다 `pim_kernel_operand_bytes/argument/output/state`(`runtime.kernel_operands`가 읽음), AiMX만의 `pim_kernel_operand_layout`(`group_layout` 6칸 + transpose), stub 호출 인자 `pim_model_argument_count/device_count` |
 
 ### 8.2 주소와 context (`AiMXDevice.region` / `bind` / `enter_phase`)
@@ -516,9 +516,8 @@ host cache는 layer마다 `[kv_heads, positions, head_dim]`이다. cache kernel�
 | --- | --- |
 | 실행 | cache kernel은 `devices = 1`, batch round 1회여야 한다(`bind`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
 | 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 stage하지 않는다 |
-| 배치 | B 행 r, 열 c는 panel `(r // ur, c // uc)`(row-major), panel 안 `(r % ur, c % uc)`(`_kv_offsets`, `pim_model_slot_layout`) |
-| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. Session이 위치를 대기열에 넣고, 다음 cache kernel 실행 직전 `write_kv`가 region host shadow에 bf16으로 조립하고 바뀐 byte 구간 `[최소 offset, 최대 offset]`을 돌려준다. Session이 cache 항목의 host 열(bind 때 채운 FPGA별 shadow 자리)에서 그 구간을 `pim_device_push`로 보낸다 |
-| 대조 | kernel의 첫 쓰기에서 cache 전체를 stub pack(upload 2)으로 조립한 결과와 계산한 배치를 비교한다(`_check_kv_layout`) |
+| 배치 | B 행 r, 열 c는 panel `(r // ur, c // uc)`(row-major), panel 안 `(r % ur, c % uc)`. 이 배치는 stub의 group layout stage만 계산한다 |
+| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. Session이 위치를 대기열에 넣고, 다음 cache kernel 실행 직전 `write_kv`가 stub pack(`upload=2`)을 `pack_hosts`=region host shadow, `kv_lo/kv_hi`=위치 범위로 부른다. stub은 범위 안의 B 행만 bf16으로 조립하고 FPGA마다 쓴 byte 구간을 `kv_spans`에 둔다. Session이 cache 항목의 host 열(bind 때 채운 FPGA별 shadow 자리)에서 그 구간을 `pim_device_push`로 보낸다. 범위로 자를 수 없는 stage(공유, group layout 없음, 전치)는 stub이 `aimx_require`로 거부한다 |
 | 비용 | V(B 행 = 위치)는 새 위치의 행 구간만 보낸다. Kᵀ(B 열 = 위치)는 새 위치가 모든 행에 걸쳐 있어 구간이 그 panel의 거의 전체가 된다 |
 
 cache 항목의 offset은 layer마다 다르므로 cache kernel의 chain도 layer마다 다르다. 그래서 cache kernel은

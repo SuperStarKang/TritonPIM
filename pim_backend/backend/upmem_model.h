@@ -8,10 +8,10 @@ extern "C" {
 #endif
 
 // upmem_model_arguments의 upload_weights 값. PACK은 weight를 pool에 배치만 하고 보내지 않는다.
-// KV_PACK은 upmem_model_kv_select로 고른 job의 key/value cache operand만 pool에 배치한다
-// (host 배치식을 생성 pack과 대조할 때 쓴다).
+// KV_WRITE는 key/value cache operand의 위치 범위만 job마다 host 사본(upmem_model_kv_write)에 쓴다.
+// 둘 다 DPU에 접근하지 않는다.
 #define UPMEM_MODEL_PACK 2
-#define UPMEM_MODEL_KV_PACK 3
+#define UPMEM_MODEL_KV_WRITE 3
 
 struct upmem_model_kernel {
     struct dpu_set_t set;
@@ -38,8 +38,14 @@ struct upmem_model_kernel {
     void *spare;
     void **arguments;
     uint32_t argument_count;
-    // [batch_size * logical_units], KV_PACK에서 pack할 job
-    uint8_t *kv_jobs;
+    // KV_WRITE: job마다 cache operand를 쓸 host 사본의 자리 [batch_size * logical_units], job을
+    // 맡은 DPU가 없으면 NULL. 위치는 원본 행렬의 행(kv_axis 0) 또는 열(1)이고, 범위는 [kv_lo, kv_hi)다.
+    // 쓴 byte 구간(operand 안)을 kv_first, kv_last에 모은다.
+    void **kv_targets;
+    uint32_t kv_axis;
+    int64_t kv_columns;
+    int64_t kv_lo, kv_hi;
+    uint64_t kv_first, kv_last;
     struct upmem_resident_stats stats;
 };
 
@@ -52,8 +58,13 @@ struct upmem_model_kernel *upmem_model_create(
 void upmem_model_arguments(struct upmem_model_kernel *kernel, void **arguments,
                            uint32_t upload_weights);
 int upmem_model_wants(struct upmem_model_kernel *kernel, uint32_t binding, uint32_t job);
-void upmem_model_kv_select(struct upmem_model_kernel *kernel, const uint32_t *jobs, uint32_t count);
-void upmem_model_kv_gather(struct upmem_model_kernel *kernel, uint32_t binding, uint8_t *images);
+// KV_WRITE 준비: DPU마다 host 사본 copy + DPU 번호 * unit_bytes + offset을 그 DPU job의 쓸 자리로 두고
+// 위치 범위를 정한다. columns는 원본 행렬의 열 수다.
+void upmem_model_kv_write(struct upmem_model_kernel *kernel, uint8_t *copy, uint64_t unit_bytes,
+                          uint64_t offset, uint32_t axis, int64_t columns, int64_t lo, int64_t hi);
+// 생성 host 코드가 job마다 쓴 byte 구간을 더한다.
+void upmem_model_kv_span(struct upmem_model_kernel *kernel, uint64_t first, uint64_t last);
+void upmem_model_kv_written(struct upmem_model_kernel *kernel, uint64_t *first, uint64_t *last);
 void upmem_model_transfer(struct upmem_model_kernel *kernel, uint32_t binding,
                           int output);
 void upmem_model_metadata(struct upmem_model_kernel *kernel, const char *symbol);

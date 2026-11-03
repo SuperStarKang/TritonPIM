@@ -7,7 +7,6 @@ runtime.kernel_operands, and pim_kernel_operand_symbol).
 import ctypes
 import hashlib
 import json
-import re
 import struct
 import subprocess
 import tempfile
@@ -38,24 +37,6 @@ class TransferStats(ctypes.Structure):
     # upmem_resident.h upmem_resident_stats. weight와 cache 전송은 PIMSession이 센다.
     _fields_ = [(name, ctypes.c_uint64) for name in (
         "activation_bytes", "output_bytes", "metadata_bytes", "launches", "program_loads", "activation_hits")]
-
-
-def _staging_layout(target_ir, symbol):
-    """(tile, buffer shape) of the upmem.stage that fills one unit's slot of an MRAM binding.
-
-    The host code lays the slot out tile by tile (UPMEMToHost tileIndex): tiles in
-    row-major order over the buffer, elements row-major inside a tile.
-    """
-    staged = re.findall(rf"upmem\.to_mram\s+%[\w.$]+\s*,\s*(%[\w.$]+)\s*,\s*@{re.escape(symbol)}\b",
-                        target_ir)
-    if len(staged) != 1:
-        raise ValueError(f"{symbol}: expected one staged transfer, found {len(staged)}")
-    stage = re.search(rf"{re.escape(staged[0])}\s*=\s*upmem\.stage\b[^\n]*?\btile\s*\[([\d,\s]+)\]"
-                      rf"[^\n]*?->\s*memref<([\dx]+)x(?:i8|i32|f32)\b", target_ir)
-    if stage is None:
-        raise ValueError(f"{symbol}: the upmem.stage of {staged[0]} has no tile or buffer type")
-    return (tuple(int(size) for size in stage.group(1).split(",")),
-            tuple(int(size) for size in stage.group(2).split("x")))
 
 
 def _check_device_elf(data, addresses):

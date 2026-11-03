@@ -256,10 +256,14 @@ _push([(항목, start, bytes), …]) → pim_device_push(rows) → unit u: hosts
 **근거**
 - `PIMSession.write_kv`: `kernel.kv[1] == kind`인 kernel이 없으면 `ValueError`. window 폭, cache 위치 수,
   위치 범위를 검사한다.
-- AiMX `write_kv`: 위치를 region host shadow에 stub 배치(`pim_model_slot_layout`)로 쓴다. B operand가 아닌 cache는 거부한다.
-- UPMEM `write_kv`: DPU별 host 사본(`pim_device_image`, DPU마다 `kv_bytes`)에 반영한다.
+- 위치를 쓰는 것은 두 target 모두 kernel의 생성 코드다. Python은 배치식을 갖지 않고, 생성 코드에 위치 범위
+  `[start, stop)`와 쓸 host 주소를 주고 바뀐 byte 구간을 받는다.
+  - AiMX `write_kv`: stub pack 모드(`upload=2`)에 `pack_hosts`=FPGA별 region host shadow, `kv_lo/kv_hi`를 준다.
+    stub은 범위 밖 행을 건너뛰고 `kv_spans`에 구간을 모은다. 범위로 자를 수 없는 stage(공유, group layout 없음,
+    전치)는 `aimx_require`로 거부한다.
+  - UPMEM `write_kv`: 생성 host의 `UPMEM_MODEL_KV_WRITE` 모드가 job마다 DPU별 host 사본(`pim_device_image`, DPU마다
+    `kv_bytes`)의 자리에 범위 안의 위치만 쓰고(`upmem_model_kv_write`), 구간을 `upmem_model_kv_written`으로 돌려준다.
 - Session은 cache 항목마다 구간을 합쳐 offset 순서로 보낸다. 맞닿은 항목은 `pim_device_push`가 한 전송으로 묶는다.
-- 두 target 모두 kernel의 첫 쓰기에서 host 배치식을 생성 pack과 한 번 대조한다(`kv_layout_check_ms`).
 
 **예시**
 
@@ -312,4 +316,4 @@ with session:
 |---|---|
 | Session | `kv_push_ms`, `weight_bytes`, `kv_bytes`, `state_bytes`, `weight_pushes`, `resource_opens`, `resource_closes`, `GROUP_LOAD_STATS` |
 | UPMEM | `TransferStats`(`activation_bytes`, `output_bytes`, `metadata_bytes`, `launches`, `activation_hits`; native), `program_loads`, `device_compiles`, `program_load_ms`, `invoke_ms`, `kv_layout_check_ms` |
-| AiMX | `invocations`, `run_wall_ms`, `chain_build_ms`, `kv_layout_check_ms`, `concat_ms`, `background_concat_ms`, `pack_wait_ms`, `breakdown`(kernel 이름별 호출 수·wall·native 시간), `live_bytes`(native), `units` |
+| AiMX | `invocations`, `run_wall_ms`, `chain_build_ms`, `concat_ms`, `background_concat_ms`, `pack_wait_ms`, `breakdown`(kernel 이름별 호출 수·wall·native 시간), `live_bytes`(native), `units` |

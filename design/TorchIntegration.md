@@ -338,18 +338,21 @@ AiMX에서 cache kernel의 KEY/VALUE operand offset은 layer마다 다르므로 
 host cache가 원본이다. `PIMSession.write_kv(layer, kind, cache, start, stop)`는 위치 범위를 검사해 Session
 대기열에 넣는다. cache kernel이 다음에 실행되기 직전(`run_kernel`)에 Session이 모든 layer의 대기 위치를
 `device.write_kv`로 host 사본에 쓰고, cache 항목마다 바뀐 byte 구간만 그 항목의 host 열에서 읽어 보낸다
-(`_push` → `pim_device_push`). 처음 쓸 때 host 배치식을 생성 코드의 pack과 한 번 대조한다.
+(`_push` → `pim_device_push`). 위치를 배치하는 것은 생성 코드(AiMX stub pack, UPMEM model host)뿐이고, Python은
+위치 범위와 쓸 host 주소만 준다.
 
 **근거**
-- `PIMSession.write_kv`/`run_kernel`, `AiMXDevice`·`UPMEMDevice`의 `write_kv`/`_check_kv_layout`.
+- `PIMSession.write_kv`/`run_kernel`, `AiMXDevice`·`UPMEMDevice`의 `write_kv`.
+- AiMX: stub `upload=2`에 `kv_lo/kv_hi`(위치 범위), `pack_hosts`(region host shadow), `kv_spans`(쓴 구간).
+- UPMEM: `UPMEM_MODEL_KV_WRITE` 모드, `upmem_model_kv_write`(host 사본, 범위) → 생성 host → `upmem_model_kv_written`.
 - 측정(`measure_kernel`)은 cache를 쓰지 않는다. E는 cache 값과 무관하다.
 
 **예시**
 
 ```text
-공통 host KV  K[h, t, f], V[h, t, f] ── write_kv(t0, t1) ──┬── AiMX : B 패널 배치(pim_model_slot_layout), BF16
+공통 host KV  K[h, t, f], V[h, t, f] ── write_kv(t0, t1) ──┬── AiMX : stub pack(upload=2, kv_lo/kv_hi), B 패널 배치, BF16
                                                            │         region host shadow에 씀
-                                                           └── UPMEM: matvec 행렬 tile 배치(_kv_layout), INT8
+                                                           └── UPMEM: model host(KV_WRITE, 위치 범위), matvec tile 배치, INT8
                                                                      DPU별 host 사본(pim_device_image)에 씀
                        Session: cache 항목마다 바뀐 byte 구간 → host 열에서 읽어 pim_device_push
 ```
@@ -359,7 +362,7 @@ host cache가 원본이다. `PIMSession.write_kv(layer, kind, cache, start, stop
 | AiMX | GEMM의 B operand, instance마다 FPGA 하나(devices 1), batch round 1 |
 | UPMEM | slot이 execution extent `(m, k)`와 같고 `p_n = 1`, slot bytes = rows × cols (INT8) |
 
-UPMEM GEMV의 행렬은 QK에서 `K[h]`(행 = 위치), PV에서 `V[h]ᵀ`(열 = 위치)이다(`_positions_on_rows`).
+UPMEM GEMV의 행렬은 QK에서 `K[h]`(행 = 위치), PV에서 `V[h]ᵀ`(열 = 위치)이다(`kernel.kv[2]` → `kv_axis`).
 두 생성 예제는 장치에 위치 `[0, flushed)`를 두고, 그 뒤 위치(최대 `TAIL − 1` = 15개)와 새 token은 decode
 layer가 host cache에서 읽어 CPU에서 attention에 합친다. tail이 `TAIL`개가 되면 `write_kv`로 한 번에 보낸다
 (`examples/aimx/llama_decode.py`, `examples/upmem/e2e/llama_generation.py`).

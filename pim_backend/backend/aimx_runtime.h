@@ -146,6 +146,12 @@ struct aimx_model_call {
   // VA that image starts at. A weight buffer at VA v lands at host + (v - va).
   void *const *pack_hosts;          // [batch_size * devices]
   const uint64_t *pack_vas;         // [batch_size * devices]
+  // pack only, key/value cache write: when kv_lo < kv_hi the cache stage writes only source
+  // rows (cache positions) [kv_lo, kv_hi) at the pack target and leaves the other bytes as
+  // they are (no zero padding). Each job's written byte span from the target goes to
+  // kv_spans[2 * job], kv_spans[2 * job + 1] (first >= last when it wrote nothing).
+  int64_t kv_lo, kv_hi;
+  uint64_t *kv_spans;               // [2 * batch_size * devices]
 };
 
 // Where a pack call assembles the buffer at device VA pim_dst: the same offset in the

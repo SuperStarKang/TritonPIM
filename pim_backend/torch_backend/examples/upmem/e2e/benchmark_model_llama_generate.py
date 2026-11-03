@@ -270,7 +270,6 @@ def main():
         "kv_cache_location": "device (scales on the host)" if stationary else "host", "kv_cache_dtype": "int8",
         "device_kv_bytes": memory.kv_bytes,
         "first_step_kv_push_ms": decode_kv_push_ms[0],
-        "kv_layout_check_ms": after["kv_layout_check_ms"] - before["kv_layout_check_ms"],
         "prefill_groups": prefill.groups, "decode_groups": decode.groups,
         "cpu_threads": torch.get_num_threads(), "omp_num_threads": os.getenv("OMP_NUM_THREADS", ""),
         "versions": {"torch": torch.__version__, "triton": triton.__version__},
@@ -300,8 +299,7 @@ def main():
     print(f"first_token_ms={report['first_token_ms']:.1f} first_step_ms={report['first_step_ms']:.1f} "
           f"step_ms_median={report['step_ms_median_after_first']:.1f} total_ms={report['total_ms']:.1f} "
           f"weight_pushes={transfers['weight_pushes']} launches={transfers['launches']} "
-          f"kv_bytes={transfers['kv_bytes']} first_step_kv_push_ms={decode_kv_push_ms[0]:.1f} "
-          f"kv_layout_check_ms={report['kv_layout_check_ms']:.1f}", flush=True)
+          f"kv_bytes={transfers['kv_bytes']} first_step_kv_push_ms={decode_kv_push_ms[0]:.1f}", flush=True)
     print(f"decode step (mean after the first): step={breakdown['step_ms']:.1f} "
           f"layers={breakdown['decode_layers_ms']:.1f} ms", flush=True)
     if run_steps > TAIL:

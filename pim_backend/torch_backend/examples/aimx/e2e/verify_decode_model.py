@@ -151,7 +151,7 @@ def main():
         "forced_logits_rel_l2": {"median": statistics.median(errors), "max": max(errors)},
         "step_ms": {"cpu_median": statistics.median(cpu_ms), "aimx_first": aimx_ms[0],
                     "aimx_median": statistics.median(steps), "aimx_all": aimx_ms},
-        "kv": {name: stats[name] for name in ("kv_bytes", "kv_push_ms", "kv_layout_check_ms")},
+        "kv": {name: stats[name] for name in ("kv_bytes", "kv_push_ms")},
         "memory": memory_report, "kernels": kernels, "kernel_ms_per_call": stage_ms,
     }
     for name, value in report["agreement"].items():

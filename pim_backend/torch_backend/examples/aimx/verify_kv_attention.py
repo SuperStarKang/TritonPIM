@@ -57,8 +57,7 @@ def report(label, session, inputs, module, kv_bytes):
     totals = session.stats(native=False)
     print(f"{label}: rel_l2 qk={[f'{value:.4%}' for value in relative_l2(scores, reference_scores)]} "
           f"pv={[f'{value:.4%}' for value in relative_l2(context, reference_context)]} "
-          f"kv_bytes={totals['kv_bytes'] - kv_bytes} kv_push_ms={totals['kv_push_ms']:.2f} "
-          f"kv_layout_check_ms={totals['kv_layout_check_ms']:.2f}", flush=True)
+          f"kv_bytes={totals['kv_bytes'] - kv_bytes} kv_push_ms={totals['kv_push_ms']:.2f}", flush=True)
     return totals["kv_bytes"]
 
 

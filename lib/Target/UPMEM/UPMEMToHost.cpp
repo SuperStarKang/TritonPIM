@@ -637,14 +637,14 @@ struct HostEmitter {
   // 안쪽에 온다. 실제 크기가 타일 크기의 배수가 아니면 마지막 타일이 부분 타일이므로
   // 올림으로 돌고 타일 안에서 범위 밖 원소를 건너뛴다.
   void emitTileLoops(unsigned rank, ArrayRef<int64_t> tile, ValueRange sizes,
-                     unsigned depth) {
+                     unsigned depth, bool parallel = true) {
     auto tileCount = [&](unsigned d) {
       return "((" + e.name(sizes[d]) + " + " + std::to_string(tile[d] - 1) +
              ") / " + std::to_string(tile[d]) + ")";
     };
     // 바깥 타일 loop들을 묶어 host 스레드에 나눈다. 스레드 팀을 만드는 비용이 고정이라
     // 옮길 원소가 적으면 나누지 않는다. 타일 수가 아니라 원소 수로 재야 한다.
-    if (threads > 1) {
+    if (parallel && threads > 1) {
       int64_t tileElems = 1;
       for (int64_t t : tile)
         tileElems *= t;
@@ -715,6 +715,50 @@ struct HostEmitter {
       os() << "if (upmem_model_wants(_model, " << bindingIndices.find(to.getDst())->second
            << ", _job)) {\n";
       ++depth;
+      // KV_WRITE: 위치 [kv_lo, kv_hi)에 든 원소만 job의 cache 사본(kv_targets)에 쓴다. 나머지 자리는
+      // 이전 값을 두므로 0으로 지우지 않는다. 쓴 byte 구간을 upmem_model_kv_span에 더한다.
+      // 위치는 원본 행렬(열 수 kv_columns)의 행 또는 열이다.
+      ArrayRef<int64_t> kvTile = st.getTile();
+      e.indent(depth);
+      os() << "if (_model->upload_weights == UPMEM_MODEL_KV_WRITE) {\n";
+      e.indent(depth + 1);
+      os() << ct << "* _kv = (" << ct << "*)_model->kv_targets[_job];\n";
+      e.indent(depth + 1);
+      os() << "uint64_t _kv_first = UINT64_MAX, _kv_last = 0;\n";
+      emitTileLoops(rank, kvTile, st.getSizes(), depth + 1, /*parallel=*/false);
+      unsigned body = depth + 2 + 2 * rank;
+      e.indent(body);
+      os() << "{\n";
+      e.indent(body + 1);
+      os() << "int64_t _src = " << strideIndex(rank, kvTile, st.getOrigin(), st.getStrides()) << ";\n";
+      e.indent(body + 1);
+      os() << "int64_t _pos = _model->kv_axis ? _src % _model->kv_columns : _src / _model->kv_columns;\n";
+      e.indent(body + 1);
+      os() << "if (_pos >= _model->kv_lo && _pos < _model->kv_hi) {\n";
+      e.indent(body + 2);
+      os() << "uint64_t _at = "
+           << tileIndex(rank, kvTile,
+                        [&](unsigned d) {
+                          return "(" + e.name(st.getPadTo()[d]) + " / " +
+                                 std::to_string(kvTile[d]) + ")";
+                        })
+           << ";\n";
+      e.indent(body + 2);
+      os() << "_kv[_at] = " << modelPointer(st.getSrc()) << "[_src];\n";
+      e.indent(body + 2);
+      os() << "if (_at < _kv_first) _kv_first = _at;\n";
+      e.indent(body + 2);
+      os() << "if (_at + 1 > _kv_last) _kv_last = _at + 1;\n";
+      e.indent(body + 1);
+      os() << "}\n";
+      e.indent(body);
+      os() << "}\n";
+      e.indent(depth + 1);
+      os() << "if (_kv_first < _kv_last) upmem_model_kv_span(_model, _kv_first * sizeof(" << ct
+           << "), _kv_last * sizeof(" << ct << "));\n";
+      e.indent(depth);
+      os() << "} else {\n";
+      ++depth;
     }
     // 같은 slot은 공유 축 좌표가 모두 0인 대표 device에서 한 번만 채운다.
     if (!representative.empty()) {
@@ -750,6 +794,9 @@ struct HostEmitter {
       os() << "}\n";
     }
     if (model) {
+      // KV_WRITE 분기의 else와 upmem_model_wants 블록을 닫는다.
+      e.indent(--depth);
+      os() << "}\n";
       e.indent(--depth);
       os() << "}\n";
     }

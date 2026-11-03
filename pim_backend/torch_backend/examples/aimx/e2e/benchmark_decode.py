@@ -208,8 +208,7 @@ def main():
     print(f"cpu  text: {tokenizer.decode(reference_tokens)!r}", flush=True)
     # 첫 step은 cache 전체 전송과 배치 대조를 포함한다.
     print(f"aimx step ms: first={step_ms[0]:.1f} median_after={statistics.median(step_ms[1:] or step_ms):.1f} "
-          f"kv_bytes={totals['kv_bytes']} kv_push_ms={totals['kv_push_ms']:.1f} "
-          f"kv_layout_check_ms={totals['kv_layout_check_ms']:.1f}", flush=True)
+          f"kv_bytes={totals['kv_bytes']} kv_push_ms={totals['kv_push_ms']:.1f}", flush=True)
 
     rows = []
     for index, (ms, layers_ms, counter) in enumerate(zip(step_ms, step_layers_ms, step_counters, strict=True)):

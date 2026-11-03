@@ -412,9 +412,12 @@ stage와 metadata만 채운다. 세션 쪽 동작은 [ModelRuntime 설계](Model
 
 - `UPMEMToHost.cpp`의 `model` 분기, `emitModelForeachUnit`, `emitStage`, `emitGather`,
   `emitForeachGroup`.
-- `upmem_model_wants`는 `upload_weights`가 `UPMEM_MODEL_KV_PACK`이면 KV 역할 binding 중
-  선택된 job만, 그 밖에는 weight 또는 input 역할 binding만 참으로 돌려준다
+- `upmem_model_wants`는 `upload_weights`가 `UPMEM_MODEL_KV_WRITE`이면 KV 역할 binding 중
+  쓸 자리(`kv_targets[job]`)가 있는 job만, 그 밖에는 weight 또는 input 역할 binding만 참으로 돌려준다
   ([upmem_model.c](../pim_backend/backend/upmem_model.c)).
+- `UPMEM_MODEL_PACK`(2)과 `UPMEM_MODEL_KV_WRITE`(3)는 host만 쓰고 전송·launch를 하지 않는다. KV_WRITE의
+  stage는 순차 tile loop로 원본 위치(`kv_axis` 0이면 행, 1이면 열)가 `[kv_lo, kv_hi)`인 원소만
+  `kv_targets[job]`에 쓰고, 쓴 byte 구간을 `upmem_model_kv_span`으로 모은다.
 
 **예시**
 

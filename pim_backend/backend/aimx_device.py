@@ -26,11 +26,10 @@ shadows (enter_phase) and the session sends them through their host column.
 A kernel that reads the key/value cache runs every instance in one round, instance i
 alone on FPGA base + i, so its cache window stays at one address. Its cache operand
 is a resident buffer at the layer's KEY/VALUE table entry, never staged by a run.
-write_kv assembles the written positions straight into the region's host shadow, in
-the kernel's group layout (pim_model_slot_layout), and returns the byte span they cover;
-the host column of the cache entry points every FPGA of the kernel at the entry in its
-region's shadow. The first write of a kernel checks that layout against the stub's own
-pack once.
+write_kv has the stub's own pack (upload 2 with a position range) write the positions
+straight into the region's host shadow, in the kernel's group layout, and returns the byte
+span they cover; the host column of the cache entry points every FPGA of the kernel at the
+entry in its region's shadow.
 """
 
 import ctypes
@@ -62,6 +61,9 @@ class AiMXModelCall(ctypes.Structure):
         ("batch_base", ctypes.c_uint32),
         ("pack_hosts", ctypes.POINTER(ctypes.c_void_p)),
         ("pack_vas", ctypes.POINTER(ctypes.c_uint64)),
+        ("kv_lo", ctypes.c_int64),
+        ("kv_hi", ctypes.c_int64),
+        ("kv_spans", ctypes.POINTER(ctypes.c_uint64)),
     ]
 
 
@@ -107,7 +109,7 @@ class AiMXDevice:
         # (pack_wall_ms 안). background_concat_ms는 background pack의 같은 시간이다 (요청 경로 밖).
         # pack_wait_ms는 run이 같은 .so를 쓰는 background pack 호출을 기다린 시간이다 (run_wall_ms 밖).
         self.totals = {"invocations": 0, "run_wall_ms": 0.0, "chain_build_ms": 0.0,
-                       "kv_layout_check_ms": 0.0, "concat_ms": 0.0,
+                       "concat_ms": 0.0,
                        "background_concat_ms": 0.0, "pack_wait_ms": 0.0}
         # "run:mm" 처럼 kernel 이름마다 layer를 합친 호출 수, wall time, native 칸별 시간.
         self.breakdown = {}
@@ -186,7 +188,6 @@ class AiMXDevice:
         entries = kernel.entries
         kernel.offsets = tuple(entry.offset for entry in entries)
         kernel.kv_entry = None if kernel.kv is None else entries[kernel.kv_slot]
-        kernel.kv_checked = False
         if kernel.kv is not None:
             # cache 항목의 host 열: 이 kernel의 FPGA마다 그 region host shadow 안의 항목 자리
             import torch
@@ -314,90 +315,41 @@ class AiMXDevice:
         for image in images.values():
             self.library.pim_device_image_destroy(image, bytes)
 
-    def _kv_offsets(self, kernel, positions, features):
-        """Element offsets in the cache slot, [len(positions), len(features)].
-
-        The placement of the stub's aimx.stage: B row r and column c sit in panel
-        (r // useful_rows, c // useful_cols) of the row-major panel grid, at row
-        r % useful_rows and column c % useful_cols of the panel.
-        """
-        useful_rows, useful_cols, rows, cols, _, column_groups, _ = kernel.slot_layouts[kernel.kv_slot]
-        # 전치 cache operand(Kᵀ)의 B 행은 feature, 열은 위치다.
-        if kernel.kv[2]:
-            row, col = features.reshape(1, -1), positions.reshape(-1, 1)
-        else:
-            row, col = positions.reshape(-1, 1), features.reshape(1, -1)
-        return (((row // useful_rows) * column_groups + col // useful_cols) * (rows * cols)
-                + (row % useful_rows) * cols + col % useful_cols)
-
-    def _kv_values(self, kernel, cache, positions, instance):
-        """BF16 bits of one instance's cache window at positions, [len(positions), width]."""
-        import torch
-
-        return token_rows(cache, positions, *kernel.kv_windows[instance]).to(torch.bfloat16).view(torch.int16)
-
-    @staticmethod
-    def _int16_view(address, bytes):
-        import torch
-
-        return torch.frombuffer((ctypes.c_int16 * (bytes // 2)).from_address(address), dtype=torch.int16)
-
-    def _check_kv_layout(self, kernel, cache):
-        """Compare the computed placement of the whole cache with the stub's own pack; a mismatch raises."""
-        import torch
-
-        start = time.perf_counter_ns()
-        entry = kernel.kv_entry
-        positions = torch.arange(cache.shape[1])
-        offsets = self._kv_offsets(
-            kernel, positions, torch.arange(kernel.kv_windows[0][1] - kernel.kv_windows[0][0])).flatten()
-        images = [self.library.pim_device_image_create(entry.bytes) for _ in kernel.fpgas]
-        # pack은 VA v의 buffer를 image + (v - pack_va)에 쓴다. cache slot이 image 처음에 온다.
-        kernel.pack_hosts = (ctypes.c_void_p * len(images))(*images)
-        kernel.pack_vas = (ctypes.c_uint64 * len(images))(
-            *(self._address(entry, fpga, "va") for fpga in kernel.fpgas))
-        kernel.call.pack_hosts = ctypes.cast(kernel.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
-        kernel.call.pack_vas = ctypes.cast(kernel.pack_vas, ctypes.POINTER(ctypes.c_uint64))
-        # pack은 cache operand만 조립한다. A 자리에는 아무 tensor나 둔다.
-        placeholder = torch.empty((1, 1), dtype=cache.dtype)
-        windows = [token_rows(cache, slice(None), *window) for window in kernel.kv_windows]
-        # kernel은 cache operand를 연속 배치로 compile했다 (PIMKernel.prepare).
-        matrices = tuple((placeholder, (window.t() if kernel.kv[2] else window).contiguous())
-                         for window in windows)
-        with kernel.library_lock:
-            self._call(kernel, matrices, kernel.preparation_output, upload=2)
-        for instance, image in enumerate(images):
-            expected = torch.zeros(entry.bytes // 2, dtype=torch.int16)
-            expected[offsets] = self._kv_values(kernel, cache, positions, instance).flatten()
-            equal = torch.equal(self._int16_view(image, entry.bytes), expected)
-            self.library.pim_device_image_destroy(image, entry.bytes)
-            if not equal:
-                raise ValueError(f"{kernel.name}: the computed cache placement differs from the stub's pack")
-        self.totals["kv_layout_check_ms"] += (time.perf_counter_ns() - start) / 1e6
-
     def write_kv(self, kernel, cache, start, stop):
-        """Write positions [start, stop) into the region host shadows; returns the byte span they
-        cover in the cache entry."""
+        """Write positions [start, stop) of the host cache into the region host shadows with the
+        stub's own pack (cache positions are B rows); returns the byte span written in the
+        cache entry."""
         import torch
 
         if kernel.kv[0] != 1 or kernel.slot_layouts[kernel.kv_slot][6]:
-            raise ValueError(f"{kernel.name}: AiMX writes a cache that is the B operand of a GEMM")
-        if not kernel.kv_checked:
-            self._check_kv_layout(kernel, cache)
-            kernel.kv_checked = True
+            raise ValueError(f"{kernel.name}: AiMX writes a cache that is the untransposed B operand of a GEMM")
         entry = kernel.kv_entry
-        width = kernel.kv_windows[0][1] - kernel.kv_windows[0][0]
-        positions = torch.arange(start, stop)
-        offsets = self._kv_offsets(kernel, positions, torch.arange(width)).flatten()
-        for instance, fpga in enumerate(kernel.fpgas):
-            region = self.session.region(entry, fpga - self.base_fpga)
-            # entry가 region 안에서 시작하는 byte
-            base = entry.offset - region.start
-            self._int16_view(region.host + base, entry.bytes)[offsets] = (
-                self._kv_values(kernel, cache, positions, instance).flatten())
+        jobs = len(kernel.fpgas)
+        regions = [self.session.region(entry, fpga - self.base_fpga) for fpga in kernel.fpgas]
+        # pack은 VA v의 buffer를 host + (v - pack_va)에 쓴다. region의 shadow와 VA를 주면 shadow의 제자리다.
+        kernel.pack_hosts = (ctypes.c_void_p * jobs)(*(region.host for region in regions))
+        kernel.pack_vas = (ctypes.c_uint64 * jobs)(*(region.va for region in regions))
+        spans = (ctypes.c_uint64 * (2 * jobs))()
+        call = kernel.call
+        call.pack_hosts = ctypes.cast(kernel.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
+        call.pack_vas = ctypes.cast(kernel.pack_vas, ctypes.POINTER(ctypes.c_uint64))
+        call.kv_lo, call.kv_hi = start, stop
+        call.kv_spans = ctypes.cast(spans, ctypes.POINTER(ctypes.c_uint64))
+        # pack은 cache operand(B)만 조립한다. A 자리에는 아무 tensor나 둔다. kernel은 cache operand를
+        # 연속 배치로 compile했다 (PIMKernel.prepare).
+        placeholder = torch.empty((1, 1), dtype=cache.dtype)
+        matrices = tuple((placeholder, token_rows(cache, slice(None), *window).contiguous())
+                         for window in kernel.kv_windows)
+        with kernel.library_lock:
+            self._call(kernel, matrices, kernel.preparation_output, upload=2)
+        call.kv_lo = call.kv_hi = 0
+        call.kv_spans = None
+        written = [(spans[2 * job], spans[2 * job + 1]) for job in range(jobs) if spans[2 * job] < spans[2 * job + 1]]
+        if not written:
+            return []
         memory = self.session.memory
         return [(memory.entries[("kv", entry.layer, entry.kind)],
-                 2 * offsets.min().item(), 2 * (offsets.max().item() + 1))]
+                 min(first for first, _ in written), max(last for _, last in written))]
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()
