@@ -66,7 +66,7 @@ rounds[d]             = ceildiv(execution_tiles[d], p[d])
 | 생성자 | accesses | 비고 |
 |---|---|---|
 | `PIMProblem(M,N,K)` | A(m,k), B(k,n), C(m,n) | matmul |
-| `PIMProblem.matvec(M,K)` | A(m,k), x(k), y(m) | N=1 |
+| `PIMProblem.matvec(M,K)` | A(m,k), x(k), y(m) | N=1. compile된 행렬의 연속 축이 출력 축이면 `linalg.vecmat`(행렬 `[k, m]`)이 되지만 문제와 config의 의미(m = 출력, k = 축소 축)는 같다([KV cache 공통 규칙](KVCache_Common.md) §3) |
 | `PIMProblem.elementwise(M,N)` | 입력들(m,n), 출력(m,n) | K=1 |
 | `PIMProblem.reduction(M,K,N)` | 입력(m,n,k), 출력(m,n) | |
 | `PIMProblem.convolution(S,C,R)` | GEMM과 같은 축 구조 | im2col 관점 |

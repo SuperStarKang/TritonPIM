@@ -4,7 +4,9 @@ The source expresses only the output grid and the complete semantic K
 reduction. ``p_k`` and ``tile_k`` are PIM Common IR scheduling values passed
 as backend options; they are absent from the source grid and output ABI.
 A GEMM with one output row or column is a GEMV; its template widens the
-matrix and the vector before multiplying, which lowers to linalg.matvec.
+matrix and the vector before multiplying. The matrix keeps its host order: it
+lowers to linalg.matvec when the reduction axis is the contiguous one and to
+linalg.vecmat when the output axis is (design/KVCache_Common.md §3).
 """
 
 import sympy
@@ -123,6 +125,8 @@ def pim_gemv_grid(rows, meta, *, cdiv):
 # A (M × K)·B (K × N)에서 ROW_VECTOR이면 M = 1이다: 행렬은 Bᵀ (N × K)를 B의 stride로 읽고
 # vector는 A의 한 행이다. 아니면 N = 1이다: 행렬은 A, vector는 B의 한 열이다.
 # 출력은 행 수만큼의 1차원 buffer이고 lowering이 원래 (1, N) 또는 (M, 1)로 본다.
+# VECMAT이면 행렬의 연속 축이 출력 축이다. 행렬을 [k, 출력] 순서로 읽고 k 축으로 더해
+# linalg.vecmat이 되므로, device tile도 host 저장 순서를 그대로 따른다.
 PIM_GEMV_SOURCE = r"""
 {{def_kernel("A", "B")}}
     {% if ROW_VECTOR %}
@@ -149,6 +153,16 @@ PIM_GEMV_SOURCE = r"""
 
     for k_block in range(0, tl.cdiv(K, BLOCK_K)):
         k = k_block * BLOCK_K + offs_k
+        {% if VECMAT %}
+        matrix = tl.load(
+            matrix_ptr + k[:, None] * stride_k + offs_r[None, :] * stride_row,
+            mask=(k[:, None] < K) & (offs_r[None, :] < ROWS),
+            other=0,
+        )
+        vector = tl.load(vector_ptr + k * stride_vector, mask=k < K, other=0)
+        # 곱하기 전에 누산 type으로 넓힌다. INT8은 lowering이 INT8 vecmat로 만든다.
+        acc += tl.sum(matrix.to(ACC_TYPE) * vector.to(ACC_TYPE)[:, None], axis=0)
+        {% else %}
         matrix = tl.load(
             matrix_ptr + offs_r[:, None] * stride_row + k[None, :] * stride_k,
             mask=(offs_r[:, None] < ROWS) & (k[None, :] < K),
@@ -157,6 +171,7 @@ PIM_GEMV_SOURCE = r"""
         vector = tl.load(vector_ptr + k * stride_vector, mask=k < K, other=0)
         # 곱하기 전에 누산 type으로 넓힌다. INT8은 lowering이 INT8 matvec로 만든다.
         acc += tl.sum(matrix.to(ACC_TYPE) * vector.to(ACC_TYPE)[None, :], axis=1)
+        {% endif %}
 
     idx_r = offs_r
     mask = idx_r < ROWS

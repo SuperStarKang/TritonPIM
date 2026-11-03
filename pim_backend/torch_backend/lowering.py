@@ -99,8 +99,17 @@ def generate_pim_gemm_template(mat1, mat2, layout, execution):
 
 
 def generate_pim_gemv_template(mat1, mat2, layout, execution, *, row_vector):
-    """GEMV template into a buffer of the output rows, viewed back as the GEMM output."""
+    """GEMV template into a buffer of the output rows, viewed back as the GEMM output.
+
+    The matrix keeps its host order: if its contiguous axis is the output axis, the
+    template reads it as [k, output] and lowers to linalg.vecmat, else to linalg.matvec.
+    """
     problem = execution.problem
+    # 행렬과 그 (출력 축, k 축). M = 1이면 행렬은 B[K, N], 아니면 A[M, K]다.
+    matrix, (row_axis, k_axis) = (mat2, (1, 0)) if row_vector else (mat1, (0, 1))
+    strides = matrix.get_stride()
+    vecmat = (_static_int(strides[row_axis], "GEMV matrix output stride") == 1
+              and _static_int(strides[k_axis], "GEMV matrix k stride") != 1)
     rows = ir.FixedLayout(layout.device, layout.dtype, [sympy.Integer(problem.M)], [sympy.Integer(1)])
     caller = pim_gemv_template.generate(
         input_nodes=(mat1, mat2),
@@ -113,6 +122,7 @@ def generate_pim_gemv_template(mat1, mat2, layout, execution, *, row_vector):
             "backend_options": execution.backend_options(),
         },
         ROW_VECTOR=row_vector,
+        VECMAT=vecmat,
         **execution.template_meta(),
     )
     if caller is None:

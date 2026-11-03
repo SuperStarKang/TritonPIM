@@ -785,12 +785,14 @@ struct ConvertPIMToUPMEMPass
       return root ? buf.lookup(root) : Value();
     };
 
-    // 협력 모드의 출력 행 slice. 버퍼마다 한 번만 만들어 재사용한다. 행 수가 lane 수로
-    // 나누어떨어져야 slice가 정적 shape이 된다 — 아니면 진단을 낸다(자투리 행을 특정
-    // tasklet에 몰아주는 동적 shape은 codegen이 다루지 않는다).
-    llvm::DenseMap<Value, Value> rowSlices;
-    auto rowSliceOf = [&](Value bufv, Operation *at) -> Value {
-      Value &slot = rowSlices[bufv];
+    // 협력 모드의 출력 slice. 출력 축(m)이 놓인 buffer 축 dim을 tasklet 수로 나눈다.
+    // matvec의 행렬과 출력, matmul의 A와 C는 축 0, vecmat의 행렬([k, m])은 축 1이다.
+    // buffer와 축마다 한 번만 만들어 재사용한다. 그 축 길이가 lane 수로 나누어떨어져야
+    // slice가 정적 shape이 된다 — 아니면 진단을 낸다(자투리를 특정 tasklet에 몰아주는
+    // 동적 shape은 codegen이 다루지 않는다).
+    llvm::DenseMap<std::pair<Value, unsigned>, Value> outputSlices;
+    auto outputSliceOf = [&](Value bufv, unsigned dim, Operation *at) -> Value {
+      Value &slot = outputSlices[{bufv, dim}];
       if (slot)
         return slot;
       auto t = dyn_cast<MemRefType>(bufv.getType());
@@ -799,7 +801,7 @@ struct ConvertPIMToUPMEMPass
                       "operand when splitting by output rows");
         return Value();
       }
-      int64_t rows = t.getShape()[0];
+      int64_t rows = t.getShape()[dim];
       if (rows % lanes != 0) {
         at->emitError("convert-pim-to-upmem: the tile has ")
             << rows << " output rows, which " << lanes
@@ -812,13 +814,13 @@ struct ConvertPIMToUPMEMPass
           loc, taskletId,
           top.create<arith::ConstantIndexOp>(loc, rowsPerLane));
       SmallVector<OpFoldResult> offsets(t.getRank(), top.getIndexAttr(0));
-      offsets[0] = offset0;
+      offsets[dim] = offset0;
       SmallVector<OpFoldResult> sizes, strides(t.getRank(), top.getIndexAttr(1));
       for (int64_t s : t.getShape())
         sizes.push_back(top.getIndexAttr(s));
-      sizes[0] = top.getIndexAttr(rowsPerLane);
+      sizes[dim] = top.getIndexAttr(rowsPerLane);
       SmallVector<int64_t> shape(t.getShape());
-      shape[0] = rowsPerLane;
+      shape[dim] = rowsPerLane;
       MemRefType mine = memref::SubViewOp::inferRankReducedResultType(
           shape, t, offsets, sizes, strides);
       slot = top.create<memref::SubViewOp>(loc, mine, bufv, offsets, sizes,
@@ -841,10 +843,10 @@ struct ConvertPIMToUPMEMPass
           return WalkResult::interrupt();
         }
       } else if (!isa<linalg::FillOp, linalg::MatmulOp, linalg::MatvecOp,
-                      linalg::ReduceOp>(op)) {
+                      linalg::VecmatOp, linalg::ReduceOp>(op)) {
         op->emitError(
             "convert-pim-to-upmem: UPMEM compute lowering currently supports "
-            "fill, matmul, matvec, reduce, and identity pointwise generic");
+            "fill, matmul, matvec, vecmat, reduce, and identity pointwise generic");
         return WalkResult::interrupt();
       }
       OpBuilder b(op);
@@ -856,8 +858,8 @@ struct ConvertPIMToUPMEMPass
           [](Value v) { return isa<MemRefType>(v.getType()); });
       if (cooperative) {
         // 어떤 operand가 output m축을 따르는지는 연산 이름이 아니라 linalg indexing
-        // map으로 판정한다. d0이 leading dimension이면 그 WRAM buffer만 행 slice하고,
-        // d0을 쓰지 않는 B/x 같은 reduction operand는 전체 tile을 공유한다.
+        // map으로 판정한다. d0이 놓인 축으로 그 WRAM buffer를 slice하고, d0을 쓰지
+        // 않는 B/x 같은 reduction operand는 전체 tile을 공유한다.
         SmallVector<AffineMap> maps = linalgOp.getIndexingMapsArray();
         if (maps.size() != operands.size()) {
           op->emitError("convert-pim-to-upmem: linalg indexing map count does "
@@ -876,14 +878,8 @@ struct ConvertPIMToUPMEMPass
           for (unsigned r = 0; r < map.getNumResults(); ++r)
             if (map.getResult(r) == m)
               mResult = r;
-          if (mResult > 0) {
-            op->emitError(
-                "convert-pim-to-upmem: output m must be the leading dimension "
-                "of every operand that follows m");
-            return WalkResult::interrupt();
-          }
-          if (mResult == 0 &&
-              !(operands[i] = rowSliceOf(operands[i], op)))
+          if (mResult >= 0 &&
+              !(operands[i] = outputSliceOf(operands[i], mResult, op)))
             return WalkResult::interrupt();
         }
         // Cooperative DMA는 tile 전체를 tasklet 사이에 나누므로 compute 전에 모든

@@ -80,10 +80,12 @@ static bool isAddReduction(linalg::ReduceOp reduce) {
          (add->getOperand(0) == acc && add->getOperand(1) == input);
 }
 
-// tensor<K> -> tensor<1xK> -> tensor<MxK> broadcast 패턴에서 원래 vector를
-// 얻는다. map을 정확히 (m, k) -> (0, k)로 제한해 다른 broadcast가
-// 우연히 GEMV로 바뀌는 것을 막는다.
-static Value matchBroadcastedVector(Value value, RankedTensorType matrixType) {
+// vector를 곱의 한 축(vectorDim)을 따라 broadcast한 패턴에서 원래 vector를 얻는다.
+//   vectorDim 1 (matvec):  tensor<K> -> tensor<1xK> -> tensor<MxK>, map (m, k) -> (0, k)
+//   vectorDim 0 (vecmat):  tensor<K> -> tensor<Kx1> -> tensor<KxM>, map (k, m) -> (k, 0)
+// map을 정확히 이 모양으로 제한해 다른 broadcast가 우연히 GEMV로 바뀌는 것을 막는다.
+static Value matchBroadcastedVector(Value value, RankedTensorType matrixType,
+                                    unsigned vectorDim) {
   auto broadcast = value.getDefiningOp<linalg::GenericOp>();
   if (!broadcast || broadcast.getInputs().size() != 1 ||
       broadcast.getOutputs().size() != 1 || broadcast->getNumResults() != 1)
@@ -95,9 +97,9 @@ static Value matchBroadcastedVector(Value value, RankedTensorType matrixType) {
   if (maps.size() != 2 || !maps[1].isIdentity() || maps[0].getNumDims() != 2 ||
       maps[0].getNumResults() != 2)
     return {};
-  auto zero = dyn_cast<AffineConstantExpr>(maps[0].getResult(0));
-  auto kDim = dyn_cast<AffineDimExpr>(maps[0].getResult(1));
-  if (!zero || zero.getValue() != 0 || !kDim || kDim.getPosition() != 1)
+  auto zero = dyn_cast<AffineConstantExpr>(maps[0].getResult(1 - vectorDim));
+  auto kDim = dyn_cast<AffineDimExpr>(maps[0].getResult(vectorDim));
+  if (!zero || zero.getValue() != 0 || !kDim || kDim.getPosition() != vectorDim)
     return {};
   auto resultType = dyn_cast<RankedTensorType>(value.getType());
   if (!resultType || resultType != matrixType)
@@ -113,9 +115,9 @@ static Value matchBroadcastedVector(Value value, RankedTensorType matrixType) {
   auto expandedType = dyn_cast<RankedTensorType>(expand.getResult().getType());
   auto vectorType = dyn_cast<RankedTensorType>(expand.getSrc().getType());
   if (!expandedType || !vectorType || expandedType.getRank() != 2 ||
-      vectorType.getRank() != 1 || expandedType.getShape()[0] != 1 ||
-      expandedType.getShape()[1] != matrixType.getShape()[1] ||
-      vectorType.getShape()[0] != matrixType.getShape()[1])
+      vectorType.getRank() != 1 || expandedType.getShape()[1 - vectorDim] != 1 ||
+      expandedType.getShape()[vectorDim] != matrixType.getShape()[vectorDim] ||
+      vectorType.getShape()[0] != matrixType.getShape()[vectorDim])
     return {};
   return expand.getSrc();
 }
@@ -246,9 +248,9 @@ struct PIMFormComputePass
     getOperation().walk([&](scf::ForOp l) { loops.push_back(l); });
     for (scf::ForOp l : loops)
       foldIntoAccumulator(l);
-    // Triton GEMV의 broadcast -> mul -> transpose -> reduce를 target에 의존하지
-    // 않는 named op으로 정규화한다. frontend가 linalg.matvec를 바로 내면
-    // 이 단계는 그 op을 그대로 둔다.
+    // Triton GEMV의 broadcast -> mul -> (transpose) -> reduce를 target에 의존하지
+    // 않는 named op(matvec, vecmat)으로 정규화한다. frontend가 linalg.matvec를 바로
+    // 내면 이 단계는 그 op을 그대로 둔다.
     SmallVector<linalg::ReduceOp> reductions;
     getOperation().walk(
         [&](linalg::ReduceOp reduce) { reductions.push_back(reduce); });
@@ -301,34 +303,43 @@ struct PIMFormComputePass
     return success();
   }
 
-  // TTShared가 GEMV를 내는 두 reduce 배치를 모두 받는다.
-  //   A[M,K] * broadcast(x[K]) -> transpose[K,M] -> reduce(dim=0)
-  //   A[M,K] * broadcast(x[K])                  -> reduce(dim=1)
+  // TTShared가 GEMV를 내는 세 reduce 배치를 받는다. 행렬은 template이 읽은 순서
+  // (host 저장 순서) 그대로 둔다.
+  //   W[M,K] * broadcast(x[K]) -> transpose[K,M] -> reduce(dim=0)  → matvec(W, x)
+  //   W[M,K] * broadcast(x[K])                  -> reduce(dim=1)  → matvec(W, x)
+  //   W[K,M] * broadcast(x[K])                  -> reduce(dim=0)  → vecmat(x, W)
   // accumulator가 reduce init에 이미 접힌 뒤에 실행하므로 생성된
-  // linalg.matvec도 같은 K-loop 누산 의미를 가진다.
+  // linalg.matvec/vecmat도 같은 K-loop 누산 의미를 가진다.
   void formMatvec(linalg::ReduceOp reduce) {
     if (!isAddReduction(reduce) || reduce.getDimensions().size() != 1)
       return;
 
     Value product = reduce.getInputs()[0];
     linalg::TransposeOp transpose;
+    bool vecmat = false;
     int64_t reductionDim = reduce.getDimensions()[0];
     if (reductionDim == 0) {
       transpose = product.getDefiningOp<linalg::TransposeOp>();
-      if (!transpose || transpose.getPermutation().size() != 2 ||
-          transpose.getPermutation()[0] != 1 ||
-          transpose.getPermutation()[1] != 0)
+      if (!transpose) {
+        vecmat = true;
+      } else if (transpose.getPermutation().size() != 2 ||
+                 transpose.getPermutation()[0] != 1 ||
+                 transpose.getPermutation()[1] != 0) {
         return;
-      product = transpose.getInput();
+      } else {
+        product = transpose.getInput();
+      }
     } else if (reductionDim != 1) {
       return;
     }
+    // 곱에서 출력 축과 vector 축. matvec은 [M, K], vecmat은 [K, M]이다.
+    unsigned outputDim = vecmat ? 1 : 0, vectorDim = 1 - outputDim;
 
     auto productType = dyn_cast<RankedTensorType>(product.getType());
     auto resultType = dyn_cast<RankedTensorType>(reduce.getResult(0).getType());
     if (!productType || !resultType || productType.getRank() != 2 ||
         resultType.getRank() != 1 ||
-        productType.getShape()[0] != resultType.getShape()[0] ||
+        productType.getShape()[outputDim] != resultType.getShape()[0] ||
         productType.getElementType() != resultType.getElementType())
       return;
 
@@ -339,13 +350,13 @@ struct PIMFormComputePass
     for (unsigned broadcastOperand = 0; broadcastOperand < 2;
          ++broadcastOperand) {
       Value input = mul.getInputs()[broadcastOperand];
-      Value candidate = matchBroadcastedVector(input, productType);
+      Value candidate = matchBroadcastedVector(input, productType, vectorDim);
       // vector를 먼저 broadcast하고 넓힌 경우: extension 앞의 broadcast를 본다.
       if (!candidate) {
         Value narrow = stripExtension(input);
         if (narrow != input)
           candidate = matchBroadcastedVector(
-              narrow, cast<RankedTensorType>(narrow.getType()));
+              narrow, cast<RankedTensorType>(narrow.getType()), vectorDim);
       }
       if (!candidate)
         continue;
@@ -358,17 +369,21 @@ struct PIMFormComputePass
     }
     if (!matrix || !vector)
       return;
-    // 넓히기 전 행렬과 vector(INT8, BF16/F16)를 matvec 입력으로 쓴다. 넓힌 사본
+    // 넓히기 전 행렬과 vector(INT8, BF16/F16)를 matvec/vecmat 입력으로 쓴다. 넓힌 사본
     // tile을 만들지 않고, device 곱셈도 좁은 값으로 한다.
     matrix = stripExtension(matrix);
     vector = stripExtension(vector);
     SmallVector<Value> mulInputs(mul.getInputs().begin(), mul.getInputs().end());
 
     OpBuilder b(reduce);
-    auto matvec =
-        b.create<linalg::MatvecOp>(reduce.getLoc(), ValueRange{matrix, vector},
-                                   ValueRange{reduce.getInits()[0]});
-    reduce.getResult(0).replaceAllUsesWith(matvec.getResult(0));
+    Value gemv =
+        vecmat ? b.create<linalg::VecmatOp>(reduce.getLoc(), ValueRange{vector, matrix},
+                                            ValueRange{reduce.getInits()[0]})
+                     .getResult(0)
+               : b.create<linalg::MatvecOp>(reduce.getLoc(), ValueRange{matrix, vector},
+                                            ValueRange{reduce.getInits()[0]})
+                     .getResult(0);
+    reduce.getResult(0).replaceAllUsesWith(gemv);
 
     // 다른 사용자가 있으면 원래 계산을 보존한다. GEMV 전용 연쇄인
     // 경우에만 소비자에서 생산자 순으로 지워 중간 tile을 없앤다. mul 입력에서

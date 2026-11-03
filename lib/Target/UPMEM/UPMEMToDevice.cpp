@@ -232,6 +232,8 @@ struct DeviceEmitter {
       return emitMatmul(mm, depth);
     if (auto mv = dyn_cast<linalg::MatvecOp>(op))
       return emitMatvec(mv, depth);
+    if (auto vm = dyn_cast<linalg::VecmatOp>(op))
+      return emitVecmat(vm, depth);
     if (auto reduce = dyn_cast<linalg::ReduceOp>(op))
       return emitReduce(reduce, depth);
     if (auto generic = dyn_cast<linalg::GenericOp>(op))
@@ -480,6 +482,52 @@ struct DeviceEmitter {
          << " + _k] * (" << acc << ")" << xn << "[_k];\n";
     e.indent(depth + 1);
     os() << yn << "[_m] = _s;\n";
+    e.indent(depth);
+    os() << "}\n";
+    return success();
+  }
+
+  // y[n] += Σ_k x[k] · A[k, n]. 행렬은 host 저장 순서 [k, n] 그대로다. 협력 모드에서
+  // tasklet은 출력 열 slice(A의 열 구간, y의 구간)를 맡으므로 A의 행 간격은 원래 tile의
+  // 열 수다(subview의 stride).
+  LogicalResult emitVecmat(linalg::VecmatOp vm, unsigned depth) {
+    auto x = dyn_cast<MemRefType>(vm.getInputs()[0].getType());
+    auto a = dyn_cast<MemRefType>(vm.getInputs()[1].getType());
+    auto y = dyn_cast<MemRefType>(vm.getOutputs()[0].getType());
+    if (!a || !x || !y || !a.hasStaticShape() || !x.hasStaticShape() ||
+        !y.hasStaticShape() || a.getRank() != 2 || x.getRank() != 1 ||
+        y.getRank() != 1)
+      return vm->emitError(
+          "vecmat must use static rank-2 matrix and rank-1 WRAM vectors");
+    int64_t K = a.getShape()[0], N = a.getShape()[1];
+    if (x.getShape()[0] != K || y.getShape()[0] != N)
+      return vm->emitError("vecmat WRAM buffer shapes are inconsistent");
+    auto [strides, offset] = a.getStridesAndOffset();
+    if (strides[1] != 1 || ShapedType::isDynamic(strides[0]))
+      return vm->emitError(
+          "vecmat matrix rows must be contiguous with a static row stride");
+    std::string acc = CEmitter::scalarType(y.getElementType(), false);
+    if (acc.empty())
+      return vm->emitError("vecmat has an unsupported accumulator type");
+    std::string xn = e.name(vm.getInputs()[0]);
+    std::string an = e.name(vm.getInputs()[1]);
+    std::string yn = e.name(vm.getOutputs()[0]);
+
+    e.indent(depth);
+    os() << "for (int32_t _n = 0; _n < " << N << "; ++_n) {\n";
+    e.indent(depth + 1);
+    os() << acc << " _s = " << yn << "[_n];\n";
+    if (K <= 64) {
+      e.indent(depth + 1);
+      os() << "#pragma unroll\n";
+    }
+    e.indent(depth + 1);
+    os() << "for (int32_t _k = 0; _k < " << K << "; ++_k)\n";
+    e.indent(depth + 2);
+    os() << "_s += (" << acc << ")" << an << "[_k * " << strides[0]
+         << " + _n] * (" << acc << ")" << xn << "[_k];\n";
+    e.indent(depth + 1);
+    os() << yn << "[_n] = _s;\n";
     e.indent(depth);
     os() << "}\n";
     return success();

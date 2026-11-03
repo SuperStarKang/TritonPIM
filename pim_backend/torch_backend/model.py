@@ -159,8 +159,18 @@ class PIMKernel(torch.nn.Module):
             self.weights = tuple(weight.contiguous() if isinstance(weight, torch.Tensor) else weight
                                  for weight in self.weights)
         # ConcatenatedWeight는 업로드 때 만드는 연속 행렬과 같은 배치로 compile한다.
-        physical = tuple(weight if isinstance(weight, torch.Tensor) else torch.empty(shape, dtype=self.input_dtype)
-                         for weight, shape in zip(self.weights, ((m, k), (k, n))))
+        physical = []
+        for operand, (weight, shape) in enumerate(zip(self.weights, ((m, k), (k, n)))):
+            if isinstance(weight, torch.Tensor):
+                physical.append(weight)
+            elif problem.compute_kind == "matvec" and self.kv is not None and self.kv[0] == operand and self.kv[2]:
+                # GEMV의 전치 cache operand(QK의 Kᵀ)는 host cache window [위치, head_dim]의 전치 view로
+                # compile한다. GEMV template은 이 stride로 matvec/vecmat을 고른다
+                # (design/KVCache_Common.md §3). GEMM lowering은 연속 operand만 받으므로 그대로 둔다.
+                physical.append(torch.empty(shape[::-1], dtype=self.input_dtype).t())
+            else:
+                physical.append(torch.empty(shape, dtype=self.input_dtype))
+        physical = tuple(physical)
         graph = fx.Graph()
         left = graph.placeholder("left")
         right = graph.placeholder("right")

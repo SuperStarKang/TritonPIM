@@ -615,8 +615,9 @@ barrier                                   // K 반복 안일 때
 
 **내용**
 
-`upmem-to-device`는 fill, matmul, matvec, reduce, identity/all-parallel generic을 C loop로
-낸다. 반복 범위는 WRAM buffer의 정적 shape다.
+`upmem-to-device`는 fill, matmul, matvec, vecmat, reduce, identity/all-parallel generic을 C loop로
+낸다. 반복 범위는 WRAM buffer의 정적 shape다. 협력 모드의 tasklet은 출력 축 slice를 맡는다.
+출력 축이 놓인 buffer 축으로 자르므로 matvec 행렬은 행, vecmat 행렬 `[K, M]`은 열 구간이다.
 
 **근거**
 
@@ -625,6 +626,8 @@ barrier                                   // K 반복 안일 때
 - K가 64 이하이면 `#pragma unroll`을 붙인다. clang은 16을 넘는 K loop를 스스로 펼치지
   않는다.
 - 피연산자는 누산기 타입으로 cast해 곱하므로 i8 입력·i32 누산이 그대로 표현된다.
+- vecmat 행렬의 행 간격은 subview stride(원래 tile의 열 수)다(`emitVecmat`). tasklet 분할은
+  `PIMToUPMEMPass.cpp`의 `outputSliceOf`가 indexing map에서 출력 축(d0)이 놓인 축을 찾아 정한다.
 - generic은 [CEmitter.h](../lib/Target/UPMEM/CEmitter.h)가 지원하는 scalar arith만 받는다.
 - `main()`은 Host 변수 `_pim_model_active`가 0이면 바로 끝난다. 모델 세션이 일부 DPU를
   비활성화할 때 쓴다.
@@ -647,6 +650,13 @@ for (int32_t _m = 0; _m < M; ++_m) {
   int32_t _s = y[_m];
   for (int32_t _k = 0; _k < K; ++_k) _s += (int32_t)A[_m * K + _k] * (int32_t)x[_k];
   y[_m] = _s;
+}
+
+// vecmat: W [K, N]의 tasklet 열 slice, 행 간격 = 원래 tile 열 수
+for (int32_t _n = 0; _n < N; ++_n) {
+  int32_t _s = y[_n];
+  for (int32_t _k = 0; _k < K; ++_k) _s += (int32_t)W[_k * stride + _n] * (int32_t)x[_k];
+  y[_n] = _s;
 }
 ```
 

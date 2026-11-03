@@ -307,6 +307,9 @@ device 좌표가 지워진다. 그래서 descriptor 주소가 round마다 같고
 
 - W와 x, y의 stage/unstage에 `transpose`가 붙는다. stub이 host `(m, k)`를 panel
   `[k × pc + m]`에 쓴다(§7.4).
+- `linalg.vecmat` (`y[m] = Σ x[k]·W[k,m]`)도 같은 실행이다. W `[K, M]`이 이미 B 배치이므로 W에는
+  `transpose`가 붙지 않고, x와 y에만 붙는다. operand 순서 (x, W)는 matmul의 (A, B)와 같다
+  (`lowerMAC`, `lowerMACReduction`, MAC layout 결정).
 - K step이 256이므로 MAC 길이가 언제나 256의 배수다. 끝의 padding MAC은 생기지 않고,
   Gk가 256의 배수가 아니면 panel 안의 0 행을 읽는다.
 - Arel은 `K-Group 수 × roundup(Gk,256) × 2 × 16`이다. weight는 재배치되지 않는다.

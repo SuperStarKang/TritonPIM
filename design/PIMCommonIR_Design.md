@@ -249,14 +249,17 @@ loop를 `pim.reduction="add"`로 표시하고, 누산기 초기화 chain을 loop
 
 **내용**
 
-TTShared가 내는 두 GEMV 배치를 `linalg.matvec(A, x, init)`로 바꾼다. 곱셈 앞의
+TTShared가 내는 GEMV 배치를 `linalg.matvec(W, x, init)` 또는 `linalg.vecmat(x, W, init)`로 바꾼다.
+행렬은 template이 읽은 순서(host 저장 순서) 그대로이고, 축소 축이 연속 축이면 matvec(W `[M, K]`),
+출력 축이 연속 축이면 vecmat(W `[K, M]`)이다([KV cache 공통 규칙](KVCache_Common.md) §3). 곱셈 앞의
 extension(INT8 → INT32 `extsi`, BF16/F16 → F32 `extf`)은 벗겨 내고 좁은 원래 값을
-matvec 입력으로 쓴다.
+matvec/vecmat 입력으로 쓴다.
 
 **근거**
 
 - `formMatvec`: reduce는 input + accumulator의 sum, 곱셈은 두 직접 입력의 identity/
-  all-parallel 곱, broadcast map은 정확히 `(m,k)->(0,k)`여야 한다.
+  all-parallel 곱이어야 한다. broadcast map은 matvec이면 정확히 `(m,k)->(0,k)`, vecmat이면
+  `(k,m)->(k,0)`이다. transpose 없는 `[K, M]` 곱의 reduce(dim=0)가 vecmat이다.
 - `stripExtension`: `arith.extsi`/`arith.extf`이거나 body가 그 하나인 identity generic만
   벗긴다. `linalg.matvec`는 입력을 출력 타입으로 넓혀 곱하므로 의미가 같다. 넓힌 사본
   tile이 남지 않으므로 Block Group 형성 때 shape를 정할 수 없는 tile root도 생기지 않는다.
@@ -271,6 +274,10 @@ x_i8[K] → expand_shape[1,K] → broadcast[M,K] → extsi → x_i32[M,K] ┐
 A_i8[M,K] ─────────────────────────────────── extsi → A_i32[M,K] ┴→ mul_i32
     → reduce(dim=1)                       또는 transpose[1,0] → reduce(dim=0)
 ⇒ linalg.matvec(A_i8, x_i8, acc_i32)
+
+x_i8[K] → expand_shape[K,1] → broadcast[K,M] → extsi → x_i32[K,M] ┐
+W_i8[K,M] ─────────────────────────────────── extsi → W_i32[K,M] ┴→ mul_i32 → reduce(dim=0)
+⇒ linalg.vecmat(x_i8, W_i8, acc_i32)
 ```
 
 Triton 소스에서는 곱하기 전에 넓혀야 이 형태가 된다.

@@ -338,7 +338,7 @@ private:
               failed(joinLayouts(op, init, yield.getOperand(i))))
             return WalkResult::interrupt();
         }
-      } else if (isa<linalg::MatmulOp, linalg::MatvecOp>(op)) {
+      } else if (isa<linalg::MatmulOp, linalg::MatvecOp, linalg::VecmatOp>(op)) {
         if (op->getNumResults() != 1 || op->getNumOperands() != 3 ||
             !llvm::all_of(op->getOperandTypes(), [](Type type) {
               return isa<RankedTensorType>(type);
@@ -396,28 +396,42 @@ private:
 
     llvm::DenseSet<Value> macValues, matmulValues;
     WalkResult macLayouts = device.walk([&](Operation *op) {
-      if (!isa<linalg::MatmulOp, linalg::MatvecOp>(op)) return WalkResult::advance();
+      if (!isa<linalg::MatmulOp, linalg::MatvecOp, linalg::VecmatOp>(op)) return WalkResult::advance();
       for (Value operand : op->getOperands()) macValues.insert(layoutRoot(operand));
       auto &a = layouts[layoutRoot(op->getOperand(0))];
       auto &b = layouts[layoutRoot(op->getOperand(1))];
       auto &out = layouts[layoutRoot(op->getResult(0))];
-      if (isa<linalg::MatvecOp>(op)) {
-        // y = W·x를 yᵀ = xᵀ·Wᵀ로 실행한다: x가 A 한 행, Wᵀ가 B, y가 C 한 행이다.
-        // lane이 M 방향으로 가므로 batch는 1이고, B/C 행은 4096 lane 전체 폭이다.
-        for (Value value : {op->getOperand(0), op->getOperand(1), Value(op->getResult(0))}) {
+      if (isa<linalg::MatvecOp, linalg::VecmatOp>(op)) {
+        // y = W·x (matvec, W [M, K])와 y = x·W (vecmat, W [K, M])를 yᵀ = xᵀ·B로 실행한다:
+        // x가 A 한 행, B가 [K × M] 행렬, y가 C 한 행이다. matvec의 W는 전치해 B로 두고,
+        // vecmat의 W는 이미 B 배치라 그대로 둔다. lane이 M 방향으로 가므로 batch는 1이고,
+        // B/C 행은 4096 lane 전체 폭이다.
+        bool vecmat = isa<linalg::VecmatOp>(op);
+        Value matrixValue = op->getOperand(vecmat ? 1 : 0);
+        Value vectorValue = op->getOperand(vecmat ? 0 : 1);
+        for (Value value : {matrixValue, vectorValue, Value(op->getResult(0))}) {
           Layout &layout = layouts[layoutRoot(value)];
           if (matmulValues.contains(layoutRoot(value))) {
             op->emitError("AiMX matvec and matmul cannot share one operand layout");
             return WalkResult::interrupt();
           }
+          if (vecmat && value == matrixValue) {
+            if (layout.transposed) {
+              op->emitError("AiMX vecmat matrix cannot share a transposed matvec layout");
+              return WalkResult::interrupt();
+            }
+            continue;
+          }
           if (!layout.transposed)
             layout = {layout.usefulRows, layout.usefulCols, layout.usefulCols,
                       layout.usefulRows, true};
         }
+        Layout &matrix = layouts[layoutRoot(matrixValue)];
+        Layout &vec = layouts[layoutRoot(vectorValue)];
         // b=1에서 A 행 pitch는 4096의 배수여야 한다 (batch × pitch ≡ 0 mod 4096).
-        if (!aimx::checkedRoundUp(a.rows, aimx::kRegSize, a.rows) ||
-            !aimx::checkedRoundUp(a.cols, aimx::kLanes, a.cols) ||
-            !aimx::checkedRoundUp(b.cols, aimx::kLanes, b.cols) ||
+        if (!aimx::checkedRoundUp(matrix.rows, aimx::kRegSize, matrix.rows) ||
+            !aimx::checkedRoundUp(matrix.cols, aimx::kLanes, matrix.cols) ||
+            !aimx::checkedRoundUp(vec.cols, aimx::kLanes, vec.cols) ||
             !aimx::checkedRoundUp(out.cols, aimx::kLanes, out.cols)) {
           op->emitError("AiMX MAC physical extent overflows");
           return WalkResult::interrupt();
@@ -1007,7 +1021,8 @@ private:
   }
   LogicalResult validateMAC(Operation *op) {
     auto linalg = cast<linalg::LinalgOp>(op);
-    bool vector = isa<linalg::MatvecOp>(op);
+    bool vecmat = isa<linalg::VecmatOp>(op);
+    bool vector = vecmat || isa<linalg::MatvecOp>(op);
     Block &body = op->getRegion(0).front();
     auto yield = dyn_cast<linalg::YieldOp>(body.getTerminator());
     auto addition = yield && yield.getValues().size() == 1
@@ -1030,10 +1045,15 @@ private:
     auto m = getAffineDimExpr(0, ctx), n = getAffineDimExpr(1, ctx);
     auto k = getAffineDimExpr(vector ? 1 : 2, ctx);
     unsigned rank = vector ? 2 : 3;
-    SmallVector<AffineMap> maps{
-        AffineMap::get(rank, 0, {m, k}, ctx),
-        vector ? AffineMap::get(rank, 0, {k}, ctx) : AffineMap::get(rank, 0, {k, n}, ctx),
-        vector ? AffineMap::get(rank, 0, {m}, ctx) : AffineMap::get(rank, 0, {m, n}, ctx)};
+    // vecmat은 입력이 (x[k], W[k, m])이고 출력이 y[m]이다 (domain (m, k)).
+    SmallVector<AffineMap> maps =
+        vecmat ? SmallVector<AffineMap>{AffineMap::get(rank, 0, {k}, ctx),
+                                        AffineMap::get(rank, 0, {k, m}, ctx),
+                                        AffineMap::get(rank, 0, {m}, ctx)}
+               : SmallVector<AffineMap>{
+                     AffineMap::get(rank, 0, {m, k}, ctx),
+                     vector ? AffineMap::get(rank, 0, {k}, ctx) : AffineMap::get(rank, 0, {k, n}, ctx),
+                     vector ? AffineMap::get(rank, 0, {m}, ctx) : AffineMap::get(rank, 0, {m, n}, ctx)};
     if (!multiply || !input(multiply.getLhs(), 0) || !input(multiply.getRhs(), 1) ||
         linalg.getIndexingMapsArray() != maps)
       return op->emitError("AiMX MAC cannot represent this operation body/indexing map");
@@ -1047,14 +1067,18 @@ private:
   }
   LogicalResult lowerMAC(Operation *op) {
     if (failed(validateMAC(op))) return failure();
-    bool vector = isa<linalg::MatvecOp>(op);
-    // matvec은 yᵀ = xᵀ·Wᵀ다: x가 vecA 쪽 A 한 행(batch 1), W가 B, 출력 lane이 M이다.
-    auto a = valueView(op->getOperand(vector ? 1 : 0));
-    auto b = valueView(op->getOperand(vector ? 0 : 1));
+    bool matvec = isa<linalg::MatvecOp>(op), vecmat = isa<linalg::VecmatOp>(op);
+    bool vector = matvec || vecmat;
+    // matvec은 yᵀ = xᵀ·Wᵀ, vecmat은 yᵀ = xᵀ·W다: x가 vecA 쪽 A 한 행(batch 1), 행렬이 B,
+    // 출력 lane이 M이다. vecmat의 operand 순서 (x, W)는 matmul의 (A, B)와 같다.
+    auto a = valueView(op->getOperand(matvec ? 1 : 0));
+    auto b = valueView(op->getOperand(matvec ? 0 : 1));
     auto acc = valueView(op->getOperand(2));
     if (failed(a) || failed(b) || failed(acc)) return failure();
     Layout layout = layouts.lookup(op->getResult(0));
-    int64_t reduction = layouts.lookup(op->getOperand(0)).usefulCols;
+    // 논리 K: matmul A [m, k]와 matvec W [m, k]의 열, vecmat W [k, m]의 행이다.
+    int64_t reduction = vecmat ? layouts.lookup(op->getOperand(1)).usefulRows
+                               : layouts.lookup(op->getOperand(0)).usefulCols;
     View partial, out, zero;
     if (failed(scratch(layout, partial)) || failed(scratch(layout, out)) ||
         failed(constant(setup.getFloatAttr(setup.getBF16Type(), 0.0), layout, zero)) ||
@@ -1079,7 +1103,7 @@ private:
     if (!loop->hasAttr("pim.temporal_reduction")) return false;
     bool hasMAC = false;
     loop.walk([&](Operation *op) {
-      if (isa<linalg::MatmulOp, linalg::MatvecOp>(op)) hasMAC = true;
+      if (isa<linalg::MatmulOp, linalg::MatvecOp, linalg::VecmatOp>(op)) hasMAC = true;
     });
     return hasMAC;
   }
@@ -1296,7 +1320,7 @@ private:
       return loop.emitError("AiMX vACC reduction requires a positive-zero accumulator");
     auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
     Operation *mac = yield.getOperand(0).getDefiningOp();
-    if (!mac || !isa<linalg::MatmulOp, linalg::MatvecOp>(mac) ||
+    if (!mac || !isa<linalg::MatmulOp, linalg::MatvecOp, linalg::VecmatOp>(mac) ||
         mac->getBlock() != loop.getBody() ||
         mac->getOperand(2) != loop.getRegionIterArgs()[0] ||
         !loop.getRegionIterArgs()[0].hasOneUse() || !mac->getResult(0).hasOneUse())
@@ -1317,10 +1341,13 @@ private:
     auto capacity = loopCapacity(loop);
     if (failed(capacity)) return failure();
     Layout layout = layouts.lookup(loop.getResult(0));
-    int64_t logicalK = layouts.lookup(loadA.getResult()).usefulCols;
-    // matvec은 yᵀ = xᵀ·Wᵀ다: x가 vecA로 재배치되고 W가 B로 읽히며 batch는 1이다.
-    bool vector = isa<linalg::MatvecOp>(mac);
-    pim::LoadOp macA = vector ? loadB : loadA, macB = vector ? loadA : loadB;
+    // matvec은 yᵀ = xᵀ·Wᵀ, vecmat은 yᵀ = xᵀ·W다: x가 vecA로 재배치되고 행렬이 B로 읽히며
+    // batch는 1이다. 논리 K는 matmul A와 matvec W의 열, vecmat W의 행이다.
+    bool matvec = isa<linalg::MatvecOp>(mac), vecmat = isa<linalg::VecmatOp>(mac);
+    bool vector = matvec || vecmat;
+    int64_t logicalK = vecmat ? layouts.lookup(loadB.getResult()).usefulRows
+                              : layouts.lookup(loadA.getResult()).usefulCols;
+    pim::LoadOp macA = matvec ? loadB : loadA, macB = matvec ? loadA : loadB;
     int64_t macBatch = vector ? 1 : batch;
     int64_t physicalK, arelGroupBytes, arelBytes;
     if (!aimx::checkedRoundUp(logicalK, aimx::kRegSize, physicalK) ||
@@ -1484,7 +1511,7 @@ private:
         }
       } else if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
         if (failed(lowerGeneric(generic))) return failure();
-      } else if (isa<linalg::MatmulOp, linalg::MatvecOp>(op)) {
+      } else if (isa<linalg::MatmulOp, linalg::MatvecOp, linalg::VecmatOp>(op)) {
         if (failed(lowerMAC(&op))) return failure();
       } else if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp>(op)) {
         if (failed(lowerBinary(&op, layouts.lookup(op.getResult(0))))) return failure();

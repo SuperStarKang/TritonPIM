@@ -72,8 +72,12 @@ torch.export(layer)
 쓴다. block-diagonal 같은 배치는 모델 코드가 아니라 compiler가 정한다
 (`torch_backend/fx_packing.py`, `torch_backend/model.py`).
 
-출력 행이나 열이 하나인 GEMM(`M = 1` 또는 `N = 1`)은 GEMV(matvec)로 실행한다
-(`execution.gemm_problem`). decode의 `x·W`, `q·Kᵀ`, `p·V`가 여기에 해당한다.
+출력 행이나 열이 하나인 GEMM(`M = 1` 또는 `N = 1`)은 GEMV로 실행한다
+(`execution.gemm_problem`). decode의 `x·W`, `q·Kᵀ`, `p·V`가 여기에 해당한다. GEMV template은 행렬을
+host 저장 순서 그대로 읽는다. 축소 축이 연속 축이면 `linalg.matvec`(`x·Wᵀ`, `q·Kᵀ`), 출력 축이 연속 축이면
+`linalg.vecmat`(`p·V`)이 된다(`lowering.generate_pim_gemv_template`의 `VECMAT`,
+[KV cache 공통 규칙](KVCache_Common.md) §3). 문제(`PIMProblem.matvec`)와 config의 의미는 두 형태가 같다
+(m = 출력, k = 축소 축).
 
 ### 2.2 왜 세 가지 변환인가
 
@@ -544,7 +548,7 @@ torch.compile(fn, backend=PIMInductorBackend(PIMTorchConfig(...)), fullgraph=Tru
     → gemm_problem           M = 1 또는 N = 1이면 matvec, 아니면 matmul
     → resolve_execution      kernel_target spec, config 선택 (§6.3), ConstraintEngine 검사
     → matmul: require_contiguous(A, B) → pim_gemm_template
-      matvec: stride 그대로 → pim_gemv_template
+      matvec: stride 그대로 → pim_gemv_template (행렬의 연속 축이 출력 축이면 VECMAT)
     → Triton source → TTIR → TTShared → PIM Common IR → UPMEM | AiMX
   출력 C[M, N] (CPU tensor)
 ```
