@@ -12,8 +12,13 @@ extern "C" {
 // 둘 다 DPU에 접근하지 않는다.
 #define UPMEM_MODEL_PACK 2
 #define UPMEM_MODEL_KV_WRITE 3
+// symbol 주소 공간의 MRAM 시작 (upmem_artifact.MRAM_BASE). addresses는 이 기준의 주소이고, DPU 코드의
+// MRAM 포인터는 MRAM 안 offset이다 (linker가 MRAM symbol 참조를 이 값을 뺀 값으로 고친다).
+#define UPMEM_MODEL_MRAM_BASE 0x08000000u
 
 struct upmem_model_kernel {
+    // phase program에서 이 kernel의 body 번호. 생성 host가 addresses와 함께 metadata 머리에 쓴다.
+    uint32_t kind;
     struct dpu_set_t set;
     struct dpu_set_t *dpus;
     uint32_t units;
@@ -50,7 +55,7 @@ struct upmem_model_kernel {
 };
 
 struct upmem_model_kernel *upmem_model_create(
-    uint32_t instances, uint32_t batch_size, const uint32_t *partitions,
+    uint32_t kind, uint32_t instances, uint32_t batch_size, const uint32_t *partitions,
     const uint32_t *device_mapping, const uint32_t *roles,
     const uint32_t *addresses, const uint32_t *sizes,
     const uint64_t *pool_bytes, uint32_t pool_count, uint32_t metadata_bytes,

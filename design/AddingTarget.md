@@ -188,7 +188,7 @@ target의 native runtime은 Device ABI([pim_device.h](../pim_backend/backend/pim
 |---|---|---|
 | `alignment`, `region_limit`, `first_unit`, `library` | compile time | operand bytes를 올릴 배수, region 하나의 bytes 상한, unit 0의 장치 번호, Device ABI를 구현한 native runtime |
 | `link(kernel, bundle, entry, launcher, arguments, physical_inputs)` | kernel compile | 생성 코드 적재, `kernel.operands = runtime.kernel_operands(kernel, library)` |
-| `place(kernel)` | compile time | `kernel.entries`로 open 전에 정할 것 (UPMEM: program link) |
+| `place(kernel)` | compile time | `kernel.entries`로 open 전에 정할 것 (UPMEM: phase program의 body 번호 `kind`와 binding 주소) |
 | `bind(plan, kernel)` | session 진입 | table 주소에 kernel handle/context 생성 |
 | `enter_phase(phase)` | phase 진입 (open 때는 첫 phase) | phase 실행 준비. state 1 operand가 있으면 host에 만들고 그 항목의 host 열을 채운다(AiMX chain). 전송은 Session이 한다. UPMEM은 phase program 적재 |
 | `pack(key, start, stop)`, `drop(packed)` | layer group 진입 | table 범위 안 group weight의 host 배치와 host 열 채우기, 해제 |

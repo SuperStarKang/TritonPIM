@@ -14,7 +14,14 @@ namespace upmem_codegen {
 // index travels as int32_t, as it did in the individual scalar transfers.
 // Explicit padding and packed/aligned declarations avoid depending on either
 // compiler's native struct layout. Every field still has natural alignment.
+//
+// A model kernel (--upmem-to-model-host, --upmem-to-model-device) starts its metadata with a
+// 16-byte header: the kernel kind, which picks its body in the phase program, and the MRAM
+// offsets of its three bindings, which the body reads instead of linked symbols. DPU code
+// holds MRAM pointers as offsets: the linker rewrites a reference to an MRAM symbol at
+// 0x08000000 + o (dpu.lds) to o.
 struct MetadataLayout {
+  static constexpr int64_t kHeaderBytes = 16;
   struct Field {
     StringRef symbol;
     Type type;
@@ -26,8 +33,11 @@ struct MetadataLayout {
   SmallVector<Field> fields;
   std::string symbol = "_pim_metadata";
   int64_t bytes = 0;
+  bool header = false;
 
-  LogicalResult init(ModuleOp module) {
+  LogicalResult init(ModuleOp module, bool withHeader = false) {
+    header = withHeader;
+    bytes = header ? kHeaderBytes : 0;
     unsigned suffix = 0;
     while (SymbolTable::lookupSymbolIn(module, symbol))
       symbol = "_pim_metadata_" + std::to_string(++suffix);
@@ -53,12 +63,21 @@ struct MetadataLayout {
     return nullptr;
   }
 
-  void emit(raw_ostream &os) const {
-    if (fields.empty())
+  // body: the struct of one body in a phase program, named through the program's PIM_BODY macro.
+  void emit(raw_ostream &os, bool body = false) const {
+    if (fields.empty() && !header)
       return;
+    std::string name = body ? "PIM_BODY(metadata)" : "_pim_metadata_t";
+    auto check = [&](const std::string &suffix) {
+      return body ? "PIM_BODY(metadata_" + suffix + ")" : "_pim_metadata_" + suffix;
+    };
     os << "#include <stddef.h>\n"
-       << "struct __attribute__((packed, aligned(8))) _pim_metadata_t {\n";
+       << "struct __attribute__((packed, aligned(8))) " << name << " {\n";
     int64_t cursor = 0;
+    if (header) {
+      os << "  uint32_t pim_kind;\n  uint32_t pim_address[3];\n";
+      cursor = kHeaderBytes;
+    }
     unsigned padding = 0;
     auto padTo = [&](int64_t end) {
       if (end != cursor)
@@ -77,12 +96,12 @@ struct MetadataLayout {
     // the generated sources, including with different host/DPU compilers.
     // The UPMEM stddef.h offsetof macro casts a pointer to size_t, which is not
     // an integer constant expression in C. Use the GCC/Clang builtin directly.
-    os << "typedef char _pim_metadata_size_check["
-       << "sizeof(struct _pim_metadata_t) == " << bytes << " ? 1 : -1];\n";
+    os << "typedef char " << check("size_check") << "["
+       << "sizeof(struct " << name << ") == " << bytes << " ? 1 : -1];\n";
     for (const Field &field : fields)
-      os << "typedef char _pim_metadata_" << field.name << "_check["
-         << "__builtin_offsetof(struct _pim_metadata_t, " << field.name << ") == "
-         << field.offset << " && sizeof(((struct _pim_metadata_t*)0)->"
+      os << "typedef char " << check(field.name + "_check") << "["
+         << "__builtin_offsetof(struct " << name << ", " << field.name << ") == "
+         << field.offset << " && sizeof(((struct " << name << "*)0)->"
          << field.name << ") == " << field.bytes << " ? 1 : -1];\n";
     os << "\n";
   }

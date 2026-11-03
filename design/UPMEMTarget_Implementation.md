@@ -34,7 +34,8 @@ Common 최종 IR: partition { place, broadcast/scatter, launch, gather }
 UPMEM IR: upmem.* + memref/scf/linalg/arith
     ├─ upmem-to-host        → Host C++: pool, 패킹, 전송, launch, 회수/합산
     ├─ upmem-to-model-host  → 모델 세션용 Host C++ (7.4절)
-    └─ upmem-to-device      → DPU C: MRAM/metadata 선언, WRAM, DMA, 계산, barrier
+    ├─ upmem-to-device      → DPU C: MRAM/metadata 선언, WRAM, DMA, 계산, barrier
+    └─ upmem-to-model-device → 모델 세션 phase program의 body 하나 (7.5절)
 ```
 
 ## 2. UPMEM Op
@@ -373,6 +374,19 @@ __host struct _pim_metadata_t _pim_metadata;   // DPU 쪽 선언
 필드는 `f<순번>`이고 주석에 `upmem.host_var` 심볼 이름이 붙는다. 정렬은 각 필드의 자연
 정렬이며 부족한 자리는 `_pad<i>` 배열로 채운다.
 
+모델 번역(`upmem-to-model-host`, `upmem-to-model-device`)은 필드 앞에 16 B 머리를 둔다
+(`MetadataLayout::init(module, /*withHeader=*/true)`). `pim_kind`는 phase program에서 body 번호,
+`pim_address[b]`는 binding b의 MRAM offset이다(7.5절).
+
+```c
+struct __attribute__((packed, aligned(8))) _pim_metadata_t {
+  uint32_t pim_kind;
+  uint32_t pim_address[3];
+  int32_t f0; // offset 16부터
+  ...
+};
+```
+
 ### 7.3 DPU 집합 확보와 계측
 
 **내용**
@@ -418,6 +432,7 @@ stage와 metadata만 채운다. 세션 쪽 동작은 [ModelRuntime 설계](Model
 - `UPMEM_MODEL_PACK`(2)과 `UPMEM_MODEL_KV_WRITE`(3)는 host만 쓰고 전송·launch를 하지 않는다. KV_WRITE의
   stage는 순차 tile loop로 원본 위치(`kv_axis` 0이면 행, 1이면 열)가 `[kv_lo, kv_hi)`인 원소만
   `kv_targets[job]`에 쓰고, 쓴 byte 구간을 `upmem_model_kv_span`으로 모은다.
+- job마다 metadata 머리에 `pim_kind = _model->kind`, `pim_address[b] = _model->addresses[b] − UPMEM_MODEL_MRAM_BASE`를 쓴다.
 
 **예시**
 
@@ -436,6 +451,61 @@ stage와 metadata만 채운다. 세션 쪽 동작은 [ModelRuntime 설계](Model
 
 `_job = _batch_slot × 논리 DPU 수 + _u`이고, stage·unstage의 host 원본은
 `_model->arguments[_instance × argument_count + i]`다.
+
+### 7.5 모델 세션용 Device 번역과 phase program
+
+**내용**
+
+`upmem-to-model-device`는 `main` 대신 phase program에 들어갈 body 하나를 낸다. 모든 이름은 program이
+정하는 `PIM_BODY(name)` 매크로를 거치고, MRAM binding은 `__mram_noinit` symbol이 아니라 metadata 머리의
+주소로 읽는다. program은 주소 없이 link되므로 phase 하나에 program 하나면 되고, config가 같은 kernel은
+layer가 달라도 같은 body다.
+
+**근거**
+
+- `UPMEMToDevice.cpp` `DeviceEmitter(model = true)`: WRAM 버퍼를 `struct PIM_BODY(wram)`의 field로,
+  metadata를 `struct PIM_BODY(metadata)`로, barrier를 `BARRIER_INIT(PIM_BODY(barrier), NR_TASKLETS)`로,
+  본문을 `static int PIM_BODY(run)(wram*, const metadata*)`로 낸다. MRAM binding은 3개여야 한다.
+- 주소는 `__mram_ptr T *pim_mram_<b> = (__mram_ptr T *)(uintptr_t)pim_metadata->pim_address[b]`이다. 값은 MRAM 안
+  offset이다. ELF의 MRAM symbol은 `0x08000000`부터 놓이지만(UPMEM `dpu.lds`), linker가 DPU 코드의 참조를 이 기준을
+  뺀 값으로 고치므로 DPU의 MRAM 포인터는 offset이다. 기준을 더한 값을 쓰면 DMA가 MRAM 밖을 가리켜 DPU fault가 난다.
+- [upmem_artifact.py](../pim_backend/backend/upmem_artifact.py) `_build_phase_program(bodies, nr_tasklets)`이
+  body k를 `#define PIM_BODY(name) pim_body<k>_##name`로 감싸 잇고, WRAM과 metadata를 union으로 겹친다.
+  program에 없는 kind는 `halt()`(DPU fault)다. `_check_device_elf`가 MRAM에 놓이는 segment·section이 없는지 본다.
+- 한 program은 `-DNR_TASKLETS` 하나로 build하므로 phase 안 kernel의 tasklet 수가 같아야 한다(`UPMEMDevice.place`).
+
+**예시**
+
+```c
+#define PIM_BODY(name) pim_body0_##name
+/* body 0: struct pim_body0_metadata, struct pim_body0_wram, pim_body0_run */
+#undef PIM_BODY
+#define PIM_BODY(name) pim_body1_##name
+/* body 1 */
+#undef PIM_BODY
+
+union pim_wram { struct pim_body0_wram b0; struct pim_body1_wram b1; };
+__dma_aligned union pim_wram pim_wram_arena;
+union pim_metadata { struct pim_body0_metadata b0; struct pim_body1_metadata b1; };
+__host union pim_metadata _pim_metadata;
+__host uint32_t _pim_model_active = 1;
+
+int main() {
+  if (!_pim_model_active) return 0;
+  switch (_pim_metadata.b0.pim_kind) {
+  case 0: return pim_body0_run(&pim_wram_arena.b0, &_pim_metadata.b0);
+  case 1: return pim_body1_run(&pim_wram_arena.b1, &_pim_metadata.b1);
+  }
+  halt();
+}
+```
+
+| | `upmem-to-device` | `upmem-to-model-device` |
+|---|---|---|
+| MRAM binding | `__mram_noinit T sym[n]` (주소는 link 때) | `pim_mram_<b>` = metadata 머리 offset (launch 때) |
+| WRAM | 전역 배열 | `struct PIM_BODY(wram)` field, program이 union |
+| metadata | `__host struct _pim_metadata_t _pim_metadata` | `struct PIM_BODY(metadata)`, program이 union |
+| 진입 | `main` | `PIM_BODY(run)`, program의 `main`이 kind로 고름 |
 
 ## 8. Device 계산과 DMA
 

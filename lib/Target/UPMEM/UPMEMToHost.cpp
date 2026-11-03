@@ -107,8 +107,11 @@ struct HostEmitter {
     });
     if (!host)
       return module.emitError("upmem-to-host: no host function");
-    if (failed(metadata.init(module)))
+    if (failed(metadata.init(module, /*withHeader=*/model)))
       return failure();
+    // phase program은 모든 body의 metadata를 이 이름의 union 하나로 둔다.
+    if (model && metadata.symbol != "_pim_metadata")
+      return module.emitError("model host requires the metadata symbol _pim_metadata");
     if (auto n = host->getAttrOfType<IntegerAttr>("upmem.host_threads"))
       threads = n.getInt();
     for (auto mram : module.getOps<upmem::MRAMOp>()) {
@@ -192,7 +195,7 @@ struct HostEmitter {
 
   // Kernel ABI의 operand 표 (pim_kernel_operand_*). MRAM binding마다 unit당 bytes, 값을 stage하는
   // host 인자 번호(없으면 -1), gather로 되돌리는 출력인지, kernel이 실행 사이에 스스로 두는 state인지
-  // (UPMEM은 없다), 그리고 MRAM symbol이다. 순서는 binding 번호(upmem.mram 선언 순서)다.
+  // (UPMEM은 없다)다. 순서는 binding 번호(upmem.mram 선언 순서)이고, metadata 머리의 주소도 이 순서다.
   LogicalResult emitOperandTable(ModuleOp module, func::FuncOp host,
                                  upmem::BindDevicesOp binding) {
     size_t count = bindingIndices.size();
@@ -261,6 +264,7 @@ struct HostEmitter {
       return failure();
     os() << "extern \"C\" {\n"
          << "// Kernel ABI operand 표 (binding 순서). argument는 값을 stage하는 host 인자 번호(없으면 -1)다.\n"
+         << "// binding의 MRAM 주소는 session이 memory table로 정해 metadata 머리로 보낸다.\n"
          << "uint32_t pim_kernel_operand_count = " << count << ";\n"
          << "int64_t pim_kernel_operand_bytes[] = {";
     llvm::interleaveComma(bytes, os());
@@ -270,9 +274,6 @@ struct HostEmitter {
     llvm::interleaveComma(outputs, os());
     os() << "};\nint64_t pim_kernel_operand_state[] = {";
     llvm::interleaveComma(SmallVector<int64_t>(count, 0), os());
-    os() << "};\nconst char *pim_kernel_operand_symbol[] = {";
-    for (auto [index, symbol] : llvm::enumerate(symbols))
-      os() << (index ? ", " : "") << "\"" << symbol << "\"";
     os() << "};\n}\n";
     return success();
   }
@@ -565,6 +566,13 @@ struct HostEmitter {
     emitCoords(counts, body, 1, depth + 2, "_u");
     e.indent(depth + 2);
     os() << "uint32_t _job = _batch_slot * " << units << " + _u;\n";
+    // metadata 머리: phase program에서 이 kernel의 body 번호와 binding의 MRAM offset.
+    // DPU 코드의 MRAM 포인터는 symbol 주소에서 MRAM 시작을 뺀 값이다.
+    e.indent(depth + 2);
+    os() << "_args[_job].pim_kind = _model->kind;\n";
+    e.indent(depth + 2);
+    os() << "for (int _b = 0; _b < 3; ++_b) _args[_job].pim_address[_b] = "
+            "_model->addresses[_b] - UPMEM_MODEL_MRAM_BASE;\n";
     for (Operation &op : body) {
       if (auto stage = dyn_cast<upmem::StageOp>(&op)) {
         if (!argumentIndices.count(stage.getSrc()))

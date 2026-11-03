@@ -238,7 +238,6 @@ def main():
         **{name: statistics.mean(step[name] for step in breakdowns[1:]) for name in breakdowns[0]},
         "kernels": [{"name": name, "mnk": list(mnk), "instances": decode_kernels[name, mnk].instance_count,
                     "calls_per_step": times["calls"] / run_steps,
-                    "program_load_ms": times["program_load_ms"] / run_steps,
                     "invoke_ms": times["invoke_ms"] / run_steps,
                     "kv_push_ms": times["kv_push_ms"] / run_steps}
                    for (name, mnk), times in kernel_times.items()],
@@ -307,7 +306,7 @@ def main():
     print("  " + " ".join(f"{name}={breakdown[name]:.1f}" for name in breakdowns[0]), flush=True)
     for kernel in breakdown["kernels"]:
         print(f"  {kernel['name']} mnk={tuple(kernel['mnk'])} x{kernel['instances']}: "
-              f"calls/step={kernel['calls_per_step']:.0f} program_load={kernel['program_load_ms']:.1f} "
+              f"calls/step={kernel['calls_per_step']:.0f} "
               f"invoke={kernel['invoke_ms']:.1f} kv_push={kernel['kv_push_ms']:.1f} ms/step", flush=True)
     print(f"token_ids={result['tokens']}", flush=True)
     print(f"text={report['text']!r}", flush=True)

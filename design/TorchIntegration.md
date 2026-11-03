@@ -263,7 +263,7 @@ Session은 operand bytes를 device의 `alignment`로 올려 table에 넣고, tab
 | state | slot마다 descriptor chain(state 1, phase 진입 때 Session이 보냄), PMM(state 2, 장치만 씀) | 0 (program은 IRAM) |
 | `alignment` | 256 KiB (`OPERAND_ALIGNMENT`) | 8 B (binding 크기 그대로) |
 | `region_limit` | `1023 × 2 MiB` | MRAM 용량 |
-| region 주소 (`pim_device_region_create`) | FPGA마다 `pim_malloc` + host shadow | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`_build_program`) |
+| region 주소 (`pim_device_region_create`) | FPGA마다 `pim_malloc` + host shadow | `MRAM_BASE + start`, 할당 없음. kernel은 launch마다 binding 주소를 metadata 머리로 받는다 (phase program) |
 
 ### 3.2 slot, group과 대응표
 
@@ -290,7 +290,7 @@ group 업로드는 unit마다 전송 한 번(UPMEM) 또는 region마다 전송 �
 
 ```text
 compile (PIMSession._place)
-  kernel마다 table 항목(kernel.entries) → device.place (UPMEM: program link, AiMX: 없음)
+  kernel마다 table 항목(kernel.entries) → device.place (UPMEM: phase body 번호 kind와 binding 주소, AiMX: 없음)
   table을 region으로 자름 (_chunks), group 순서 → GroupLoader
 
 open (PIMSession.__enter__, _bind)
@@ -302,6 +302,7 @@ open (PIMSession.__enter__, _bind)
            같은 phase·slot의 다른 layer kernel은 context를 공유. 종류·bytes, offset, job 수가 다르면 예외
   첫 phase 진입 (_load_phase)
     device.enter_phase(phase)
+      UPMEM: 처음 호출이면 모든 phase의 program build, 그 phase program 적재 (program_load_ms)
       AiMX : descriptor chain을 region host shadow에 만듦 (upload=3, 장치 접근 없음), state 항목 host 열 채움
     state 항목 _push (state_bytes)
 
@@ -316,8 +317,7 @@ run_model(phase) — phase가 바뀌면 _load_phase(phase), 그 뒤 layer마다
       AiMX : FPGA마다 thread, 장치·host 모두 이어진 항목은 copy 1회 (정렬 간격은 보내지 않음)
     groups = 1이고 weight가 region 여러 개에 걸치면: pack을 push로 미뤄 region 하나씩 pack → push → 해제
     prefetch=False: background pack 없이 group마다 들어갈 때 pack
-  kernel 실행
-  exit_layer: AiMX 없음, UPMEM은 그 layer kernel의 host pool 해제
+  kernel 실행 (UPMEM: host pool을 잡고 실행 직후 놓음, program 적재 없음)
 
 release (측정 경로, §4.1)
   모델만 해제 (GroupLoader 정리 → device.free). 장치는 남고 다시 prepare할 수 있다

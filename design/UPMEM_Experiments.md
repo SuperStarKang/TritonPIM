@@ -77,7 +77,7 @@ checkpoint 로드 (FP32) → 32 ModelPrefillLayer (INT8 weight)
 | --- | --- |
 | `cpu_ms` | tokenize + embedding + lm_head + CPU partition |
 | `weight_upload_ms` | group weight pack + push (cold 요청, 또는 groups > 1) |
-| `program_load_ms`, `kv_push_ms` | DPU program load, KV 전송 |
+| `program_load_ms`, `kv_push_ms` | phase program 적재(phase가 바뀔 때만), KV 전송 |
 | `h2d_ms`, `kernel_ms`, `d2h_ms`, `reduction_ms` | native 단계 |
 | `host_layout_ms` | 전송·launch·합산을 뺀 native 단계 (host pool 준비, layout 변환) |
 | `invoke_outside_native_ms`, `other_ms` | invoke 중 native 밖, 나머지 |

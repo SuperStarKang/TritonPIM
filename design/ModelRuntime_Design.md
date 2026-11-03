@@ -62,8 +62,8 @@ PIMSession.compile(phases)                       (장치 없음)
         session.compile_invocation               launch를 가로채 device.link → kernel.operands
       plan.compile_cpu                           CPU partition Inductor 컴파일, 출력 → 다음 layer 예제 입력
     plan_memory(resources, requirements)         메모리 table (bytes는 device.alignment로 올림)
-    _place                                       kernel.entries, device.place (UPMEM program link),
-                                                 group 순서 → GroupLoader, _chunks → region 분할
+    _place                                       kernel.entries, device.place (UPMEM: phase program의 body 번호 kind와
+                                                 binding 주소), group 순서 → GroupLoader, _chunks → region 분할
     │
 with session:                                    pim_device_open → unit 수 확인 → _bind
     _bind                                        unit·region마다 pim_device_region_create
@@ -138,6 +138,8 @@ host 열을 가진 그 phase의 state 항목을 `_push`로 보낸다. layer마�
   chain)는 phase 진입 때 다시 만들어 올린다.
   - AiMX `enter_phase`: chain을 region host shadow에 만들고(stub `upload=3`, 장치 접근 없음) 그 state 항목의 host
     열을 채운다. 전송은 Session이 다른 항목과 같은 `_push`로 한다(`state_bytes`).
+  - UPMEM `enter_phase`: MRAM에 state가 없다. 그 phase의 DPU program 하나를 IRAM에 적재한다. phase 안의 kernel은
+    모두 이 program의 body이므로 kernel 실행은 program을 적재하지 않는다(아래 "UPMEM phase program").
 - `group_order(memory)`: 한 요청이 들어가는 `(phase, group)` 순서.
 - `GroupLoader.enter`: 이미 올라간 key면 아무것도 하지 않는다. 아니면 pack 결과(background 결과 또는 즉시
   pack) → push → host 사본 해제 → 다음 key의 pack을 thread로 시작한다. callback은 Session의
@@ -174,6 +176,41 @@ run_model(phase)
 UPMEM kernel의 host pool(입력 배치, 출력 회수)은 `run`이 잡고 실행 직후 놓는다.
 `weight_pushes`는 weight 항목이 있는 group 업로드 수다.
 
+## UPMEM phase program
+
+**내용**
+UPMEM은 phase마다 DPU program 하나를 둔다. kernel의 DPU 코드(`--upmem-to-model-device`)는 `main`이 아니라
+body 하나이고, MRAM binding을 symbol이 아니라 metadata 머리의 주소로 읽는다. 그래서 program은 주소 없이
+link되고, config가 같은 kernel은 layer가 달라도 body 하나를 함께 쓴다. 생성 host는 launch마다 metadata 머리에
+kernel의 body 번호(`kind`)와 binding 주소를 쓴다.
+
+**근거**
+- `UPMEMDevice.link`: `kernel.device_source` = body 원본. `place`: phase의 body 목록에서 같은 원본을 찾아 `kernel.kind`를
+  정하고(없으면 추가), `kernel.addresses = MRAM_BASE + entry.offset`(binding 순서). phase 안의 tasklet 수가 다르면 `ValueError`.
+- 처음 `enter_phase`가 모든 phase의 program을 build한다(`upmem_artifact._build_phase_program`). body의 WRAM 버퍼와
+  metadata는 각각 union 하나로 겹치므로 program의 WRAM은 body들의 합이 아니라 가장 큰 body의 크기다.
+- metadata 머리 16 B: `uint32_t pim_kind; uint32_t pim_address[3];`(`MetadataLayout`, header). `pim_address`는 MRAM 안
+  offset(`entry.offset` = 주소 − `0x08000000`)이다. ELF의 MRAM symbol은 `0x08000000`부터 놓이지만(UPMEM `dpu.lds`),
+  linker는 DPU 코드의 MRAM 참조를 이 기준을 뺀 값으로 고친다(예: symbol `0x08006000` → 코드의 `move r0, 24576`).
+- program에 없는 kind면 `halt()`로 DPU fault가 나고 launch가 실패한다.
+- `program_loads`, `program_load_ms`는 phase 진입 때만 는다.
+
+**예시**
+
+```text
+phase "decode" program (phase.elf)
+  pim_body0_*  QKV   (layer 0..31이 같은 body, kind 0)
+  pim_body1_*  O     (kind 1)
+  pim_body2_*  QK^T  (kind 2) …
+  union pim_wram      { b0; b1; b2; … }   ← WRAM = max(body)
+  __host union pim_metadata _pim_metadata { b0; b1; … }
+  main: switch (_pim_metadata.b0.pim_kind) → pim_body<k>_run(&arena.b<k>, &_pim_metadata.b<k>)
+
+launch (생성 host)
+  _args[job] = { pim_kind = kind, pim_address = entry.offset ×3, f0, f1, … }
+  → upmem_model_metadata(_pim_metadata) → _pim_model_active → dpu_launch
+```
+
 ## 메모리 table과 region
 
 **내용**
@@ -199,7 +236,7 @@ offset 0                                              kv_base                cap
 
 | target | alignment | region_limit | state | region |
 |---|---|---|---|---|
-| UPMEM | 8 B | MRAM 용량 | 0 (program은 IRAM) | `MRAM_BASE + start`, 할당 없음. program은 compile 때 이 주소로 link (`place`) |
+| UPMEM | 8 B | MRAM 용량 | 0 (program은 IRAM) | `MRAM_BASE + start`, 할당 없음. kernel은 binding 주소를 metadata 머리로 받는다 |
 | AiMX | 256 KiB | 1023 × 2 MiB | descriptor chain(state 1), PMM(state 2) | FPGA마다 `pim_malloc`, host shadow 포함 |
 
 ## 전송: memory table의 host 열과 Device ABI
@@ -306,8 +343,8 @@ with session:
 `session.stats()`는 Session 통계(`kv_push_ms`, 전송 bytes, group 업로드, 장치 열고 닫은 수)와 device 통계를 합쳐
 돌려준다. `release()`한 모델의
 값도 누적된다. `stats(native=False)`는 native 호출 없이 Python 계수만 읽으므로 실행 구간 안에서 써도 시간을
-더하지 않는다. `kernel_times[(kernel 이름, (M, N, K))]`는 호출 수, `invoke_ms`, `kv_push_ms`(UPMEM은
-`program_load_ms`도)를 같은 이름·shape의 layer끼리 합친다.
+더하지 않는다. `kernel_times[(kernel 이름, (M, N, K))]`는 호출 수, `invoke_ms`, `kv_push_ms`를 같은 이름·shape의
+layer끼리 합친다.
 
 **근거**
 - `GROUP_LOAD_STATS`: `weight_uploads`, `pack_wall_ms`, `background_pack_ms`, `upload_wall_ms`, `group0_pack_ms`,
@@ -319,5 +356,5 @@ with session:
 | 출처 | 통계 |
 |---|---|
 | Session | `kv_push_ms`, `weight_bytes`, `kv_bytes`, `state_bytes`, `weight_pushes`, `resource_opens`, `resource_closes`, `GROUP_LOAD_STATS` |
-| UPMEM | `TransferStats`(`activation_bytes`, `output_bytes`, `metadata_bytes`, `launches`, `activation_hits`; native), `program_loads`, `device_compiles`, `program_load_ms`, `invoke_ms`, `kv_layout_check_ms` |
+| UPMEM | `TransferStats`(`activation_bytes`, `output_bytes`, `metadata_bytes`, `launches`, `activation_hits`; native), `program_loads`·`program_load_ms`(phase 진입), `device_compiles`(phase program build), `invoke_ms` |
 | AiMX | `invocations`, `run_wall_ms`, `chain_build_ms`, `concat_ms`, `background_concat_ms`, `pack_wait_ms`, `breakdown`(kernel 이름별 호출 수·wall·native 시간), `live_bytes`(native), `units` |

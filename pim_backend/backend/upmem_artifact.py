@@ -1,12 +1,13 @@
-"""UPMEM kernel artifacts: MRAM bindings of a compiled GEMM and its linked DPU program.
+"""UPMEM kernel artifacts: MRAM bindings of a model kernel and the DPU program of a phase.
 
 The model host of a kernel exports its bindings (Kernel ABI operand table,
-runtime.kernel_operands, and pim_kernel_operand_symbol).
+runtime.kernel_operands). Its DPU body (--upmem-to-model-device) reads the MRAM address
+of every binding from the metadata header, so one program per phase holds the bodies of
+all its kernels and is linked without addresses.
 """
 
 import ctypes
 import hashlib
-import json
 import struct
 import subprocess
 import tempfile
@@ -26,9 +27,8 @@ KV = 4
 
 @dataclass(frozen=True)
 class Binding:
-    """One MRAM binding of a model kernel: its symbol, per-DPU bytes and upmem_model role."""
+    """One MRAM binding of a model kernel: its per-DPU bytes and upmem_model role."""
 
-    symbol: str
     size: int
     role: int
 
@@ -39,7 +39,7 @@ class TransferStats(ctypes.Structure):
         "activation_bytes", "output_bytes", "metadata_bytes", "launches", "program_loads", "activation_hits")]
 
 
-def _check_device_elf(data, addresses):
+def _check_device_elf(data):
     if data[:7] != b"\x7fELF\x01\x01\x01":
         raise ValueError("resident UPMEM linking requires a little-endian ELF32 file")
     header = struct.unpack_from("<16sHHIIIIIHHHHHH", data)
@@ -60,41 +60,45 @@ def _check_device_elf(data, addresses):
                 and section[3] < MRAM_BASE + 64 * 1024 * 1024
                 and section[3] + section[5] > MRAM_BASE):
             raise ValueError("device ELF retains an MRAM allocation outside the resident address plan")
-    symbols = {}
-    for section in sections:
-        if section[1] != 2:
-            continue
-        strings = sections[section[6]]
-        names = data[strings[4]:strings[4] + strings[5]]
-        for offset in range(section[4], section[4] + section[5], section[9]):
-            name, address, _, _, _, _ = struct.unpack_from("<IIIBBH", data, offset)
-            symbols[names[name:names.index(b"\0", name)].decode()] = address
-    for symbol, address in addresses.items():
-        if symbols[symbol] != address:
-            raise ValueError(f"linker did not place {symbol} at {address:#x}")
 
 
-def _build_program(bundle, addresses, *, stats=None):
-    key = hashlib.sha256((bundle["device"] + "|resident-device-v1|"
-                          + str(bundle["nr_tasklets"])
-                          + json.dumps(addresses, sort_keys=True)).encode()).hexdigest()
-    cache = get_cache_manager(key)
-    path = cache.get_file("resident.elf")
+def _build_phase_program(bodies, nr_tasklets, *, stats):
+    """The DPU program of one phase. bodies[kind] is the --upmem-to-model-device source of the
+    kernels whose metadata header carries kind; main runs that body. The WRAM buffers and the
+    metadata of the bodies share one union each, so the program needs the largest body's WRAM."""
+    kinds = range(len(bodies))
+    lines = ["// phase program: main runs the body named by the metadata header (pim_kind)",
+             "#include <stdint.h>", "#include <mram.h>", "#include <defs.h>", ""]
+    for kind, body in enumerate(bodies):
+        lines += [f"#define PIM_BODY(name) pim_body{kind}_##name", body, "#undef PIM_BODY", ""]
+    lines += ["union pim_wram {", *[f"  struct pim_body{kind}_wram b{kind};" for kind in kinds], "};",
+              "__dma_aligned union pim_wram pim_wram_arena;", "",
+              "union pim_metadata {", *[f"  struct pim_body{kind}_metadata b{kind};" for kind in kinds], "};",
+              "__host union pim_metadata _pim_metadata;",
+              "__host uint32_t _pim_model_active = 1;", "",
+              "int main() {",
+              "  if (!_pim_model_active) return 0;",
+              "  // 모든 body의 metadata는 같은 머리(pim_kind, pim_address)로 시작한다.",
+              "  switch (_pim_metadata.b0.pim_kind) {",
+              *[f"  case {kind}: return pim_body{kind}_run(&pim_wram_arena.b{kind}, &_pim_metadata.b{kind});"
+                for kind in kinds],
+              "  }",
+              "  // 이 program에 없는 kind: DPU fault로 launch를 실패시킨다.",
+              "  halt();",
+              "}", ""]
+    source = "\n".join(lines)
+    cache = get_cache_manager(hashlib.sha256(f"{source}|{nr_tasklets}".encode()).hexdigest())
+    path = cache.get_file("phase.elf")
     if path is not None:
-        _check_device_elf(Path(path).read_bytes(), addresses)
+        _check_device_elf(Path(path).read_bytes())
         return path
     with tempfile.TemporaryDirectory() as build_dir:
-        source = Path(build_dir, "device.c")
-        binary = Path(build_dir, "resident.elf")
-        source.write_text(bundle["device"])
-        subprocess.check_call([
-            "dpu-upmem-dpurte-clang", "-O2", f'-DNR_TASKLETS={bundle["nr_tasklets"]}',
-            str(source), *[f"-Wl,--defsym={name}={address:#x}"
-                          for name, address in addresses.items()], "-o", str(binary),
-        ])
+        source_path = Path(build_dir, "phase.c")
+        binary = Path(build_dir, "phase.elf")
+        source_path.write_text(source)
+        subprocess.check_call(["dpu-upmem-dpurte-clang", "-O2", f"-DNR_TASKLETS={nr_tasklets}",
+                               str(source_path), "-o", str(binary)])
         data = binary.read_bytes()
-        _check_device_elf(data, addresses)
-        path = cache.put(data, "resident.elf", binary=True)
-        if stats is not None:
-            stats["device_compiles"] += 1
-        return path
+        _check_device_elf(data)
+        stats["device_compiles"] += 1
+        return cache.put(data, "phase.elf", binary=True)

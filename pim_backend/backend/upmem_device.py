@@ -1,11 +1,16 @@
-"""UPMEM device of a PIMSession: kernel programs and their generated host code.
+"""UPMEM device of a PIMSession: phase programs and the generated host code of kernels.
 
-Compile time (link, place) builds the model host of every kernel and links its DPU
-program at the MRAM addresses of the memory table without the DPUs. The session opens
-the DPU set and its regions through the Device ABI of libupmem_runtime.so (pim_device.h);
-bind() creates the native kernel handles on it. Every DPU has the same MRAM layout, so a
-region is the table range itself at MRAM_BASE + offset and needs no allocation. Programs
-live in IRAM, so the MRAM table holds no state.
+Compile time (link, place) builds the model host and the DPU body of every kernel and
+gives the kernel its kind, the number of its body in the program of its phase; kernels
+with the same body share it. The session opens the DPU set and its regions through the
+Device ABI of libupmem_runtime.so (pim_device.h); bind() creates the native kernel handles
+on it with the kind and the MRAM addresses of the kernel's table entries; the generated
+host sends the kind and the MRAM offsets (address - MRAM_BASE) in the metadata header of
+every launch. The first enter_phase builds
+one DPU program per phase, and enter_phase loads the program of the phase, so running a
+kernel loads nothing. Every DPU has the same MRAM layout, so a region is the table range
+itself at MRAM_BASE + offset and needs no allocation. Programs live in IRAM, so the MRAM
+table holds no state.
 
 pack lays a group's weights out in the kernels' host pools; the host column of a weight
 entry points every DPU at its pool block, so DPUs that hold the same weights share one
@@ -28,7 +33,7 @@ from .residency import (
 )
 from .runtime import kernel_operands
 from .upmem_artifact import (
-    INPUT, KV, MRAM_BASE, OUTPUT, WEIGHT, Binding, TransferStats, _build_program,
+    INPUT, KV, MRAM_BASE, OUTPUT, WEIGHT, Binding, TransferStats, _build_phase_program,
 )
 
 
@@ -84,7 +89,7 @@ class UPMEMDevice:
         uints = ctypes.POINTER(uint)
         signatures = {
             "upmem_runtime_load": ([ctypes.c_char_p], ctypes.c_int),
-            "upmem_model_create": ([uint, uint, uints, uints, uints, uints, uints,
+            "upmem_model_create": ([uint, uint, uint, uints, uints, uints, uints, uints,
                                     ctypes.POINTER(ctypes.c_uint64), uint, uint, uint], pointer),
             "upmem_model_arguments": ([pointer, ctypes.POINTER(pointer), uint], None),
             "upmem_model_stats": ([pointer, ctypes.POINTER(TransferStats)], None),
@@ -107,9 +112,14 @@ class UPMEMDevice:
         self.kernels = []
         # 해제한 kernel handle의 native 전송 통계 (release한 모델까지 합친다)
         self.closed = {name: 0 for name, _ in TransferStats._fields_}
-        # program_load_ms는 kernel 실행 전 IRAM program 적재 시간, invoke_ms는 host pool 준비부터
+        # program_load_ms는 phase 진입 시 IRAM program 적재 시간, invoke_ms는 host pool 준비부터
         # 입력 전송·실행·출력 회수까지 native 호출 시간이다.
         self.totals = {"program_loads": 0, "device_compiles": 0, "program_load_ms": 0.0, "invoke_ms": 0.0}
+        # phase -> DPU body 원본 목록 (번호가 kind)과 그 tasklet 수. place가 채운다.
+        self.phase_bodies = {}
+        self.phase_tasklets = {}
+        # phase -> DPU program 경로. 처음 enter_phase가 모든 phase를 build한다.
+        self.programs = {}
         # key/value cache의 host 사본: DPU마다 MRAM [kv_base, capacity)에 있어야 할 bytes를 잇달아 둔
         # pim_device_image. 처음 쓸 때 만든다.
         self.kv_shadow = None
@@ -126,16 +136,25 @@ class UPMEMDevice:
         # memory table 종류와 unit당 bytes (생성 model host의 operand 표). 입력·출력 scratch는 모든
         # kernel이 같은 영역을 처음부터 쓰고, cache operand는 그 layer의 KEY/VALUE 영역을 읽는다.
         kernel.operands = kernel_operands(kernel, kernel.library)
-        # binding = operand 표의 MRAM symbol과 upmem_model 역할. 순서가 생성 host의 binding 번호다.
-        symbols = (ctypes.c_char_p * len(kernel.operands)).in_dll(kernel.library, "pim_kernel_operand_symbol")
-        kernel.bindings = tuple(Binding(symbol.decode(), size, KIND_ROLES[kind])
-                                for symbol, (kind, size) in zip(symbols, kernel.operands))
+        # operand 표의 순서가 생성 host의 binding 번호이고, metadata 머리의 주소 순서다.
+        kernel.bindings = tuple(Binding(size, KIND_ROLES[kind]) for kind, size in kernel.operands)
+        # phase program에 들어갈 DPU body. binding의 MRAM 주소는 metadata 머리로 받는다.
+        kernel.device_source = _run_translate(bundle["target_ir"], "--upmem-to-model-device")
 
     def place(self, kernel):
-        """Link the kernel's DPU program at the MRAM addresses of its table entries."""
-        kernel.addresses = {binding.symbol: MRAM_BASE + entry.offset
-                            for binding, entry in zip(kernel.bindings, kernel.entries)}
-        kernel.program = _build_program(kernel.bundle, kernel.addresses, stats=self.totals)
+        """Give the kernel its body in the program of its phase (kind) and the MRAM addresses
+        of its table entries."""
+        phase = kernel.entries[0].phase
+        bodies = self.phase_bodies.setdefault(phase, [])
+        if kernel.device_source not in bodies:
+            bodies.append(kernel.device_source)
+        kernel.kind = bodies.index(kernel.device_source)
+        # program 하나는 -DNR_TASKLETS 하나로 build한다.
+        tasklets = self.phase_tasklets.setdefault(phase, kernel.bundle["nr_tasklets"])
+        if tasklets != kernel.bundle["nr_tasklets"]:
+            raise ValueError(f"{phase}: kernel {kernel.name} uses {kernel.bundle['nr_tasklets']} tasklets, "
+                             f"the other kernels of the phase {tasklets}")
+        kernel.addresses = tuple(MRAM_BASE + entry.offset for entry in kernel.entries)
 
     def bind(self, plan, kernel):
         uint = ctypes.c_uint32
@@ -145,24 +164,28 @@ class UPMEMDevice:
         metadata_bytes = uint.in_dll(kernel.library, "pim_model_metadata_bytes").value
         config = kernel.config
         kernel.handle = self.library.upmem_model_create(
-            kernel.instance_count, kernel.p_b,
+            kernel.kind, kernel.instance_count, kernel.p_b,
             (uint * 3)(config.p_m, config.p_n, config.p_k), mapping,
             (uint * 3)(*(binding.role for binding in kernel.bindings)),
-            (uint * 3)(*(kernel.addresses[binding.symbol] for binding in kernel.bindings)),
+            (uint * 3)(*kernel.addresses),
             (uint * 3)(*(binding.size for binding in kernel.bindings)),
             pool_bytes, pool_count, metadata_bytes, len(kernel.scalar_arguments),
         )
-        # 처음 묶는 kernel의 program을 적재해 둔다. 전송은 늘 program이 적재된 DPU에 한다
-        # (이전에는 group 전송 직전에 그 group 첫 kernel의 program을 적재했다).
-        if not self.kernels:
-            self._load_program(kernel)
         self.kernels.append(kernel)
         kernel.arguments = (ctypes.c_void_p * (kernel.instance_count * len(kernel.scalar_arguments)))()
         kernel.physical_mapping = (uint * self.num_units)()
         self.library.upmem_model_mapping(kernel.handle, kernel.physical_mapping)
 
     def enter_phase(self, phase):
-        """UPMEM keeps no state in MRAM; run() loads each kernel's program."""
+        """Load the DPU program of the phase. The first call builds the programs of every phase,
+        so running the model compiles nothing. The session enters the first phase at open,
+        before any transfer, so transfers always reach DPUs with a program loaded."""
+        if not self.programs:
+            self.programs = {name: _build_phase_program(bodies, self.phase_tasklets[name], stats=self.totals)
+                             for name, bodies in self.phase_bodies.items()}
+        start = time.perf_counter_ns()
+        self.totals["program_loads"] += self.library.upmem_runtime_load(self.programs[phase].encode())
+        self.totals["program_load_ms"] += (time.perf_counter_ns() - start) / 1e6
 
     def pack(self, key, start, stop):
         """Lay the weights of the group's kernels in the table range [start, stop) out in their pools
@@ -194,9 +217,6 @@ class UPMEMDevice:
     def drop(self, packed):
         for kernel in packed:
             self.library.upmem_model_pools_release(kernel.handle)
-
-    def _load_program(self, kernel):
-        self.totals["program_loads"] += self.library.upmem_runtime_load(kernel.program.encode())
 
     def _invoke(self, kernel, matrices, output, *, upload_weights=0):
         argument_count = len(kernel.scalar_arguments)
@@ -244,18 +264,12 @@ class UPMEMDevice:
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()
         self.library.upmem_model_pools_acquire(kernel.handle)
-        acquired = time.perf_counter_ns()
-        self._load_program(kernel)
-        loaded = time.perf_counter_ns()
         self._invoke(kernel, matrices, output)
-        end = time.perf_counter_ns()
+        invoke_ms = (time.perf_counter_ns() - start) / 1e6
         # 이번 실행의 host pool(입력 배치, 출력 회수)을 놓는다. 다음 실행이 다시 잡는다.
         self.library.upmem_model_pools_release(kernel.handle)
-        load_ms = (loaded - acquired) / 1e6
-        invoke_ms = (end - loaded + acquired - start) / 1e6
-        self.totals["program_load_ms"] += load_ms
         self.totals["invoke_ms"] += invoke_ms
-        return {"program_load_ms": load_ms, "invoke_ms": invoke_ms}
+        return {"invoke_ms": invoke_ms}
 
     def _native(self):
         totals = dict(self.closed)
@@ -271,6 +285,9 @@ class UPMEMDevice:
         for kernel in self.kernels:
             self.library.upmem_model_close(kernel.handle)
         self.kernels.clear()
+        self.phase_bodies.clear()
+        self.phase_tasklets.clear()
+        self.programs.clear()
         if self.kv_shadow is not None:
             self.library.pim_device_image_destroy(self.kv_shadow, self.num_units * self.session.memory.kv_bytes)
             self.kv_shadow = None

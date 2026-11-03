@@ -15,12 +15,13 @@ static void *model_allocate(size_t bytes) {
 }
 
 struct upmem_model_kernel *upmem_model_create(
-    uint32_t instances, uint32_t batch_size, const uint32_t *partitions,
+    uint32_t kind, uint32_t instances, uint32_t batch_size, const uint32_t *partitions,
     const uint32_t *device_mapping, const uint32_t *roles,
     const uint32_t *addresses, const uint32_t *sizes,
     const uint64_t *pool_bytes, uint32_t pool_count, uint32_t metadata_bytes,
     uint32_t argument_count) {
     struct upmem_model_kernel *kernel = model_allocate(sizeof(*kernel));
+    kernel->kind = kind;
     kernel->set = upmem_session_devices();
     kernel->units = upmem_session_num_units();
     kernel->logical_units = partitions[0] * partitions[1] * partitions[2];
