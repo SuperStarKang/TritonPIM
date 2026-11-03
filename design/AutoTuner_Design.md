@@ -168,8 +168,9 @@ seed, constraint, feature는 [model.py](../pim_backend/autotuner/model.py)의 `T
 | `unit_capacity` | 제약 | `banks_per_unit × bank_capacity`(기본 60 MiB) | 같음 |
 | `num_units` | Partition | profile 값(기본 2048) | profile 값(기본 `/dev/pl_dma*` 수) |
 | `mapping_reason(p)` | Partition | 없음 | 없음(split-K `p_k > 1` 허용) |
-| `resident_operand_reason` | 모델 kv kernel 제약 | 없음 | matmul: 상주 B의 저장 크기 `tile_k·⌈group_k⌉₂₅₆ × tile_n·⌈group_n⌉₄₀₉₆`가 `⌈K⌉₂₅₆ × ⌈N⌉₄₀₉₆`와 다르면 거부 |
-| `resident_operand_config` | 모델 kv kernel 초기 후보 | None | Group `(batch, min(4096, ⌈N⌉_block_n), min(256, ⌈K⌉_block_k))`/Block, Tile이 문제 전체를 덮고 P=(1,1,1) |
+| `resident_operand_reason(problem, config, operand, transposed, instances)` | 모델 kv kernel 제약 | `resident_operand_config`와 다른 config는 거부 | matmul: 상주 B의 저장 크기 `tile_k·⌈group_k⌉₂₅₆ × tile_n·⌈group_n⌉₄₀₉₆`가 `⌈K⌉₂₅₆ × ⌈N⌉₄₀₉₆`와 다르면 거부 |
+| `resident_operand_config(problem, operand, transposed, instances)` | 모델 kv kernel config (경로와 관계없이 이것) | matvec B operand만. P = num_units // instances(위치 축), DPU당 위치 R = 위치 / P, Group `KV_GROUP` 16 위치, Tile R/16, round 1. 전치(QK) `(8,1,16, 2,1,f/16, R/16,1,1, P,1,1)`, 아니면(SV, vecmat) `(8,1,16, f/8,1,1, 1,1,R/16, 1,1,P)`. 위치가 16·P의 배수가 아니면 `ValueError` | Group `(batch, min(4096, ⌈N⌉_block_n), min(256, ⌈K⌉_block_k))`/Block, Tile이 문제 전체를 덮고 P=(1,1,1) |
+| `kv_flush_positions(instances)`, `kv_capacity_unit(instances)` | 모델 예제의 tail과 capacity ([KV cache 공통 규칙](KVCache_Common.md) §5) | `num_units // instances`, 16 × 그 값 | 16, 16 |
 | `physical_pressure(plans)` | 측정 후 feature | 할당 합 / unit 용량 | bank interleave 바이트 / bank 용량 |
 | `launch_timing_name` | 단일 unit 측정 | `kernel` | `invoke` |
 | `gemm_profile_spec` | 단일 unit 측정 | Block (8,16,16), int8→int32, Group (lanes/8, 2, 1) | Block `(min(8,batch),16,16)`, fp16→fp32, Group = 연산 단위 / Block |

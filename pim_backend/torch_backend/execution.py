@@ -127,15 +127,16 @@ def resolve_execution(torch_config, problem):
         torch_config=torch_config)
 
 
-def select_layer_config(problem, target, torch_config, instance_count, *, has_weights, resident_kv):
+def select_layer_config(problem, target, torch_config, instance_count, *, has_weights, kv):
     """Choose an existing configuration after the session has acquired its units.
 
-    A kernel that reads the key/value cache in place (resident_kv) needs every unit's
-    part of the cache in memory at once: one M/N/K round and every instance in one
-    batch round.
+    A kernel that reads the key/value cache in place (kv, its (operand, kind, transposed))
+    needs every unit's part of the cache in memory at once: one M/N/K round, every instance
+    in one batch round, and the target's rule for the cache operand.
     """
+    model = target_model(target)
     # 측정 기록은 GEMM마다 compile한 target(AiMX GEMM batch)으로 저장되어 있다.
-    target = target_model(target).kernel_target(problem)
+    target = model.kernel_target(problem)
     if torch_config.config is not None:
         candidates = ((torch_config.config, 0.0),)
     elif torch_config.autotune_cache_path is not None:
@@ -166,11 +167,16 @@ def select_layer_config(problem, target, torch_config, instance_count, *, has_we
         units = config.p_m * config.p_n * config.p_k
         p_b = min(instance_count, target.common_profile.num_units // units)
         rounds = (instance_count + p_b - 1) // p_b
-        if resident_kv and (hierarchy.scheduling_rounds != 1 or rounds != 1):
-            rejected.append((config.key(), (
-                f"a resident key/value cache operand requires one M/N/K round and one batch round; "
-                f"got rounds {hierarchy.rounds} and {rounds} batch rounds")))
-            continue
+        if kv is not None:
+            if hierarchy.scheduling_rounds != 1 or rounds != 1:
+                rejected.append((config.key(), (
+                    f"a resident key/value cache operand requires one M/N/K round and one batch round; "
+                    f"got rounds {hierarchy.rounds} and {rounds} batch rounds")))
+                continue
+            reason = model.resident_operand_reason(problem, config, kv[0], kv[2], instance_count)
+            if reason is not None:
+                rejected.append((config.key(), reason))
+                continue
         choices.append((rounds * cost, config, p_b, rounds, hierarchy.rounds))
     if not choices:
         raise ValueError(

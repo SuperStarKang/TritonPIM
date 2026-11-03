@@ -30,6 +30,11 @@ group are therefore one contiguous range, so a group upload is one transfer per
 unit. Every kernel uses the scratch from its start, so each scratch part is as
 large as its largest kernel.
 
+A target that sends the cache a position row at a time (plan_memory kv_row_bytes, the UPMEM
+placement of design/KVCache_Common.md §7) also gets one entry per row of every cache region,
+("kv_row", layer, kind, row): the same unit offset on every unit, whose host column points
+every unit at the host cache row that unit keeps there.
+
 The table also has a host column (MemoryTable.hosts): for an entry whose bytes are on the
 host, the address of those bytes on every unit. Units that receive the same bytes share
 one address. A transfer is a run of entries (or part of one) read with their host column
@@ -47,6 +52,9 @@ OUTPUT = "output"
 # key/value cache 항목, 그리고 그 영역을 그대로 읽는 kernel operand
 KEY = "key"
 VALUE = "value"
+# cache 영역의 한 줄 항목 ("kv_row", layer, kind, row): 모든 unit에서 같은 offset. unit마다 어느
+# 위치의 줄인지는 target이 정하고 host 열이 가리킨다.
+KV_ROW = "kv_row"
 
 
 def token_rows(cache, positions, start, stop):
@@ -264,7 +272,7 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot)
                        kv_state_end + scratch - base)
 
 
-def plan_memory(resources, requirements, *, shared_slot=False):
+def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None):
     """The memory table that fits one unit.
 
     requirements maps each phase, in execution order, to its kernel requirements.
@@ -273,6 +281,8 @@ def plan_memory(resources, requirements, *, shared_slot=False):
     model without them has no cache on the device. The phases before the first one
     that reads the cache may use the whole unit. Every kernel is assumed to occupy
     the first unit, so kernel sums bound the most loaded unit.
+    kv_row_bytes, from a target that sends the cache a row at a time, splits every cache
+    region into ("kv_row", layer, kind, row) entries of that many bytes.
     """
     # (layer, KEY/VALUE) -> unit당 bytes. 같은 영역을 읽는 kernel은 모두 같은 bytes여야 한다.
     regions = {}
@@ -297,6 +307,14 @@ def plan_memory(resources, requirements, *, shared_slot=False):
         kv_base -= regions[layer, kind]
         entries[("kv", layer, kind)] = MemoryEntry(
             kind, None, layer, None, None, None, None, kv_base, regions[layer, kind])
+        if kv_row_bytes is None:
+            continue
+        if regions[layer, kind] % kv_row_bytes:
+            raise ValueError(f"layer {layer} {kind} cache of {regions[layer, kind]} bytes per unit is not "
+                             f"whole rows of {kv_row_bytes} bytes")
+        for row in range(regions[layer, kind] // kv_row_bytes):
+            entries[("kv_row", layer, kind, row)] = MemoryEntry(
+                KV_ROW, None, layer, None, None, None, None, kv_base + row * kv_row_bytes, kv_row_bytes)
     kv_bytes = resources.capacity_bytes - kv_base
     if kv_base < 0:
         raise ValueError(f"the key/value cache needs {kv_bytes} bytes per unit; "

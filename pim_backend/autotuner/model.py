@@ -156,14 +156,25 @@ class TargetModel:
         """Target allocation limits other than the unit capacity."""
         return None
 
-    def resident_operand_reason(self, problem, config):
-        """Why the B operand, kept resident (the key/value cache), would be stored with more
-        padding than its own extent needs."""
+    def kv_flush_positions(self, instances):
+        """Cache positions sent at once, so that every transfer unit gets the same bytes
+        (design/KVCache_Common.md §5); instances is the cache kernel's instance count."""
+        raise NotImplementedError(f"{type(self).__name__} defines no key/value cache flush rule")
+
+    def kv_capacity_unit(self, instances):
+        """The cache capacity (positions) is a multiple of this."""
+        raise NotImplementedError(f"{type(self).__name__} defines no key/value cache capacity rule")
+
+    def resident_operand_reason(self, problem, config, operand, transposed, instances):
+        """Why the resident operand (the key/value cache) cannot be kept with config.
+
+        operand is its GEMM operand index, transposed whether it is the transpose of the cache
+        window, and instances the GEMMs of the kernel, which all run in one batch round."""
         return None
 
-    def resident_operand_config(self, problem):
-        """A config whose resident B has no extra padding, one device and one round; None if
-        the target has no such rule."""
+    def resident_operand_config(self, problem, operand, transposed, instances):
+        """The config the target keeps the resident operand with; None if the target has no
+        such rule."""
         return None
 
     def access_allocations(self, problem, config):
@@ -242,6 +253,51 @@ class UPMEMModel(TargetModel):
                 "나누어떨어지지 않는다")
         return None
 
+    # key/value cache 배치 (design/KVCache_Common.md §7). head 하나에 DPU num_units // instances개이고,
+    # 위치 p는 DPU (p mod 그 수)로 간다(폭 1). kernel이 보는 행 순서는 DPU 우선이므로 DPU 하나의 위치들이
+    # Execution Tile 하나이고 round는 1이다. DPU당 위치 수는 Group KV_GROUP의 배수다 (QK는 tasklet이
+    # 위치 행을, SV는 Block k가 위치를 나눈다).
+    KV_GROUP = 16
+
+    def kv_flush_positions(self, instances):
+        """One position per DPU of a head group (width 1): each flush gives every DPU one row
+        of every cache matrix."""
+        units = self.num_units // instances
+        if units < 1:
+            raise ValueError(f"{instances} cache instances exceed {self.num_units} DPUs")
+        return units
+
+    def kv_capacity_unit(self, instances):
+        return self.KV_GROUP * self.kv_flush_positions(instances)
+
+    def resident_operand_config(self, problem, operand, transposed, instances):
+        """Every DPU of a head group keeps its positions (p mod DPUs) as one Execution Tile of
+        KV_GROUP-position Block Groups, the head dimension whole."""
+        if problem.compute_kind != "matvec" or operand != 1:
+            raise ValueError("UPMEM keeps the key/value cache as the B operand of a one-row GEMV")
+        block_m, _, block_k = TRITON_BLOCK
+        # GEMV 문제의 m은 출력, k는 축소 축이다. B가 cache window의 전치(QK)면 m이, 아니면(SV) k가 위치다.
+        positions, features = (problem.M, problem.K) if transposed else (problem.K, problem.M)
+        feature_block = block_k if transposed else block_m
+        unit = self.kv_capacity_unit(instances)
+        if positions % unit or features % feature_block:
+            raise ValueError(f"cache of {positions} positions x {features} features: positions must be a "
+                             f"multiple of {unit} ({self.KV_GROUP} on each of {unit // self.KV_GROUP} DPUs "
+                             f"per head) and features of {feature_block}")
+        devices = self.kv_flush_positions(instances)
+        groups = positions // devices // self.KV_GROUP
+        if transposed:
+            return PIMConfig(block_m, 1, block_k, self.KV_GROUP // block_m, 1, features // block_k,
+                             groups, 1, 1, devices, 1, 1)
+        return PIMConfig(block_m, 1, block_k, features // block_m, 1, self.KV_GROUP // block_k,
+                         1, 1, groups, 1, 1, devices)
+
+    def resident_operand_reason(self, problem, config, operand, transposed, instances):
+        expected = self.resident_operand_config(problem, operand, transposed, instances)
+        if config.key() != expected.key():
+            return f"UPMEM keeps the key/value cache with the placement config {expected.key()}"
+        return None
+
 
 class AiMXModel(TargetModel):
     launch_timing_name = "invoke"
@@ -315,7 +371,7 @@ class AiMXModel(TargetModel):
             return "AiMX host buffer는 bfloat16/float16/float32여야 한다"
         return None
 
-    def resident_operand_reason(self, problem, config):
+    def resident_operand_reason(self, problem, config, operand, transposed, instances):
         if problem.compute_kind != "matmul":
             return None
         _, group_n, group_k = group_extent(config)
@@ -328,7 +384,14 @@ class AiMXModel(TargetModel):
                     f"{_round_up(problem.K, 256)} x {_round_up(problem.N, 4096)}")
         return None
 
-    def resident_operand_config(self, problem):
+    def kv_flush_positions(self, instances):
+        """16 positions: one 32 B burst (BF16) per key row; FPGAs take their writes independently."""
+        return 16
+
+    def kv_capacity_unit(self, instances):
+        return 16
+
+    def resident_operand_config(self, problem, operand, transposed, instances):
         # Group: m는 batch 행, n은 N(4096 이하면 전체, 넘으면 4096), k는 K(256 이하면 전체, 넘으면 256).
         # Tile이 문제 전체를 덮는다. Group은 그 축의 Block 수를 넘을 수 없다(ConstraintEngine).
         block_m, block_n, block_k = self.block(problem)

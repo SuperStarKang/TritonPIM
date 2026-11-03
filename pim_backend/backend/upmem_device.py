@@ -14,8 +14,15 @@ table holds no state.
 
 pack lays a group's weights out in the kernels' host pools; the host column of a weight
 entry points every DPU at its pool block, so DPUs that hold the same weights share one
-block. The key/value cache has one host copy of the range [kv_base, capacity) per DPU;
-the host column of a cache entry points every DPU into its copy.
+block.
+
+The key/value cache (kv_rows, design/KVCache_Common.md §7): an instance of a cache kernel
+takes the DPUs of its head group, and position p is on DPU p mod (DPUs per head) as row
+p ÷ (DPUs per head) of that DPU's tile, for K and V alike: both tiles are [position,
+head_dim] in host order (QK a matvec over K, SV a vecmat over V). Every row has a table
+entry at the same MRAM offset on every DPU, whose host column points each DPU at the host
+cache row it keeps there, so a flush of (DPUs per head) positions sends one row of every
+cache matrix to every DPU straight from the host cache.
 """
 
 import ctypes
@@ -29,7 +36,7 @@ from triton.runtime.cache import get_cache_manager
 
 from .compiler import _run_translate
 from .residency import (
-    INPUT as INPUT_KIND, KEY, OUTPUT as OUTPUT_KIND, VALUE, WEIGHT as WEIGHT_KIND, token_rows,
+    INPUT as INPUT_KIND, KEY, OUTPUT as OUTPUT_KIND, VALUE, WEIGHT as WEIGHT_KIND,
 )
 from .runtime import kernel_operands
 from .upmem_artifact import (
@@ -42,8 +49,6 @@ KIND_ROLES = {WEIGHT_KIND: WEIGHT, INPUT_KIND: INPUT, OUTPUT_KIND: OUTPUT, KEY: 
 
 # upmem_model.h UPMEM_MODEL_PACK: weight를 pool에 배치만 하고 보내지 않는다.
 PACK = 2
-# upmem_model.h UPMEM_MODEL_KV_WRITE: cache operand의 위치 범위만 host 사본에 쓴다.
-KV_WRITE = 3
 
 
 def _build_model_host(bundle, runtime_path):
@@ -98,10 +103,6 @@ class UPMEMDevice:
             "upmem_model_pools_acquire": ([pointer], None),
             "upmem_model_pools_release": ([pointer], None),
             "upmem_model_unit_hosts": ([pointer, uint, pointer], None),
-            "upmem_model_kv_write": ([pointer, pointer, ctypes.c_uint64, ctypes.c_uint64, uint,
-                                      ctypes.c_int64, ctypes.c_int64, ctypes.c_int64], None),
-            "upmem_model_kv_written": ([pointer, ctypes.POINTER(ctypes.c_uint64),
-                                        ctypes.POINTER(ctypes.c_uint64)], None),
         }
         for name, (arguments, returns) in signatures.items():
             function = getattr(self.library, name)
@@ -120,9 +121,11 @@ class UPMEMDevice:
         self.phase_tasklets = {}
         # phase -> DPU program 경로. 처음 enter_phase가 모든 phase를 build한다.
         self.programs = {}
-        # key/value cache의 host 사본: DPU마다 MRAM [kv_base, capacity)에 있어야 할 bytes를 잇달아 둔
-        # pim_device_image. 처음 쓸 때 만든다.
-        self.kv_shadow = None
+        # key/value cache 배치 (kv_rows): flush 위치 수(head 하나의 DPU 수)와 DPU당 줄 수
+        self.kv_flush_positions = None
+        self.kv_device_rows = None
+        # cache kernel -> (host cache 주소, 줄마다 DPU별 host 주소 [줄, DPU]). 요청마다 cache가 바뀌면 다시 채운다.
+        self.kv_hosts = {}
 
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs):
         kernel.bundle = bundle
@@ -140,6 +143,48 @@ class UPMEMDevice:
         kernel.bindings = tuple(Binding(size, KIND_ROLES[kind]) for kind, size in kernel.operands)
         # phase program에 들어갈 DPU body. binding의 MRAM 주소는 metadata 머리로 받는다.
         kernel.device_source = _run_translate(bundle["target_ir"], "--upmem-to-model-device")
+
+    def kv_rows(self, plans):
+        """Bytes of one key/value cache row, or None without a cache kernel.
+
+        A cache kernel instance takes the devices of its head group along the position axis
+        (UPMEMModel.resident_operand_config): position p is on device p mod devices, as row
+        p ÷ devices of that device's tile (width 1, design/KVCache_Common.md §7). The kernel
+        computes over its rows in device order, so a device's positions are its one Execution
+        Tile; kv_row_positions[r] is the position of kernel row r and kv_position_rows the
+        inverse (PIMKernel.forward reorders the inputs and outputs that run along positions).
+        A flush is devices positions: one row of every cache matrix on every DPU."""
+        import torch
+
+        kernels = [kernel for plan in plans for kernel in plan.kernels if kernel.kv is not None]
+        if not kernels:
+            return None
+        layouts = set()
+        for kernel in kernels:
+            _, kind, transposed = kernel.kv
+            config = kernel.config
+            _, n, k = kernel.shape
+            # GEMV 문제의 m은 출력, k는 축소 축이다. 전치 cache operand(QK)면 n이, 아니면(SV) k가 위치다.
+            positions, devices = (n, config.p_m) if transposed else (k, config.p_k)
+            size, = (size for operand_kind, size in kernel.operands if operand_kind == kind)
+            layouts.add((positions, devices, size))
+        if len(layouts) != 1:
+            raise ValueError(f"cache kernels keep different layouts (positions, devices, bytes per unit): "
+                             f"{sorted(layouts)}")
+        positions, devices, size = layouts.pop()
+        rows = positions // devices
+        if positions % devices or size % rows:
+            raise ValueError(f"a cache of {positions} positions over {devices} devices with {size} bytes per "
+                             f"unit is not whole rows")
+        # kernel 행 r = device × rows + j가 위치 j × devices + device다.
+        row_positions = torch.arange(positions).reshape(rows, devices).t().reshape(-1)
+        position_rows = torch.argsort(row_positions)
+        for kernel in kernels:
+            kernel.kv_row_positions = row_positions
+            kernel.kv_position_rows = position_rows
+        self.kv_flush_positions = devices
+        self.kv_device_rows = rows
+        return size // rows
 
     def place(self, kernel):
         """Give the kernel its body in the program of its phase (kind) and the MRAM addresses
@@ -227,39 +272,47 @@ class UPMEMDevice:
         self.library.upmem_model_arguments(kernel.handle, kernel.arguments, int(upload_weights))
         kernel.function(kernel.handle, *kernel.scalar_arguments)
 
-    def _kv_shadow(self):
-        """The cache's host copy; the first call creates it and points the host column of every
-        cache entry into it (DPU d at d * kv_bytes + entry offset - kv_base)."""
+    def _kv_hosts(self, kernel, cache):
+        """Point the host column of every row entry of the kernel's cache at the host cache: on
+        DPU d, row j holds position j × devices + (its device) of its instance's KV head."""
         import torch
 
-        if self.kv_shadow is None:
-            memory = self.session.memory
-            self.kv_shadow = self.library.pim_device_image_create(self.num_units * memory.kv_bytes)
-            rows = torch.arange(self.num_units, dtype=torch.int64) * memory.kv_bytes + self.kv_shadow
-            for key, entry in memory.entries.items():
-                if key[0] == "kv":
-                    memory.hosts[entry] = rows + (entry.offset - memory.kv_base)
-        return self.kv_shadow
+        memory = self.session.memory
+        positions, head_dim = cache.shape[1:]
+        if not cache.is_contiguous():
+            raise ValueError(f"{kernel.name}: the cache rows point into the host cache, which must be contiguous")
+        if any(stop - start != head_dim for start, stop in kernel.kv_windows):
+            raise ValueError(f"{kernel.name}: a cache kernel instance reads one KV head; "
+                             f"windows {kernel.kv_windows}")
+        row_bytes = head_dim * cache.element_size()
+        entry = next(entry for entry, (kind, _) in zip(kernel.entries, kernel.operands) if kind == kernel.kv[1])
+        if memory.entries[("kv_row", entry.layer, kernel.kv[1], 0)].bytes != row_bytes:
+            raise ValueError(f"{kernel.name}: a device row is {memory.entries[('kv_row', entry.layer, kernel.kv[1], 0)].bytes} "
+                             f"bytes; a host cache row is {head_dim} x {cache.element_size()} bytes")
+        devices = self.kv_flush_positions
+        mapping = torch.tensor(list(kernel.physical_mapping), dtype=torch.int64)
+        active = mapping != 0xFFFFFFFF
+        # 논리 DPU 번호 = instance × devices + device (upmem_bind_instances). 쓰지 않는 DPU는 0을 가리킨다.
+        logical = torch.where(active, mapping, 0)
+        heads = torch.tensor([start // head_dim for start, _ in kernel.kv_windows], dtype=torch.int64)
+        first = cache.data_ptr() + (heads[logical // devices] * positions + logical % devices) * row_bytes
+        rows = torch.arange(self.kv_device_rows, dtype=torch.int64)
+        columns = torch.where(active, first + rows[:, None] * devices * row_bytes, 0)
+        for row in range(self.kv_device_rows):
+            memory.hosts[memory.entries[("kv_row", entry.layer, kernel.kv[1], row)]] = columns[row]
+        self.kv_hosts[kernel] = (cache.data_ptr(), columns)
 
     def write_kv(self, kernel, cache, start, stop):
-        """Write positions [start, stop) of the host cache into the cache's host copy with the
-        kernel's generated code (KV_WRITE); returns the byte span it wrote in the cache entry."""
+        """The row entries of positions [start, stop), whole flushes; their host column points
+        at the host cache, so nothing is copied. Returns [(entry, 0, row bytes)] to send."""
+        if kernel not in self.kv_hosts or self.kv_hosts[kernel][0] != cache.data_ptr():
+            self._kv_hosts(kernel, cache)
         memory = self.session.memory
-        shadow = self._kv_shadow()
-        operand = next(entry for entry, (kind, _) in zip(kernel.entries, kernel.operands) if kind == kernel.kv[1])
-        entry = memory.entries[("kv", operand.layer, operand.kind)]
-        # kernel은 cache operand를 연속 배치로 compile했다 (PIMKernel.prepare). 위치는 window의 행,
-        # 전치 operand에서는 열이다.
-        windows = [token_rows(cache, slice(None), *window) for window in kernel.kv_windows]
-        operands = [(window.t() if kernel.kv[2] else window).contiguous() for window in windows]
-        self.library.upmem_model_kv_write(kernel.handle, shadow, memory.kv_bytes, entry.offset - memory.kv_base,
-                                          int(kernel.kv[2]), operands[0].shape[1], start, stop)
-        # 다른 operand는 KV_WRITE에서 읽지 않는다. 같은 window를 넘긴다.
-        self._invoke(kernel, tuple((operand, operand) for operand in operands), kernel.preparation_output,
-                     upload_weights=KV_WRITE)
-        first, last = ctypes.c_uint64(), ctypes.c_uint64()
-        self.library.upmem_model_kv_written(kernel.handle, ctypes.byref(first), ctypes.byref(last))
-        return [(entry, first.value, last.value)] if first.value < last.value else []
+        entry = next(entry for entry, (kind, _) in zip(kernel.entries, kernel.operands) if kind == kernel.kv[1])
+        devices = self.kv_flush_positions
+        rows = [memory.entries[("kv_row", entry.layer, kernel.kv[1], row)]
+                for row in range(start // devices, stop // devices)]
+        return [(row, 0, row.bytes) for row in rows]
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()
@@ -288,9 +341,7 @@ class UPMEMDevice:
         self.phase_bodies.clear()
         self.phase_tasklets.clear()
         self.programs.clear()
-        if self.kv_shadow is not None:
-            self.library.pim_device_image_destroy(self.kv_shadow, self.num_units * self.session.memory.kv_bytes)
-            self.kv_shadow = None
+        self.kv_hosts.clear()
 
     def stats(self, native=True):
         # program_loads는 native 계수가 아니라 Python 계수(실제로 적재한 횟수)를 쓴다.

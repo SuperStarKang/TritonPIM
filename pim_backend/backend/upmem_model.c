@@ -33,7 +33,6 @@ struct upmem_model_kernel *upmem_model_create(
     kernel->mapping = model_allocate(kernel->units * sizeof(*kernel->mapping));
     kernel->active = model_allocate(kernel->units * sizeof(*kernel->active));
     kernel->metadata = model_allocate((size_t)batch_size * kernel->logical_units * metadata_bytes);
-    kernel->kv_targets = model_allocate((size_t)batch_size * kernel->logical_units * sizeof(void *));
     upmem_bind_instances(kernel->set, 3, partitions, device_mapping, batch_size, kernel->mapping);
     struct dpu_set_t dpu;
     uint32_t index;
@@ -95,43 +94,8 @@ static int model_binding_sent(struct upmem_model_kernel *kernel, uint32_t bindin
         ? UPMEM_RESIDENT_WEIGHT : UPMEM_RESIDENT_INPUT);
 }
 
-int upmem_model_wants(struct upmem_model_kernel *kernel, uint32_t binding, uint32_t job) {
-    if (kernel->upload_weights == UPMEM_MODEL_KV_WRITE)
-        return kernel->roles[binding] == UPMEM_RESIDENT_KV && kernel->kv_targets[job] != NULL;
+int upmem_model_wants(struct upmem_model_kernel *kernel, uint32_t binding) {
     return model_binding_sent(kernel, binding);
-}
-
-void upmem_model_kv_write(struct upmem_model_kernel *kernel, uint8_t *copy, uint64_t unit_bytes,
-                          uint64_t offset, uint32_t axis, int64_t columns, int64_t lo, int64_t hi) {
-    // cache를 읽는 kernel은 instance를 한 batch에 모두 돈다 (batch_base 0).
-    if (kernel->instances > kernel->batch_size || axis > 1 || columns < 1) {
-        fprintf(stderr, "UPMEM model: a cache write needs one batch, axis 0/1 and columns > 0\n");
-        abort();
-    }
-    memset(kernel->kv_targets, 0, (size_t)kernel->batch_size * kernel->logical_units * sizeof(void *));
-    for (uint32_t physical = 0; physical < kernel->units; ++physical) {
-        uint32_t logical = kernel->mapping[physical];
-        if (logical != UINT32_MAX && logical / kernel->logical_units < kernel->instances)
-            kernel->kv_targets[logical] = copy + (size_t)physical * unit_bytes + offset;
-    }
-    kernel->kv_axis = axis;
-    kernel->kv_columns = columns;
-    kernel->kv_lo = lo;
-    kernel->kv_hi = hi;
-    kernel->kv_first = UINT64_MAX;
-    kernel->kv_last = 0;
-}
-
-void upmem_model_kv_span(struct upmem_model_kernel *kernel, uint64_t first, uint64_t last) {
-    if (first < kernel->kv_first)
-        kernel->kv_first = first;
-    if (last > kernel->kv_last)
-        kernel->kv_last = last;
-}
-
-void upmem_model_kv_written(struct upmem_model_kernel *kernel, uint64_t *first, uint64_t *last) {
-    *first = kernel->kv_first;
-    *last = kernel->kv_last;
 }
 
 static int model_active(struct upmem_model_kernel *kernel, uint32_t physical) {
@@ -142,8 +106,8 @@ static int model_active(struct upmem_model_kernel *kernel, uint32_t physical) {
 
 void upmem_model_transfer(struct upmem_model_kernel *kernel, uint32_t binding,
                           int output) {
-    // PACK은 pool만, KV_WRITE는 cache의 host 사본만 채운다. 전송은 session이 memory table로 한다.
-    if (kernel->upload_weights == UPMEM_MODEL_PACK || kernel->upload_weights == UPMEM_MODEL_KV_WRITE)
+    // PACK은 pool만 채운다. 전송은 session이 memory table로 한다.
+    if (kernel->upload_weights == UPMEM_MODEL_PACK)
         return;
     if (output ? kernel->upload_weights : !model_binding_sent(kernel, binding))
         return;
@@ -236,7 +200,6 @@ void upmem_model_close(struct upmem_model_kernel *kernel) {
     free(kernel->pool_bytes);
     free(kernel->metadata);
     free(kernel->spare);
-    free(kernel->kv_targets);
     free(kernel->mapping);
     free(kernel->active);
     free(kernel->dpus);

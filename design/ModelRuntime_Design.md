@@ -256,8 +256,11 @@ unit마다 `hosts[unit] + start`에서 읽어 보낸다.
   - weight 행의 bytes는 table 항목(alignment로 올린 값)이 아니라 operand의 실제 bytes다(`operand_bytes`). 공유 pool
     block은 operand bytes만큼만 있기 때문이다.
   - state: AiMX `enter_phase`가 chain을 region host shadow에 만든 뒤 채운다(state 1인 operand만).
-  - key/value cache: 첫 쓰기(UPMEM, DPU별 host 사본) 또는 bind(AiMX, region host shadow) 때 채우고 Session 동안 유지한다.
-- KV 항목은 cache 항목 `("kv", layer, KEY/VALUE)`이 host 열을 갖는다. kernel의 KEY/VALUE operand 항목은 같은 offset을 가리킨다.
+  - key/value cache: AiMX는 bind 때 region host shadow로, UPMEM은 첫 쓰기 때 cache 줄마다 host cache 주소로
+    채우고(아래 "Key/value cache") host cache가 바뀔 때까지 유지한다.
+- KV 항목: 두 target 모두 layer마다 cache 영역 `("kv", layer, KEY/VALUE)`이 있고, kernel의 KEY/VALUE operand
+  항목은 그 offset을 가리킨다. AiMX는 영역 항목이, UPMEM은 영역을 위치 줄로 나눈 `("kv_row", layer,
+  KEY/VALUE, 줄)` 항목이 host 열을 갖는다.
 - `pim_device_push`:
   - UPMEM: MRAM에서 이어지는 행을 SG 전송 하나(`dpu_push_sg_xfer_symbol`, DPU당 block 1024개까지)로 보낸다.
     host 주소가 0인 DPU에는 0 block을 보낸다(집합 전체를 한 번에 보내기 위해).
@@ -289,28 +292,46 @@ _push([(항목, start, bytes), …]) → pim_device_push(rows) → unit u: hosts
 ## Key/value cache
 
 **내용**
-장치 cache는 layer마다 KEY, VALUE 영역에 있고, cache를 읽는 kernel operand는 그 영역을 그대로 읽는다.
-`write_kv(layer, kind, cache, start, stop)`는 host cache `[kv_heads, positions, head_dim]`의 위치 범위를 검사해
-대기열에 넣는다. cache를 읽는 kernel이 다음에 실행되기 직전에 Session이 대기 위치를 `device.write_kv`로 host
-사본에 쓰고, `device.write_kv`가 돌려준 cache 항목별 바뀐 byte 구간만 `_push`로 보낸다.
+cache를 읽는 kernel operand는 장치 cache 영역을 그대로 읽는다. 배치 규칙은 [KV cache 공통 규칙](KVCache_Common.md)이고,
+target이 정하는 값은 `device.kv_rows(plans)`(줄 bytes, AiMX는 None)와 `device.kv_flush_positions`(flush 위치 수,
+AiMX는 None)다. `write_kv(layer, kind, cache, start, stop)`는 host cache `[kv_heads, positions, head_dim]`의 위치
+범위를 검사해 대기열에 넣는다. cache를 읽는 kernel이 다음에 실행되기 직전에 Session이 대기 위치를
+`device.write_kv`로 넘기고, 돌려받은 (항목, byte 구간)을 항목마다 합쳐 `_push`로 보낸다.
 
 **근거**
 - `PIMSession.write_kv`: `kernel.kv[1] == kind`인 kernel이 없으면 `ValueError`. window 폭, cache 위치 수,
-  위치 범위를 검사한다.
-- 위치를 쓰는 것은 두 target 모두 kernel의 생성 코드다. Python은 배치식을 갖지 않고, 생성 코드에 위치 범위
-  `[start, stop)`와 쓸 host 주소를 주고 바뀐 byte 구간을 받는다.
-  - AiMX `write_kv`: stub pack 모드(`upload=2`)에 `pack_hosts`=FPGA별 region host shadow, `kv_lo/kv_hi`를 준다.
-    stub은 범위 밖 행을 건너뛰고 `kv_spans`에 구간을 모은다. 범위로 자를 수 없는 stage(공유, group layout 없음,
-    전치)는 `aimx_require`로 거부한다.
-  - UPMEM `write_kv`: 생성 host의 `UPMEM_MODEL_KV_WRITE` 모드가 job마다 DPU별 host 사본(`pim_device_image`, DPU마다
-    `kv_bytes`)의 자리에 범위 안의 위치만 쓰고(`upmem_model_kv_write`), 구간을 `upmem_model_kv_written`으로 돌려준다.
-- Session은 cache 항목마다 구간을 합쳐 offset 순서로 보낸다. 맞닿은 항목은 `pim_device_push`가 한 전송으로 묶는다.
+  위치 범위를 검사한다. `device.kv_flush_positions`가 있으면 `start`, `stop`이 그 배수가 아닐 때 `ValueError`다.
+  나머지 위치는 host에 남고 호출자가 계산한다(`TAIL`).
+- UPMEM (`plan_memory(kv_row_bytes=…)`, `UPMEMDevice.kv_rows`):
+  - head 하나에 DPU `num_units // instances`개(= flush 위치 수)이고, 위치 p는 DPU `p mod 그 수`의 줄 `p ÷ 그 수`다
+    (폭 1). QK(matvec over K)와 SV(vecmat over V) 모두 tile이 `[위치, head_dim]` host 순서다.
+  - kernel이 보는 행 순서는 DPU 우선이라 DPU 하나의 위치가 Execution Tile 하나, round 1이다.
+    `kernel.kv_row_positions`/`kv_position_rows`로 `PIMKernel.forward`가 SV 입력 `p`를 kernel 순서로 놓고 QK 출력을
+    위치 순서로 되돌린다.
+  - memory table은 layer마다 cache 영역, 그 안을 줄로 나눈 `("kv_row", layer, kind, 줄)` 항목(모든 DPU에서 같은 offset)이다.
+    host 열은 DPU마다 그 줄에 놓이는 host cache 줄을 가리킨다(`_kv_hosts`). 복사본이 없다.
+  - host cache 주소가 바뀌면(요청마다 새 cache) host 열을 다시 채운다.
+- AiMX (layer 영역): `write_kv`가 stub pack 모드(`upload=2`)에 `pack_hosts`=FPGA별 region host shadow,
+  `kv_lo/kv_hi`를 준다. stub은 범위 밖 행을 건너뛰고 `kv_spans`에 구간을 모은다. 범위로 자를 수 없는 stage(공유,
+  group layout 없음, 전치)는 `aimx_require`로 거부한다.
+- Session은 항목마다 구간을 합쳐 offset 순서로 보낸다. 맞닿은 항목은 `pim_device_push`가 한 전송으로 묶는다
+  (UPMEM prefill: 행렬 하나의 줄 0 ~ 15가 SG 1회).
 
 **예시**
 
+```text
+UPMEM (llama2, 2048 DPU, instances 32 → head 하나에 DPU 64개, capacity 2048 → DPU당 줄 32개)
+memory table                                   host 열 (DPU별 주소)
+("kv_row", l, KEY, j)  K 영역 + j·128 B         DPU d (head h, 장치 p): &K_l[h, j·64 + p, 0]
+("kv_row", l, VALUE, j) V 영역 + j·128 B        DPU d (head h, 장치 p): &V_l[h, j·64 + p, 0]
+
+위치 1024 ~ 1087이 모임 (64 step) → 줄 j = 16, 행렬 64개 → 행 64개 → SG 64회
+  DPU마다 64 × 128 B = 8 KB, 2048 DPU 합 16 MiB, 0 없음, host 복사 없음
+```
+
 | API | 저장소 | 그래프 연결 |
 |---|---|---|
-| `write_kv` | 장치 KEY/VALUE 영역 | cache operand가 장치 영역을 읽음 (`kv_inputs`) |
+| `write_kv` | 장치 cache 영역 (layer마다 KEY, VALUE) | cache operand가 장치 영역을 읽음 (`kv_inputs`) |
 | `reserve_kv` / `append_kv` / `kv_view` | Session의 CPU `kv_table` (sequence 축은 끝에서 두 번째) | 없음, 호출자가 직접 사용 |
 
 ## Config 선택

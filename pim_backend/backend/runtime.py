@@ -62,6 +62,11 @@ class Device(Protocol):
                                    (kernel_operands reads the Kernel ABI operand table)
       place(kernel)                compile: what the target fixes from kernel.entries before open
       bind(plan, kernel)           open: the kernel's native handle at its table addresses
+      kv_rows(plans)               compile: the bytes of one cache row if the target sends the
+                                   key/value cache a position row at a time (plan_memory
+                                   kv_row_bytes), else None; it also sets kernel.kv_order and
+                                   kv_flush_positions (write_kv ranges are its multiples, or
+                                   None for any range)
       enter_phase(phase)           entering a phase: what the target does before the phase runs
                                    (UPMEM loads the phase program, AiMX builds its descriptor
                                    chains on the host and fills their host column)
@@ -70,9 +75,9 @@ class Device(Protocol):
                                    touches no device (it may run while kernels compute)
       drop(packed)                 release what pack laid out
       write_kv(kernel, cache, start, stop)
-                                   cache positions [start, stop) into the host copy of the
-                                   kernel's cache entry, whose host column is set; returns
-                                   [(entry, first, last)], the byte spans written in the entry
+                                   cache positions [start, stop) on the host for the device,
+                                   with the host column of their entries set; returns
+                                   [(entry, first, last)], the byte spans to send
       run(kernel, ...)             one kernel call; returns its times in ms
       free()                       release the bound kernels, keep the units
       stats(native)                counters; native=False reads Python counters only
@@ -85,6 +90,7 @@ class Device(Protocol):
     num_units: int
 
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs): ...
+    def kv_rows(self, plans): ...
     def place(self, kernel): ...
     def bind(self, plan, kernel): ...
     def enter_phase(self, phase): ...
@@ -484,7 +490,7 @@ class PIMSession:
         self.memory = plan_memory(
             UnitResources(profile.num_units, profile.banks_per_unit * profile.bank_capacity_limit_bytes),
             {phase: self.requirements(plans) for phase, plans in self.plans.items()},
-            shared_slot=not stationary)
+            shared_slot=not stationary, kv_row_bytes=self.device.kv_rows(list(self._all_plans())))
         self._place(keep_packed, prefetch)
 
     def requirements(self, plans):
@@ -705,9 +711,9 @@ class PIMSession:
         cache is the whole host cache of that layer and kind, [kv_heads, positions, head_dim],
         as the kv_inputs of compile() return it; instance i of a kernel reads the columns
         kernel.kv_windows[i] of its token-row view (residency.token_rows), or their transpose.
-        Right before the next run of a kernel that reads the cache, every queued position goes
-        into the host image of the cache and the changed byte spans go to the device; cache
-        must keep the positions until then.
+        Right before the next run of a kernel that reads the cache, the device turns every
+        queued range into table entries whose host column holds those positions (device.write_kv)
+        and the session sends them; cache must keep the positions until then.
         """
         self._check_owner()
         kernels = [kernel for plans in self.plans.values() for plan in plans if plan.index == layer
@@ -727,6 +733,11 @@ class PIMSession:
                                  f"does not match operand {operand} of (M, N, K) = {kernel.shape}")
             if not 0 <= start < stop <= positions:
                 raise ValueError(f"positions [{start}, {stop}) are outside the cache of {positions}")
+            # target의 flush 위치 수 단위로만 보낸다. 나머지 위치는 host에 남는다(호출자가 계산).
+            flush = self.device.kv_flush_positions
+            if flush is not None and (start % flush or stop % flush):
+                raise ValueError(f"positions [{start}, {stop}) are not whole flushes of {flush} positions "
+                                 f"(design/KVCache_Common.md §5)")
             self.kv_pending.setdefault(kernel, []).append((cache, start, stop))
 
     def compile_invocation(self, kernel, physical_inputs):
@@ -736,8 +747,8 @@ class PIMSession:
         times = self.kernel_times.setdefault((kernel.name, tuple(kernel.shape)),
                                              {"calls": 0, "invoke_ms": 0.0, "kv_push_ms": 0.0})
         if kernel.kv is not None and self.kv_pending:
-            # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 host 사본에 쓰고
-            # cache 항목마다 바뀐 byte 구간을 보낸다.
+            # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 device.write_kv로 넘기고
+            # 돌려받은 항목마다 byte 구간을 합쳐 그 host 열에서 보낸다.
             start = time.perf_counter_ns()
             spans = {}
             for pending, writes in self.kv_pending.items():

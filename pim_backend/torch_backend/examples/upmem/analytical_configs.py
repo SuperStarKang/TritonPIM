@@ -1,7 +1,8 @@
 """Kernel class configs of the Llama-2-7B and Llama-3-8B INT8 prefill (1024 tokens) and decode
-(cache of 1024 + 128 positions) on 2048 DPUs, derived without measurement
-(--config-source analytical of run_upmem.py and e2e/benchmark_model_llama_generate.py).
-Keyed by KernelKey.label(); a shape both models share has one entry.
+weight GEMVs on 2048 DPUs, derived without measurement (--config-source analytical of
+run_upmem.py and e2e/benchmark_model_llama_generate.py). Keyed by KernelKey.label(); a shape
+both models share has one entry. The key/value cache GEMVs take the target's cache rule
+(UPMEMModel.resident_operand_config, design/KVCache_Common.md §7), not an entry here.
 
 compute   every config fills the 2048 DPUs in one M/N/K round (a head instance takes
           2048 / instances DPUs, so all heads run in one batch round) with no padding: each
@@ -61,10 +62,6 @@ ANALYTICAL_CONFIGS = {
     # ---- decode GEMV (M = 출력 feature, K), 두 모델 공통 ----
     # o (q member도 같은 class): DPU당 (32, 256)
     "weight aten._int_mm.default (1, 4096, 4096) x1 int8": PIMConfig(8, 1, 16, 4, 1, 4, 1, 1, 4, 128, 1, 16),
-    # key cache x query, head마다 DPU 64개: DPU당 (144 위치, 16), 위치 1152 = 16·72라 p_m <= 8
-    "kv aten._int_mm.default (1, 1152, 128) x32 int8": PIMConfig(8, 1, 16, 2, 1, 1, 9, 1, 1, 8, 1, 8),
-    # value cache x 확률, head마다 DPU 64개: DPU당 (16, 144 위치)
-    "kv aten._int_mm.default (1, 128, 1152) x32 int8": PIMConfig(8, 1, 16, 2, 1, 1, 1, 1, 9, 8, 1, 8),
 
     # ---- decode GEMV, Llama-2 ----
     # q/k/v 묶음: DPU당 (48, 512), M 12288이라 p_m <= 256

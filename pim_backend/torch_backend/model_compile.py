@@ -410,7 +410,9 @@ def tune_kernel_class(kernel_class, spec, *, cache_path, search_budget, warmup, 
     else:
         # packing member의 config를 넓힌 후보, 같은 context의 비슷한 shape config를 이 shape에 맞춘 후보
         # cache kernel은 상주 cache에 padding이 없는 config가 있어야 한다(kernel_constraint). target이 하나를 낸다.
-        resident = target_model(spec).resident_operand_config(problem) if key.has_kv else None
+        resident = (target_model(spec).resident_operand_config(problem, key.kv_mask.index(True),
+                                                               key.kv_transposed, key.instances)
+                    if key.has_kv else None)
         initial = tuple({config.key(): config for config in (
             widened_configs(kernel_class, spec, cache_path) + fitted_configs(key, spec, cache)
             + (() if resident is None else (resident,)))}.values())
@@ -477,7 +479,8 @@ def tune_phase(phase, layers, example_inputs, spec, kv, *, cache_path, search_bu
             candidates[kernel_class.key] = tune_kernel_class(
                 kernel_class, spec, cache_path=cache_path, search_budget=search_budget,
                 warmup=warmup, repeat=repeat, seed=seed,
-                fixed=None if configs is None else configs[kernel_class.key.label()])
+                # cache kernel의 config는 target의 cache 규칙이 정한다(resident_operand_config).
+                fixed=None if configs is None or kernel_class.key.has_kv else configs[kernel_class.key.label()])
 
     members = {}
     for kernel_class in classes:

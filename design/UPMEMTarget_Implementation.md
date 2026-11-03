@@ -426,13 +426,12 @@ stage와 metadata만 채운다. 세션 쪽 동작은 [ModelRuntime 설계](Model
 
 - `UPMEMToHost.cpp`의 `model` 분기, `emitModelForeachUnit`, `emitStage`, `emitGather`,
   `emitForeachGroup`.
-- `upmem_model_wants`는 `upload_weights`가 `UPMEM_MODEL_KV_WRITE`이면 KV 역할 binding 중
-  쓸 자리(`kv_targets[job]`)가 있는 job만, 그 밖에는 weight 또는 input 역할 binding만 참으로 돌려준다
-  ([upmem_model.c](../pim_backend/backend/upmem_model.c)).
-- `UPMEM_MODEL_PACK`(2)과 `UPMEM_MODEL_KV_WRITE`(3)는 host만 쓰고 전송·launch를 하지 않는다. KV_WRITE의
-  stage는 순차 tile loop로 원본 위치(`kv_axis` 0이면 행, 1이면 열)가 `[kv_lo, kv_hi)`인 원소만
-  `kv_targets[job]`에 쓰고, 쓴 byte 구간을 `upmem_model_kv_span`으로 모은다.
+- `upmem_model_wants`는 `upload_weights`가 PACK이면 weight, 실행이면 input 역할 binding만 참으로 돌려준다.
+  상주 key/value cache binding은 pack하지 않는다. cache는 Session이 host cache 줄에서 직접 보낸다
+  ([KV cache 공통 규칙](KVCache_Common.md) §7, [upmem_model.c](../pim_backend/backend/upmem_model.c)).
+- `UPMEM_MODEL_PACK`(2)은 host만 쓰고 전송·launch를 하지 않는다.
 - job마다 metadata 머리에 `pim_kind = _model->kind`, `pim_address[b] = _model->addresses[b] − UPMEM_MODEL_MRAM_BASE`를 쓴다.
+  모든 DPU가 같은 주소를 쓴다.
 
 **예시**
 
@@ -442,7 +441,7 @@ stage와 metadata만 채운다. 세션 쪽 동작은 [ModelRuntime 설계](Model
 | 함수 본문 | 1회 실행 | `for (batch_base = 0; batch_base < instances; batch_base += batch_size)` |
 | `memref.alloc/dealloc` | `malloc`/`free` | `_model->pools[i]`, 해제 없음 |
 | `upmem.acquire` / `bind_devices` | `upmem_acquire` / `upmem_bind_devices` | `_model->set` / `_model->mapping` |
-| `upmem.stage` | 대표 DPU에서 패킹 | `upmem_model_wants(_model, binding, _job)`이 참인 job만 패킹 |
+| `upmem.stage` | 대표 DPU에서 패킹 | `upmem_model_wants(_model, binding)`이 참인 binding만 패킹 |
 | `upmem.to_mram` | prepare + push | `_model->pointers[binding][_job]` 기록 후 `upmem_model_transfer(_model, binding, 0)` |
 | metadata | 연속 구간별 push | `_model->metadata`에 기록 후 `upmem_model_metadata` |
 | `upmem.launch` | `dpu_launch` | `upmem_model_launch(_model)` |

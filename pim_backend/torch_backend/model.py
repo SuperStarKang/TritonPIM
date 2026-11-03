@@ -134,6 +134,10 @@ class PIMKernel(torch.nn.Module):
         # token-row view의 열 범위 (start, stop)다 (residency.token_rows). 아니면 None.
         self.kv = kv
         self.kv_windows = kv_windows
+        # target이 cache를 위치 순서와 다른 행 순서로 둘 때(UPMEM, design/KVCache_Common.md §4):
+        # kv_row_positions[r]은 kernel 행 r의 위치, kv_position_rows는 그 역순열이다. 아니면 None.
+        self.kv_row_positions = None
+        self.kv_position_rows = None
         self.torch_config = torch_config
         self.batched_operand = gemms[0].op == "aten.bmm.default"
         self.instance_count = gemms[0].instance_count if self.batched_operand else len(gemms)
@@ -150,7 +154,7 @@ class PIMKernel(torch.nn.Module):
                                output_dtype=str(self.output_dtype).removeprefix("torch."))
         self.config, self.p_b, self.batch_rounds, self.mnk_rounds = select_layer_config(
             problem, spec, self.torch_config, self.instance_count, has_weights=any(self.weight_mask),
-            resident_kv=self.kv is not None,
+            kv=self.kv,
         )
         m, n, k = self.shape
         if problem.compute_kind == "matmul":
@@ -228,9 +232,15 @@ class PIMKernel(torch.nn.Module):
                                    else inputs[2 * instance + operand].contiguous()
                                    for operand in range(2))
                              for instance in range(self.instance_count))
+        if self.kv_row_positions is not None and not self.kv[2]:
+            # SV: 축소 축(위치)을 따라가는 입력 p를 kernel 행 순서로 놓는다.
+            matrices = tuple((left[:, self.kv_row_positions].contiguous(), right) for left, right in matrices)
         output = torch.empty((self.instance_count, self.shape[0], self.shape[1]),
                              dtype=self.output_dtype)
         self.session.run_kernel(self, matrices, output)
+        if self.kv_position_rows is not None and self.kv[2]:
+            # QK: kernel 행 순서로 나온 출력(위치마다 score)을 위치 순서로 되돌린다.
+            output = output[:, :, self.kv_position_rows]
         if self.batched_operand:
             return output
         return output[0] if self.instance_count == 1 else tuple(output.unbind(0))

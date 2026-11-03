@@ -73,6 +73,8 @@ class AiMXModelCall(ctypes.Structure):
 class AiMXDevice:
     alignment = OPERAND_ALIGNMENT
     region_limit = MAX_REGION_BYTES
+    # key/value cache는 layer마다 연속 영역이고 stub pack이 위치 범위를 쓴다. 범위 단위 제약이 없다.
+    kv_flush_positions = None
 
     def __init__(self, spec, session):
         from .driver import _aimx_resident_runtime_path
@@ -167,6 +169,9 @@ class AiMXDevice:
         kernel.kv_slot = None if kernel.kv is None else [kind for kind, _ in kernel.operands].index(kernel.kv[1])
         # slot마다 state 종류: 1 host에 배치하는 descriptor chain, 2 장치에만 있는 PMM
         kernel.state_kinds = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_kernel_operand_state"))
+
+    def kv_rows(self, plans):
+        return None
 
     def place(self, kernel):
         """AiMX binds addresses at open, when the regions exist."""

@@ -119,8 +119,8 @@ def kernel_constraint(key, max_rounds, spec):
     the search would also measure one Block Group per round, thousands of rounds.
     A kernel reading the key/value cache in place keeps every instance's part in
     memory, so all its instances run in one batch round on the units.
-    p_k is left to the target's mapping_reason. The resident cache operand must not be
-    padded beyond its own extent (target resident_operand_reason).
+    p_k is left to the target's mapping_reason. The resident cache operand follows the
+    target's rule (resident_operand_reason).
     """
     units = spec.common_profile.num_units
     model = target_model(spec)
@@ -135,7 +135,8 @@ def kernel_constraint(key, max_rounds, spec):
             return (f"key/value cache kernels run all {key.instances} instances in one batch round; "
                     f"{config.p_m * config.p_n * config.p_k} units per instance exceed {units} units")
         if key.has_kv:
-            reason = model.resident_operand_reason(problem, config)
+            reason = model.resident_operand_reason(problem, config, key.kv_mask.index(True),
+                                                   key.kv_transposed, key.instances)
             if reason is not None:
                 return reason
         if rounds > max_rounds:

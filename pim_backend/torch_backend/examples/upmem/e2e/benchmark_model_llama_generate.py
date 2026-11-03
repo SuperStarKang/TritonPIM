@@ -6,14 +6,15 @@ together: the decode configs are chosen for that many steps per request. The dec
 GEMMs that read the INT8 key/value cache (key cache x query, probability x value cache)
 read it in place from the top of every DPU's MRAM; the prefill weights may use that range,
 since the cache is written only when decode starts. After each prefill layer its prompt
-positions, and every TAIL decode steps the last TAIL positions of every layer, are queued;
+positions up to a multiple of the tail, and every tail decode steps the last tail positions of
+every layer, are queued (the tail and the cache capacity come from the target's cache rule,
+llama_generation.kv_plan);
 in between, the decode layers read those positions from the host cache on the CPU. Right
-before the first cache kernel of the next step runs, every queued position goes into the
-host image of the cache and the whole cache range goes out in one transfer, at the same
-offset on every DPU. The cache scales stay on the host. The
-first decode step includes the decode weight upload, which overwrites the prefill
-weights, the prefill cache transfer and a one-time check of the host cache layout
-against the generated pack. Every decode step is split like a run_upmem.py request
+before the first cache kernel of the next step runs, the queued positions go out straight
+from the host cache: one row of every cache matrix to every DPU per tail positions, at the
+same offset on every DPU (design/KVCache_Common.md §7). The cache scales stay on the host.
+The first decode step includes the decode weight upload, which overwrites the prefill
+weights, and the prefill cache transfer. Every decode step is split like a run_upmem.py request
 (upmem_workloads.PartitionTimer): CPU, weight upload, program load, cache push, the native
 stages of every PIM call (h2d, kernel, d2h, reduction, host layout), the rest of the
 invoke, and other; the report keeps the first step and the mean of the others, and
@@ -50,8 +51,10 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from triton.backends.pim.residency import KEY, VALUE
 
 from torch_backend import compile_model
-from torch_backend._autotuner import DEFAULT_CACHE_PATH
-from e2e.llama_generation import PROMPT_TOKENS, TAIL, decode_example, decode_kv_inputs, generate, generation_layers
+from torch_backend._autotuner import DEFAULT_CACHE_PATH, target_spec
+from e2e.llama_generation import (
+    PROMPT_TOKENS, decode_example, decode_kv_inputs, generate, generation_layers, kv_plan,
+)
 from e2e.llama_workloads import KV_MODES
 from upmem_workloads import (
     HOST_LAYOUT_STAGES, NATIVE_STAGES, VARIANTS, PartitionTimer, gemm_rows, mean_row, pimllm_items, write_csv,
@@ -130,7 +133,14 @@ def main():
         ).cpu().eval().requires_grad_(False)
         config = model.config
         layers = config.num_hidden_layers
-        capacity = args.prompt_tokens + args.max_new_tokens
+        runtime_options = {"nr_tasklets": 16, "local_capacity_limit_bytes": args.local_capacity_limit_bytes}
+        tail, capacity = kv_plan(target_spec("upmem", num_units=args.units, **runtime_options), config,
+                                 args.prompt_tokens, args.max_new_tokens)
+        # prompt 중 tail의 배수까지 prefill이 보내고, 첫 decode 전송은 그 뒤 tail 위치가 모이는 step이다.
+        prefill_flushed = args.prompt_tokens // tail * tail
+        first_flush_step = prefill_flushed + tail - args.prompt_tokens
+        print(f"key/value cache: tail={tail} capacity={capacity} (target rule, prompt {args.prompt_tokens} "
+              f"+ {args.max_new_tokens} new tokens)", flush=True)
         prefill_layers, decode_layers = generation_layers(model, args.kv, args.prompt_tokens)
 
         print(f"Compiling {layers} prefill and {layers} decode layers ({steps} decode steps per request) ...",
@@ -138,13 +148,12 @@ def main():
         prefill_example = (torch.zeros((1, args.prompt_tokens, config.hidden_size), dtype=torch.float32), ())
         compiled = compile_model(
             {"prefill": (prefill_layers, prefill_example),
-             "decode": (decode_layers, decode_example(model, args.prompt_tokens, capacity))},
+             "decode": (decode_layers, decode_example(model, args.prompt_tokens, capacity, tail))},
             # stationary가 아니면 cache는 host에 남고, decode layer가 매 step 그 cache를 operand로 보낸다.
             kv_inputs={"decode": decode_kv_inputs} if stationary else None,
             repeats={"prefill": 1, "decode": steps},
             target="upmem", units=args.units,
-            runtime_options={"nr_tasklets": 16,
-                             "local_capacity_limit_bytes": args.local_capacity_limit_bytes},
+            runtime_options=runtime_options,
             cache_path=args.cache,
             max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
             stationary=stationary, packing=packing, prefetch=not args.no_prefetch,
@@ -213,7 +222,7 @@ def main():
                     model, input_ids, args.max_new_tokens, run_steps,
                     lambda hidden, cache, after_layer: session.run_model(
                         "prefill", hidden, cache, after_layer=after_layer),
-                    run_decode, store)
+                    run_decode, store, tail=tail, capacity=capacity)
             after = session.stats()
             transfers = {name: after[name] - before[name] for name in before}
             kernel_times = {key: dict(times) for key, times in session.kernel_times.items()
@@ -242,12 +251,12 @@ def main():
                     "kv_push_ms": times["kv_push_ms"] / run_steps}
                    for (name, mnk), times in kernel_times.items()],
     }
-    # 보낸 step 하나의 cache 전송 시간: step i 끝에 store한 위치는 step i + 1에서 보낸다 (TAIL, 2·TAIL, ...).
-    # 첫 전송(step TAIL) 전에 끝나는 요청에는 두 값이 없다.
-    if run_steps > TAIL:
-        breakdown["kv_push_ms_per_flush"] = statistics.mean(decode_kv_push_ms[TAIL::TAIL])
+    # 보낸 step 하나의 cache 전송 시간: step i 끝에 store한 위치는 step i + 1에서 보낸다
+    # (first_flush_step, + tail, ...). 첫 전송 전에 끝나는 요청에는 두 값이 없다.
+    if run_steps > first_flush_step:
+        breakdown["kv_push_ms_per_flush"] = statistics.mean(decode_kv_push_ms[first_flush_step::tail])
         breakdown["kv_queue_ms_per_store"] = statistics.mean(
-            ms for start, ms in kv_writes if start >= args.prompt_tokens)
+            ms for start, ms in kv_writes if start >= prefill_flushed)
     report = {
         "status": "execution_complete", "runtime": "model_compile",
         "checkpoint": str(args.checkpoint.resolve()),
@@ -257,13 +266,13 @@ def main():
             "first token: embedding, prefill layers, host key/value cache write and transfer queue, "
             "norm/lm_head/argmax; decode step: embedding, decode layers (the first cache kernel sends "
             "the queued positions, if any, then the kernels read the cache in place; the tail positions "
-            "join on the CPU), host cache write of the new position and, every TAIL steps, the transfer "
-            "queue, norm/lm_head/argmax; the first step also sends the prefill cache and checks "
-            "the host layout once; excludes tokenization, compile and resource open/close"
+            "join on the CPU), host cache write of the new position and, every tail steps, the transfer "
+            "queue, norm/lm_head/argmax; the first step also sends the prefill cache; "
+            "excludes tokenization, compile and resource open/close"
         ),
         "layers": layers, "heads": config.num_attention_heads, "kv_heads": config.num_key_value_heads,
         "kv": args.kv, "prompt_tokens": args.prompt_tokens, "max_new_tokens": args.max_new_tokens,
-        "run_steps": run_steps, "cache_positions": capacity, "kv_tail": TAIL,
+        "run_steps": run_steps, "cache_positions": capacity, "kv_tail": tail,
         "units": args.units, "variant": args.variant, "stationary": stationary, "packing": packing,
         "config_source": args.config_source,
         "kv_cache_location": "device (scales on the host)" if stationary else "host", "kv_cache_dtype": "int8",
@@ -301,7 +310,7 @@ def main():
           f"kv_bytes={transfers['kv_bytes']} first_step_kv_push_ms={decode_kv_push_ms[0]:.1f}", flush=True)
     print(f"decode step (mean after the first): step={breakdown['step_ms']:.1f} "
           f"layers={breakdown['decode_layers_ms']:.1f} ms", flush=True)
-    if run_steps > TAIL:
+    if run_steps > first_flush_step:
         print(f"  kv_push per flush={breakdown['kv_push_ms_per_flush']:.1f} ms", flush=True)
     print("  " + " ".join(f"{name}={breakdown[name]:.1f}" for name in breakdowns[0]), flush=True)
     for kernel in breakdown["kernels"]:
