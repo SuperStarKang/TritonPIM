@@ -354,6 +354,9 @@ class PIMSession:
         self.chunks = []
         self.regions = {}
         self.loader = None
+        # weight 항목 -> operand의 실제 bytes (항목 bytes는 alignment로 올린 값이다). weight 전송은
+        # 이만큼만 보낸다. host 열이 가리키는 배치는 operand 크기만큼만 있을 수 있다(AiMX 공유 pool).
+        self.operand_bytes = {}
         # state가 장치에 올라가 있는 phase
         self.loaded_phase = None
         # kernel -> [(host cache, start, stop)]: cache를 읽는 다음 실행 전에 보낼 위치
@@ -504,6 +507,8 @@ class PIMSession:
             for kernel in plan.kernels:
                 kernel.entries = tuple(memory.entries[(plan.phase, plan.index, kernel.name, index)]
                                        for index in range(len(kernel.operands)))
+                self.operand_bytes.update((entry, size) for entry, (kind, size) in zip(kernel.entries, kernel.operands)
+                                         if kind == WEIGHT)
                 self.device.place(kernel)
             plan.weight_bytes_per_unit = sum(size for kernel in plan.kernels
                                              for kind, size in kernel.operands if kind == WEIGHT)
@@ -666,7 +671,7 @@ class PIMSession:
     def _push_piece(self, key, piece):
         start, stop, _ = piece
         self.totals["weight_bytes"] += self._push(
-            [(entry, 0, entry.bytes) for entry in self._weight_entries(key, start, stop)])
+            [(entry, 0, self.operand_bytes[entry]) for entry in self._weight_entries(key, start, stop)])
 
     def _drop_group(self, packed):
         """GroupLoader release: free the host layout of a pushed (or prefetched, unused) group."""
@@ -769,6 +774,7 @@ class PIMSession:
         self.plans = {}
         self.memory = None
         self.plans_of_group = {}
+        self.operand_bytes = {}
         self.chunks = []
         self.regions = {}
         self.loader = None

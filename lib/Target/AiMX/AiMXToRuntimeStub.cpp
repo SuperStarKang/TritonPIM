@@ -150,7 +150,9 @@ struct StubEmitter {
          << "#include \"aimx_runtime.h\"\n"
          << "#include \"aimx_descriptors.h\"\n";
     if (model)
-      os() << "#include <memory>\n";
+      os() << "#include <memory>\n"
+           << "// operand 표의 slot 수 (아래 표에서 정의). pack 의 공유 slot 위치를 셀 때 쓴다.\n"
+           << "extern \"C\" const uint32_t pim_kernel_operand_count;\n";
     os() << "\n";
     emitTimingPreamble();
     for (auto global : module.getOps<memref::GlobalOp>())
@@ -579,10 +581,15 @@ struct StubEmitter {
         os() << "}\n";
       }
     }
-    for (const SharedPool &pool : pools) {
+    // pack 호출의 공유 pool 은 host 열이 가리키므로 호출자에게 넘긴다 (전송 뒤 aimx_host_free).
+    for (auto [index, pool] : llvm::enumerate(pools)) {
+      std::string size = "(size_t)" + std::to_string(pool.slots) + batchFactor + " * " +
+                         std::to_string(pool.bytes) + "ull";
       e.indent(depth);
-      os() << "aimx_host_free(" << pool.pool << ", (size_t)" << pool.slots
-           << batchFactor << " * " << pool.bytes << "ull);\n";
+      if (model)
+        os() << "if (_model->upload == 2) { _model->pack_pools[" << index << "] = " << pool.pool
+             << "; _model->pack_pool_bytes[" << index << "] = " << size << "; } else ";
+      os() << "aimx_host_free(" << pool.pool << ", " << size << ");\n";
     }
     return success();
   }
@@ -1266,13 +1273,21 @@ struct StubEmitter {
     // 공유 slot 이면 먼저 온 thread 가 조립하는 동안 기다린 시간도 여기 들어간다.
     mark(kLayoutIn, depth + 1);
     e.indent(depth + 1);
-    // model stage 의 공유 pool 은 pack 호출이면 device 대신 job 의 pack image 로 옮긴다.
+    // model stage 의 공유 pool 은 pack 호출이면 job 의 pack image 로 복사하지 않고 그 자리를
+    // pack_shared 에 둔다 (같은 slot 을 받는 device 들이 한 배치를 가리킨다).
     // 자기 buffer 는 pack 이면 이미 image 에 조립했으므로 보내지 않는다.
-    if (model && shared != sharedPools.end())
-      os() << "aimx_require(aimx_model_copy_to_pim(_model, (uint32_t)_job, (void*)" << b.va
-           << ", " << host << ", (size_t)" << padRows << " * (size_t)" << pitch << " * "
-           << bytes << ", _fpga) >= 0, \"input upload failed\");\n";
-    else if (model)
+    if (model && shared != sharedPools.end()) {
+      os() << "if (_model->upload == 2)\n";
+      e.indent(depth + 2);
+      os() << "_model->pack_shared[(size_t)_job * pim_kernel_operand_count + " << b.slot << "] = "
+           << host << ";\n";
+      e.indent(depth + 1);
+      os() << "else\n";
+      e.indent(depth + 2);
+      os() << "aimx_require(aimx_copy_to_pim((void*)" << b.va << ", " << host << ", (size_t)"
+           << padRows << " * (size_t)" << pitch << " * " << bytes
+           << ", _fpga) >= 0, \"input upload failed\");\n";
+    } else if (model)
       os() << "if (_model->upload != 2)\n" << std::string(2 * (depth + 2), ' ')
            << "aimx_require(aimx_copy_to_pim((void*)" << b.va << ", " << host
            << ", (size_t)" << padRows << " * (size_t)" << pitch << " * "

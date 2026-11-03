@@ -214,6 +214,10 @@ unit마다 `hosts[unit] + start`에서 읽어 보낸다.
 **근거**
 - host 열을 채우는 곳:
   - weight: `device.pack`이 채우고, 전송 뒤 `_drop_piece`가 지운다(`keep_packed`면 group을 놓을 때까지 유지).
+    AiMX의 `shared_over` 입력(여러 FPGA가 같은 bytes를 받는 operand)은 stub이 공유 pool에 한 벌만 두고, 그 FPGA들의
+    host 열이 같은 pool block을 가리킨다. 나머지는 FPGA별 image다.
+  - weight 행의 bytes는 table 항목(alignment로 올린 값)이 아니라 operand의 실제 bytes다(`operand_bytes`). 공유 pool
+    block은 operand bytes만큼만 있기 때문이다.
   - state: AiMX `enter_phase`가 chain을 region host shadow에 만든 뒤 채운다(state 1인 operand만).
   - key/value cache: 첫 쓰기(UPMEM, DPU별 host 사본) 또는 bind(AiMX, region host shadow) 때 채우고 Session 동안 유지한다.
 - KV 항목은 cache 항목 `("kv", layer, KEY/VALUE)`이 host 열을 갖는다. kernel의 KEY/VALUE operand 항목은 같은 offset을 가리킨다.

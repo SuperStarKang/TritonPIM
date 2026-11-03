@@ -152,6 +152,13 @@ struct aimx_model_call {
   // kv_spans[2 * job], kv_spans[2 * job + 1] (first >= last when it wrote nothing).
   int64_t kv_lo, kv_hi;
   uint64_t *kv_spans;               // [2 * batch_size * devices]
+  // pack only, stages shared over devices (shared_over): the layout of slot s for a job is
+  // pack_shared[job * slots + s], in a pool the stub hands over as pack_pools[i]
+  // (pack_pool_bytes[i] bytes, freed by the caller with aimx_host_free), instead of in the
+  // job's pack image. Devices that share the stage share the layout.
+  void **pack_shared;               // [batch_size * devices * slots]
+  void **pack_pools;                // [slots]
+  uint64_t *pack_pool_bytes;        // [slots]
 };
 
 // Where a pack call assembles the buffer at device VA pim_dst: the same offset in the

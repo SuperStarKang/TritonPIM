@@ -503,6 +503,10 @@ resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`se
   자리)을 채운다. Session이 그 항목들을 `pim_device_push`로 보낸다. FPGA마다 thread 하나가 장치와 host에서
   이어지는 항목을 copy 하나로 묶으며, 항목 사이 정렬 간격은 보내지 않는다. 다음 group의 pack은 background
   thread에서 실행과 겹친다(pack은 host만 쓴다).
+- `shared_over` 입력(여러 FPGA가 같은 bytes를 받는 weight operand)은 stub이 공유 pool에 한 번만 조립하고, pack 모드에서는
+  장치로 보내지 않고 그 위치를 `pack_shared[job × slot 수 + slot]`에 돌려준다. pool은 `pack_pools`로 넘겨받아 group을
+  놓을 때(`drop`) 해제한다. 그 항목의 host 열은 FPGA마다 같은 pool block을 가리키므로 host에는 한 벌만 있다.
+- weight 행은 table 항목 bytes(256 KiB 배수)가 아니라 operand의 실제 bytes만 보낸다(Session `operand_bytes`).
 - group이 하나뿐이면(모든 layer 상주) 실행 전에 region 하나씩 pack → push → 해제한다. host는
   region 하나의 image만 쥔다.
 

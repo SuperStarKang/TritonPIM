@@ -310,6 +310,7 @@ run_model(phase) — phase가 바뀌면 _load_phase(phase), 그 뒤 layer마다
     pack (Session._pack_group → device.pack): weight 항목을 host에 배치하고 memory table host 열을 채움
       UPMEM: kernel pool에 배치(PACK, DPU 접근 없음), host 열 = DPU마다 pool block (같은 tile은 공유)
       AiMX : FPGA마다 group weight 범위의 host image에 stub이 직접 조립 (upload=2), host 열 = image 안 자리
+             shared_over 입력은 stub의 공유 pool block 하나를 그 FPGA들이 가리킴 (pack_shared, pack_pools)
     push (Session._push_group → _push → pim_device_push): group의 weight 항목을 host 열에서 읽어 보냄
       UPMEM: 이어진 항목을 dpu_push_sg_xfer_symbol 1회로
       AiMX : FPGA마다 thread, 장치·host 모두 이어진 항목은 copy 1회 (정렬 간격은 보내지 않음)

@@ -64,6 +64,9 @@ class AiMXModelCall(ctypes.Structure):
         ("kv_lo", ctypes.c_int64),
         ("kv_hi", ctypes.c_int64),
         ("kv_spans", ctypes.POINTER(ctypes.c_uint64)),
+        ("pack_shared", ctypes.POINTER(ctypes.c_void_p)),
+        ("pack_pools", ctypes.POINTER(ctypes.c_void_p)),
+        ("pack_pool_bytes", ctypes.POINTER(ctypes.c_uint64)),
     ]
 
 
@@ -87,6 +90,7 @@ class AiMXDevice:
             "aimx_model_destroy": ([ctypes.c_void_p], None),
             "aimx_model_live_bytes": ([ctypes.c_void_p], ctypes.c_int64),
             "aimx_host_cache_clear": ([], None),
+            "aimx_host_free": ([ctypes.c_void_p, ctypes.c_size_t], None),
             "aimx_host_cache_clear_thread": ([], None),
         }
         for name, (arguments, returns) in signatures.items():
@@ -266,33 +270,45 @@ class AiMXDevice:
         kernel.function(ctypes.byref(kernel.call), *call_arguments)
 
     def pack(self, key, start, stop):
-        """Host images of the weight table range [start, stop) of one group, one per FPGA, and the
-        host column of its weight entries. A slot's weights never cross a region, so a range
-        that starts at a region start holds every kernel in or out whole.
+        """Host layouts of the weights of one group in the table range [start, stop) and the host
+        column of its weight entries. A slot's weights never cross a region, so a range that
+        starts at a region start holds every kernel in or out whole.
 
-        Pack calls write host memory only, so this may run while other kernels compute.
-        Returns (images {FPGA: image}, bytes) for drop.
+        The stub lays a weight out in the job's image (one per FPGA, laid out like the range),
+        or, for a stage shared over devices, once in a pool that every FPGA of the stage points
+        at. Pack calls write host memory only, so this may run while other kernels compute.
+        Returns (images {FPGA: image}, image bytes, [(pool, bytes)]) for drop.
         """
         import torch
 
-        weight_kernels = []
+        weights = {}
         for plan in self.session.plans_of_group[key]:
             for kernel in plan.kernels:
-                for entry, (kind, _) in zip(kernel.entries, kernel.operands):
+                for slot, (entry, (kind, _)) in enumerate(zip(kernel.entries, kernel.operands)):
                     if kind == WEIGHT and start <= entry.offset < stop:
-                        weight_kernels.append((kernel, entry))
+                        weights.setdefault(kernel, []).append((slot, entry))
         # kernel이 image 안 자기 buffer 자리에 바로 조립한다. 아무도 쓰지 않는 정렬 간격은 보내지 않는다.
         images = {fpga: self.library.pim_device_image_create(stop - start)
-                  for fpga in sorted({fpga for kernel, _ in weight_kernels for fpga in kernel.fpgas})}
+                  for fpga in sorted({fpga for kernel in weights for fpga in kernel.fpgas})}
+        pools = []
         hosts = self.session.memory.hosts
-        for kernel, entry in weight_kernels:
+        for kernel, entries in weights.items():
+            jobs, slots = len(kernel.fpgas), len(kernel.operands)
             # stub은 weight buffer(VA v)를 host + (v - pack_va)에 쓴다. pack_va를 그 FPGA에서
             # table offset start가 있을 VA로 두면 image 안의 위치가 table offset - start가 된다.
-            kernel.pack_hosts = (ctypes.c_void_p * len(kernel.fpgas))(*(images[fpga] for fpga in kernel.fpgas))
-            kernel.pack_vas = (ctypes.c_uint64 * len(kernel.fpgas))(
+            _, entry = entries[0]
+            kernel.pack_hosts = (ctypes.c_void_p * jobs)(*(images[fpga] for fpga in kernel.fpgas))
+            kernel.pack_vas = (ctypes.c_uint64 * jobs)(
                 *(self._address(entry, fpga, "va") - entry.offset + start for fpga in kernel.fpgas))
-            kernel.call.pack_hosts = ctypes.cast(kernel.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
-            kernel.call.pack_vas = ctypes.cast(kernel.pack_vas, ctypes.POINTER(ctypes.c_uint64))
+            shared = (ctypes.c_void_p * (jobs * slots))()
+            shared_pools = (ctypes.c_void_p * slots)()
+            shared_bytes = (ctypes.c_uint64 * slots)()
+            call = kernel.call
+            call.pack_hosts = ctypes.cast(kernel.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
+            call.pack_vas = ctypes.cast(kernel.pack_vas, ctypes.POINTER(ctypes.c_uint64))
+            call.pack_shared = ctypes.cast(shared, ctypes.POINTER(ctypes.c_void_p))
+            call.pack_pools = ctypes.cast(shared_pools, ctypes.POINTER(ctypes.c_void_p))
+            call.pack_pool_bytes = ctypes.cast(shared_bytes, ctypes.POINTER(ctypes.c_uint64))
             concat_start = time.perf_counter_ns()
             matrices = kernel.preparation_matrices
             concat_ms = (time.perf_counter_ns() - concat_start) / 1e6
@@ -302,18 +318,24 @@ class AiMXDevice:
                 self.totals["background_concat_ms"] += concat_ms
             with kernel.library_lock:
                 self._call(kernel, matrices, kernel.preparation_output, upload=2)
-            column = torch.zeros(self.num_units, dtype=torch.int64)
-            for fpga in kernel.fpgas:
-                column[fpga - self.base_fpga] = images[fpga] + entry.offset - start
-            hosts[entry] = column
+            call.pack_shared = call.pack_pools = call.pack_pool_bytes = None
+            pools += [(shared_pools[index], shared_bytes[index]) for index in range(slots) if shared_pools[index]]
+            for slot, entry in entries:
+                column = torch.zeros(self.num_units, dtype=torch.int64)
+                for job, fpga in enumerate(kernel.fpgas):
+                    column[fpga - self.base_fpga] = (shared[job * slots + slot]
+                                                     or images[fpga] + entry.offset - start)
+                hosts[entry] = column
         # 이 thread의 host 조립 buffer를 돌려준다. 다른 thread는 계속 kernel을 실행하고 있을 수 있다.
         self.library.aimx_host_cache_clear_thread()
-        return images, stop - start
+        return images, stop - start, pools
 
     def drop(self, packed):
-        images, bytes = packed
+        images, bytes, pools = packed
         for image in images.values():
             self.library.pim_device_image_destroy(image, bytes)
+        for pool, size in pools:
+            self.library.aimx_host_free(pool, size)
 
     def write_kv(self, kernel, cache, start, stop):
         """Write positions [start, stop) of the host cache into the region host shadows with the
