@@ -1,4 +1,8 @@
-"""UPMEM kernel artifacts: MRAM bindings of a compiled GEMM and its linked DPU program."""
+"""UPMEM kernel artifacts: MRAM bindings of a compiled GEMM and its linked DPU program.
+
+The model host of a kernel exports its bindings (Kernel ABI operand table,
+runtime.kernel_operands, and pim_kernel_operand_symbol).
+"""
 
 import ctypes
 import hashlib
@@ -23,64 +27,17 @@ KV = 4
 
 @dataclass(frozen=True)
 class Binding:
+    """One MRAM binding of a model kernel: its symbol, per-DPU bytes and upmem_model role."""
+
     symbol: str
     size: int
     role: int
-    operand: int | None = None
 
 
 class TransferStats(ctypes.Structure):
     # upmem_resident.h upmem_resident_stats. weight와 cache 전송은 PIMSession이 센다.
     _fields_ = [(name, ctypes.c_uint64) for name in (
         "activation_bytes", "output_bytes", "metadata_bytes", "launches", "program_loads", "activation_hits")]
-
-
-def _artifact_bindings(target_ir, arguments, physical_inputs, weight_mask, units, kv_operand):
-    """MRAM bindings of one model kernel; kv_operand is the operand that reads the
-    key/value cache in place, or None."""
-    acquire = re.findall(r"upmem\.acquire\s+(\d+)\s*,", target_ir)
-    if acquire != [str(units)]:
-        raise ValueError(f"resident artifact must acquire exactly {units} DPUs: {acquire}")
-    host = re.search(r"func\.func\s+@[\w.$]+\((.*?)\)\s*(?:attributes|\{)",
-                     target_ir, re.DOTALL)
-    if host is None:
-        raise ValueError("UPMEM host function is missing from target_ir")
-    host_args = re.findall(r"(%[\w.$]+)\s*:", host.group(1))
-    stages = dict(re.findall(r"(%[\w.$]+)\s*=\s*upmem\.stage\s+(%[\w.$]+)\s+origin",
-                             target_ir))
-    transfers = re.findall(r"upmem\.to_mram\s+%[\w.$]+\s*,\s*(%[\w.$]+)\s*,\s*@([\w.$]+)",
-                           target_ir)
-    sources = {symbol: stages[stage] for stage, symbol in transfers}
-    outputs = re.findall(r"upmem\.gather\s+%[\w.$]+\s+assignment\s+%[\w.$]+\s*,\s*@([\w.$]+)\s+capacity",
-                          target_ir)
-    declarations = re.findall(
-        r"upmem\.mram\s+@([\w.$]+)\s*:\s*memref<(\d+)x(i8|i32|f32)\s*,", target_ir)
-    if len(declarations) != 3 or len(transfers) != 2 or len(outputs) != 1:
-        raise ValueError("resident Torch GEMM requires two staged inputs and one gathered output")
-    if {name for name, _, _ in declarations} != set(sources) | set(outputs):
-        raise ValueError("UPMEM MRAM declarations and transfer bindings disagree")
-    writes = set(re.findall(r"upmem\.mram_write\s+%[\w.$]+\s*,\s*@([\w.$]+)", target_ir))
-    if writes != set(outputs):
-        raise ValueError("resident device code may write only its output MRAM binding")
-    bindings = []
-    for symbol, count, dtype in declarations:
-        if symbol in outputs:
-            role = OUTPUT
-            operand = None
-        else:
-            argument = arguments[host_args.index(sources[symbol])]
-            operands = [index for index, tensor in enumerate(physical_inputs)
-                        if tensor.data_ptr() == argument.data_ptr()]
-            roles = {weight_mask[index] for index in operands}
-            if len(roles) != 1:
-                raise ValueError(f"cannot associate {symbol} with the FX operand provenance")
-            operand = operands[0]
-            role = WEIGHT if roles.pop() else KV if operand == kv_operand else INPUT
-        size = int(count) * {"i8": 1, "i32": 4, "f32": 4}[dtype]
-        if size % 8:
-            raise ValueError(f"{symbol}: MRAM transfer size {size} is not aligned to 8 bytes")
-        bindings.append(Binding(symbol, size, role, operand))
-    return tuple(bindings)
 
 
 def _staging_layout(target_ir, symbol):

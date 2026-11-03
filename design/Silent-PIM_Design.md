@@ -479,7 +479,7 @@ group 업로드, phase state, cache 대기열)는 `PIMSession`이 맡는다([Mod
 | 인자 | `aimx_model_call *` + kernel 인자 + grid 3개. context와 FPGA 번호는 session이 넘긴다(`AIMX_BASE_FPGA`, `AIMX_KERNEL_KEY` 없음) |
 | 실행 단위 | job = batch slot × device. job마다 FPGA 하나, context 하나. instance를 `batch_size`개씩 돈다 |
 | 호출 종류 (`upload`) | 0 실행 (activation·상수 stage, invoke, unstage), 1 weight를 device에 stage, 2 pack (weight를 job의 host image에만 조립, device 접근 없음), 3 chain build·업로드만. Python은 0, 2, 3을 쓴다 |
-| 표 | `pim_model_slot_count/argument_count/device_count`, slot마다 `pim_model_slot_bytes/input/output/kind/layout`(layout = `group_layout` 6칸 + transpose) |
+| 표 | Kernel ABI operand 표 `pim_kernel_operand_count`와 slot마다 `pim_kernel_operand_bytes/argument/output/state`(`runtime.kernel_operands`가 읽음), AiMX만의 `pim_kernel_operand_layout`(`group_layout` 6칸 + transpose), stub 호출 인자 `pim_model_argument_count/device_count` |
 
 ### 8.2 주소와 context (`AiMXDevice.region` / `bind` / `load_state`)
 

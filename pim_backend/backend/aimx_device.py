@@ -38,7 +38,8 @@ import threading
 import time
 
 from .compiler import _run_translate
-from .residency import INPUT, OUTPUT, STATE, WEIGHT, token_rows
+from .residency import WEIGHT, token_rows
+from .runtime import kernel_operands
 
 # operand 시작 주소 정렬. data buffer는 16 KB 정렬이 필요하고(8 KB면 결과가 틀린다, batch 8 실측),
 # PMM은 256 KB 정렬이 필요하다(AiMXDialect kPMMAlign). 모든 operand를 이 배수로 올리므로
@@ -132,7 +133,6 @@ class AiMXDevice:
         kernel.last_pim_exec = 0
 
         library = kernel.library
-        slots = ctypes.c_uint32.in_dll(library, "pim_model_slot_count").value
         stub_arguments = ctypes.c_uint32.in_dll(library, "pim_model_argument_count").value
         if stub_arguments != len(arguments) + 3:
             raise RuntimeError(
@@ -142,10 +142,6 @@ class AiMXDevice:
         config = kernel.config
         if kernel.devices != config.p_m * config.p_n * config.p_k:
             raise RuntimeError(f"{kernel.name}: model stub devices differ from [p_m,p_n,p_k]")
-        slot_bytes = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_bytes"))
-        slot_input = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_input"))
-        slot_output = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_output"))
-        slot_kinds = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_model_slot_kind"))
         # weight와 cache operand는 실행(upload 0) 호출에서 stage하지 않는다.
         resident = tuple(weight or (kernel.kv is not None and kernel.kv[0] == operand)
                          for operand, weight in enumerate(kernel.weight_mask))
@@ -153,26 +149,16 @@ class AiMXDevice:
             int(index in kernel.pointer_operands and kernel.pointer_operands[index] < 2
                 and resident[kernel.pointer_operands[index]])
             for index in range(len(kernel.scalar_arguments)))
-        slot_operands = tuple(
-            kernel.pointer_operands.get(argument) if argument >= 0 else None
-            for argument in slot_input)
-        slot_weights = tuple(
-            argument >= 0 and kernel.argument_weights[argument] == 1
-            and kernel.weight_mask[kernel.pointer_operands[argument]]
-            for argument in slot_input)
+        # memory table 종류와 bytes (stub의 operand 표, slot 순서): weight, key/value cache,
+        # state(descriptor chain, PMM: 실행 사이에 남아야 한다), output(unstage로 비우는 buffer),
+        # 나머지는 실행마다 다시 채우는 input(activation, 상수 등)
+        kernel.operands = kernel_operands(kernel, library)
+        slots = len(kernel.operands)
         # [useful_rows, useful_cols, physical_rows, physical_cols, row_groups, col_groups, transpose]
-        layouts = tuple((ctypes.c_int64 * (slots * 7)).in_dll(library, "pim_model_slot_layout"))
+        layouts = tuple((ctypes.c_int64 * (slots * 7)).in_dll(library, "pim_kernel_operand_layout"))
         kernel.slot_layouts = tuple(layouts[slot * 7:slot * 7 + 7] for slot in range(slots))
         # cache operand를 담는 slot. layer의 KEY/VALUE 영역에 놓인다.
-        kernel.kv_slot = None if kernel.kv is None else slot_operands.index(kernel.kv[0])
-        # memory table 종류: weight, key/value cache, state(descriptor chain 1, PMM 2: 실행 사이에
-        # 남아야 한다), output(unstage로 비우는 buffer), 나머지는 실행마다 다시 채우는 input
-        # (activation, 상수 등)
-        kinds = tuple(
-            kernel.kv[1] if slot == kernel.kv_slot else WEIGHT if weight else STATE if kind in (1, 2)
-            else OUTPUT if output >= 0 else INPUT
-            for slot, (weight, kind, output) in enumerate(zip(slot_weights, slot_kinds, slot_output)))
-        kernel.operands = tuple(zip(kinds, slot_bytes))
+        kernel.kv_slot = None if kernel.kv is None else [kind for kind, _ in kernel.operands].index(kernel.kv[1])
 
     def place(self, kernel):
         """AiMX binds addresses at open, when the regions exist."""

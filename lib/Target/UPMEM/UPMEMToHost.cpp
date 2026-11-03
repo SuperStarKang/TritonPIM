@@ -148,6 +148,8 @@ struct HostEmitter {
       os() << "uint32_t pim_model_device_mapping[] = {";
       llvm::interleaveComma(binding.getDeviceMapping(), os());
       os() << "};\n}\n";
+      if (failed(emitOperandTable(module, host, binding)))
+        return failure();
     }
 
     os() << "extern \"C\" void " << host.getName() << "(";
@@ -185,6 +187,93 @@ struct HostEmitter {
     if (model)
       os() << "  }\n";
     os() << "}\n";
+    return success();
+  }
+
+  // Kernel ABI의 operand 표 (pim_kernel_operand_*). MRAM binding마다 unit당 bytes, 값을 stage하는
+  // host 인자 번호(없으면 -1), gather로 되돌리는 출력인지, kernel이 실행 사이에 스스로 두는 state인지
+  // (UPMEM은 없다), 그리고 MRAM symbol이다. 순서는 binding 번호(upmem.mram 선언 순서)다.
+  LogicalResult emitOperandTable(ModuleOp module, func::FuncOp host,
+                                 upmem::BindDevicesOp binding) {
+    size_t count = bindingIndices.size();
+    // upmem_model_kernel은 binding 세 개(입력 둘, 출력 하나)를 갖는다.
+    if (count != 3)
+      return host.emitError("model host requires three MRAM bindings: two staged inputs and one "
+                            "gathered output");
+    SmallVector<StringRef> symbols(count);
+    SmallVector<int64_t> bytes(count), arguments(count, -1), outputs(count, 0), uses(count, 0);
+    for (auto mram : module.getOps<upmem::MRAMOp>()) {
+      unsigned index = bindingIndices.lookup(mram.getSymName());
+      symbols[index] = mram.getSymName();
+      bytes[index] = mramBytes.lookup(mram.getSymName());
+      if (bytes[index] % 8)
+        return mram.emitError("model MRAM binding bytes must be a multiple of 8");
+    }
+    WalkResult walk = host.walk([&](Operation *op) -> WalkResult {
+      if (auto to = dyn_cast<upmem::ToMRAMOp>(op)) {
+        auto found = bindingIndices.find(to.getDst());
+        auto stage = to.getBuffer().getDefiningOp<upmem::StageOp>();
+        auto argument = stage ? dyn_cast<BlockArgument>(stage.getSrc()) : BlockArgument();
+        if (found == bindingIndices.end() || !argument ||
+            argument.getOwner() != &host.getBody().front()) {
+          to.emitError("model MRAM input must be a declared binding staged from a host argument");
+          return WalkResult::interrupt();
+        }
+        arguments[found->second] = argument.getArgNumber();
+        ++uses[found->second];
+      } else if (auto gather = dyn_cast<upmem::GatherOp>(op)) {
+        auto found = bindingIndices.find(gather.getSrc());
+        if (found == bindingIndices.end()) {
+          gather.emitError("model gather must read a declared MRAM binding");
+          return WalkResult::interrupt();
+        }
+        outputs[found->second] = 1;
+        ++uses[found->second];
+      } else if (auto acquire = dyn_cast<upmem::AcquireOp>(op)) {
+        int64_t units = 1;
+        for (int64_t partition : binding.getPartitions())
+          units *= partition;
+        if (static_cast<int64_t>(acquire.getNumUnits()) != units) {
+          acquire.emitError("model host must acquire exactly the units of its device binding");
+          return WalkResult::interrupt();
+        }
+      }
+      return WalkResult::advance();
+    });
+    if (walk.wasInterrupted())
+      return failure();
+    for (size_t index = 0; index < count; ++index)
+      if (uses[index] != 1)
+        return host.emitError("model MRAM binding @")
+               << symbols[index] << " must be filled by one staged transfer or read by one gather";
+    if (llvm::count(outputs, 1) != 1)
+      return host.emitError("model host requires exactly one gathered output binding");
+    // device 코드는 출력 binding에만 쓴다. 나머지 binding은 weight와 cache가 그대로 남아야 한다.
+    WalkResult writes = module.walk([&](upmem::MRAMWriteOp write) -> WalkResult {
+      auto found = bindingIndices.find(write.getDst());
+      if (found == bindingIndices.end() || !outputs[found->second]) {
+        write.emitError("model device code may write only its output MRAM binding");
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (writes.wasInterrupted())
+      return failure();
+    os() << "extern \"C\" {\n"
+         << "// Kernel ABI operand 표 (binding 순서). argument는 값을 stage하는 host 인자 번호(없으면 -1)다.\n"
+         << "uint32_t pim_kernel_operand_count = " << count << ";\n"
+         << "int64_t pim_kernel_operand_bytes[] = {";
+    llvm::interleaveComma(bytes, os());
+    os() << "};\nint64_t pim_kernel_operand_argument[] = {";
+    llvm::interleaveComma(arguments, os());
+    os() << "};\nint64_t pim_kernel_operand_output[] = {";
+    llvm::interleaveComma(outputs, os());
+    os() << "};\nint64_t pim_kernel_operand_state[] = {";
+    llvm::interleaveComma(SmallVector<int64_t>(count, 0), os());
+    os() << "};\nconst char *pim_kernel_operand_symbol[] = {";
+    for (auto [index, symbol] : llvm::enumerate(symbols))
+      os() << (index ? ", " : "") << "\"" << symbol << "\"";
+    os() << "};\n}\n";
     return success();
   }
 

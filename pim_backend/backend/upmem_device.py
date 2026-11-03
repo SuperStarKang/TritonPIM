@@ -23,14 +23,17 @@ import time
 from triton.runtime.cache import get_cache_manager
 
 from .compiler import _run_translate
-from .residency import INPUT as INPUT_KIND, OUTPUT as OUTPUT_KIND, WEIGHT as WEIGHT_KIND, token_rows
+from .residency import (
+    INPUT as INPUT_KIND, KEY, OUTPUT as OUTPUT_KIND, VALUE, WEIGHT as WEIGHT_KIND, token_rows,
+)
+from .runtime import kernel_operands
 from .upmem_artifact import (
-    INPUT, KV, MRAM_BASE, OUTPUT, WEIGHT, TransferStats, _artifact_bindings, _build_program, _staging_layout,
+    INPUT, KV, MRAM_BASE, OUTPUT, WEIGHT, Binding, TransferStats, _build_program, _staging_layout,
 )
 
 
-# binding role -> memory table 종류
-ROLE_KINDS = {WEIGHT: WEIGHT_KIND, INPUT: INPUT_KIND, OUTPUT: OUTPUT_KIND}
+# memory table 종류 -> upmem_model binding 역할 (upmem_resident.h)
+KIND_ROLES = {WEIGHT_KIND: WEIGHT, INPUT_KIND: INPUT, OUTPUT_KIND: OUTPUT, KEY: KV, VALUE: KV}
 
 # upmem_model.h UPMEM_MODEL_PACK: weight를 pool에 배치만 하고 보내지 않는다.
 PACK = 2
@@ -124,12 +127,6 @@ class UPMEMDevice:
         self.kv_view = None
 
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs):
-        config = kernel.config
-        kernel.bindings = _artifact_bindings(
-            bundle["target_ir"], arguments, physical_inputs,
-            kernel.weight_mask, config.p_m * config.p_n * config.p_k,
-            None if kernel.kv is None else kernel.kv[0],
-        )
         kernel.bundle = bundle
         if kernel.kv is not None:
             symbol, = [binding.symbol for binding in kernel.bindings if binding.role == KV]
@@ -142,10 +139,13 @@ class UPMEMDevice:
             for pointer in launcher.arg_is_pointer
         ] + [ctypes.c_int32] * 3
         kernel.function.restype = None
-        # memory table 종류와 unit당 bytes. 입력·출력 scratch는 모든 kernel이 같은 영역을 처음부터
-        # 쓰고, cache operand는 그 layer의 KEY/VALUE 영역을 읽는다.
-        kernel.operands = tuple((kernel.kv[1] if binding.role == KV else ROLE_KINDS[binding.role], binding.size)
-                                for binding in kernel.bindings)
+        # memory table 종류와 unit당 bytes (생성 model host의 operand 표). 입력·출력 scratch는 모든
+        # kernel이 같은 영역을 처음부터 쓰고, cache operand는 그 layer의 KEY/VALUE 영역을 읽는다.
+        kernel.operands = kernel_operands(kernel, kernel.library)
+        # binding = operand 표의 MRAM symbol과 upmem_model 역할. 순서가 생성 host의 binding 번호다.
+        symbols = (ctypes.c_char_p * len(kernel.operands)).in_dll(kernel.library, "pim_kernel_operand_symbol")
+        kernel.bindings = tuple(Binding(symbol.decode(), size, KIND_ROLES[kind])
+                                for symbol, (kind, size) in zip(symbols, kernel.operands))
 
     def place(self, kernel):
         """Link the kernel's DPU program at the MRAM addresses of its table entries."""

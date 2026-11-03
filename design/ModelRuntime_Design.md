@@ -180,7 +180,8 @@ Session은 kernel operand별 종류(weight, state, input, output, key, value)와
 `pim_device_region_create`가 그 장치 주소 기준을 정한다. 상세 배치 규칙은 [TorchIntegration.md](TorchIntegration.md) §3이다.
 
 **근거**
-- `PIMSession.requirements(plans)`: `KernelRequirement(layer, kernel, operands)`. kernel.operands는 `device.link`가 채운다.
+- `PIMSession.requirements(plans)`: `KernelRequirement(layer, kernel, operands)`. kernel.operands는 `device.link`가
+  생성 코드의 operand 표에서 채운다(`runtime.kernel_operands`, AddingTarget.md §7 Kernel ABI).
 - 모든 unit이 같은 배치이므로 offset table 하나가 모든 unit에 쓰인다. 장치 주소 = region 기준 + (offset − region 시작).
 - region은 어느 phase의 buffer나 cache 항목도 가르지 않는 경계에서만 끝난다. phase 영역과 cache는 따로
   자르며, cache를 쓰기 전 phase가 cache 범위까지 쓰면 하나로 이어 자른다.

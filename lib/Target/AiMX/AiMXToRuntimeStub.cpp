@@ -212,24 +212,32 @@ struct StubEmitter {
       for (auto [i, value] : llvm::enumerate(values))
         os() << (i ? ", " : "") << value;
     };
-    os() << "\n// model kernel 표. Python adapter 가 slot 역할과 상주 크기를 여기서 읽는다.\n"
-         << "extern \"C\" const uint32_t pim_model_slot_count = " << slotBytes.size() << ";\n"
+    // Kernel ABI operand 표의 출력·state 열은 0/1이다.
+    SmallVector<int64_t> outputs, states;
+    for (auto [output, kind] : llvm::zip(slotOutput, slotKinds)) {
+      outputs.push_back(output >= 0 ? 1 : 0);
+      // aimx::AllocKind 1 descriptor chain: host 에 만들어 phase 진입 때 session 이 보낸다.
+      // 2 PMM: 장치에만 있다. 둘 다 stub 이 실행 사이에 유지한다.
+      states.push_back(kind == 1 ? 1 : kind == 2 ? 2 : 0);
+    }
+    os() << "\n// Kernel ABI operand 표 (pim_kernel_operand_*, slot 순서)와 model stub 호출 인자 수.\n"
+         << "extern \"C\" const uint32_t pim_kernel_operand_count = " << slotBytes.size() << ";\n"
          << "extern \"C\" const uint32_t pim_model_argument_count = " << arguments << ";\n"
          << "extern \"C\" const uint32_t pim_model_device_count = " << modelDevices << ";\n"
-         << "extern \"C\" const int64_t pim_model_slot_bytes[" << slotBytes.size() << "] = {";
+         << "extern \"C\" const int64_t pim_kernel_operand_bytes[" << slotBytes.size() << "] = {";
     list(slotBytes);
-    os() << "};\n// slot 을 stage 로 채우는 host 인자 번호, 없으면 -1\n"
-         << "extern \"C\" const int64_t pim_model_slot_input[" << slotBytes.size() << "] = {";
+    os() << "};\n// operand 를 stage 로 채우는 host 인자 번호, 없으면 -1\n"
+         << "extern \"C\" const int64_t pim_kernel_operand_argument[" << slotBytes.size() << "] = {";
     list(slotInput);
-    os() << "};\n// slot 을 unstage 로 비우는 host 인자 번호, 없으면 -1\n"
-         << "extern \"C\" const int64_t pim_model_slot_output[" << slotBytes.size() << "] = {";
-    list(slotOutput);
-    os() << "};\n// slot 의 aimx::AllocKind: 0 data, 1 descriptor chain, 2 PMM\n"
-         << "extern \"C\" const int64_t pim_model_slot_kind[" << slotBytes.size() << "] = {";
-    list(slotKinds);
-    os() << "};\n// slot 마다 [useful_rows, useful_cols, physical_rows, physical_cols, row_groups, "
+    os() << "};\n// unstage 로 비우는 출력이면 1\n"
+         << "extern \"C\" const int64_t pim_kernel_operand_output[" << slotBytes.size() << "] = {";
+    list(outputs);
+    os() << "};\n// 실행 사이에 stub 이 유지하는 buffer: 1 host 에 만드는 descriptor chain, 2 장치만 쓰는 PMM\n"
+         << "extern \"C\" const int64_t pim_kernel_operand_state[" << slotBytes.size() << "] = {";
+    list(states);
+    os() << "};\n// operand 마다 [useful_rows, useful_cols, physical_rows, physical_cols, row_groups, "
          << "col_groups, transpose] (aimx.stage group_layout), stage 가 없으면 0\n"
-         << "extern \"C\" const int64_t pim_model_slot_layout[" << slotBytes.size() * 7 << "] = {";
+         << "extern \"C\" const int64_t pim_kernel_operand_layout[" << slotBytes.size() * 7 << "] = {";
     for (auto [i, layout] : llvm::enumerate(slotLayouts)) {
       os() << (i ? ", " : "");
       list(layout);

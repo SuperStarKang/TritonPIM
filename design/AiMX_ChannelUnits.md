@@ -52,7 +52,7 @@ Arel[s·4096 + u·256 + g·16 + t] = A_g[r][k]
 | target profile | `aimx_target_spec`: `banks_per_unit = 256`, unit = FPGA | 채널 모드 unit 수 ×16 |
 | `AiMXModel` | `_compute_unit`, `kernel_target`(GEMM batch), `resident_operand_config/reason`(cache B padding) | cache stage만 연산 단위 `(b, 256/b, 256/b)`, 채널 단위 상주 B 크기 |
 | PIMToAiMX | `ConvertPIMToAiMXPass`가 `getBanksPerUnit() == kNumBanks × kNumChannels`를 요구, `DeviceLowering::run`이 device(FPGA)마다 `foreach_device` 몸체에서 chain·할당, `lowerMACReduction`이 `buildMatmulRelayout`(`bc\|tp`, Arel `× kNumChannels`)을 낸다 | FPGA당 unit 16개를 chain 하나로, stripe 배치, `bc\|tp` 대신 host Arel stage |
-| runtime stub | `emitStage`/`emitUnstage`의 `group_layout` panel 배치, `pim_model_slot_layout` | stripe 단위 stage/unstage와 그 layout 표 |
+| runtime stub | `emitStage`/`emitUnstage`의 `group_layout` panel 배치, `pim_kernel_operand_layout` | stripe 단위 stage/unstage와 그 layout 표 |
 | `aimx_device.py` | `bind`: cache kernel은 `devices = 1`, instance i가 FPGA `base + i`. `_kv_offsets`·`write_kv`·`_check_kv_layout`이 panel 배치로 위치를 쓴다 | instance를 채널에 배정, stripe offset과 block 위치 분할, 대조식도 같이 |
 | fx_packing | cache reader는 규칙 (1)–(3)을 받지 않고(`_instance_groups(reading=True)`), GEMM 수가 unit 수보다 많을 때만 `_pack_cache_windows`가 (4)/(5)로 묶는다 | 같은 window를 읽는 query 행 쌓기((1))를 cache reader에 허용. UPMEM cache stage에도 적용되므로 그쪽 영향 확인 필요 |
 

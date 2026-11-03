@@ -171,10 +171,23 @@ target의 native runtime은 Device ABI([pim_device.h](../pim_backend/backend/pim
 | `pim_device_image_create(bytes)` / `_destroy` | pack, cache 첫 쓰기 | host 배치 buffer |
 | `pim_device_push(rows, count)` | group 진입, cache flush | memory table 항목을 host 열(unit별 host 주소)에서 읽어 전송, 보낸 bytes 반환 |
 
+생성 코드(model host, stub)는 Kernel ABI의 operand 표를 내보낸다. `runtime.kernel_operands`가 이 표와
+`kernel.pointer_operands`, `weight_mask`, `kv`로 operand마다 memory table 종류를 정한다
+(cache를 읽는 operand → KEY/VALUE, weight → WEIGHT, state → STATE, 출력 → OUTPUT, 나머지 → INPUT).
+
+| Kernel ABI export | 형 | 뜻 |
+|---|---|---|
+| `pim_kernel_operand_count` | `uint32_t` | operand 수 (순서 = 생성 코드의 binding·slot 번호) |
+| `pim_kernel_operand_bytes[]` | `int64_t` | unit당 bytes |
+| `pim_kernel_operand_argument[]` | `int64_t` | 값을 stage하는 host 인자 번호, 없으면 −1 |
+| `pim_kernel_operand_output[]` | `int64_t` | host로 되돌리는 출력이면 1 |
+| `pim_kernel_operand_state[]` | `int64_t` | 0: state 아님. 1: 실행 사이에 유지하는 buffer이고 `enter_phase`가 host에 만들어 Session이 phase 진입 때 보냄(AiMX descriptor chain). 2: 장치만 쓰는 buffer, 전송 없음(AiMX PMM) |
+| target 고유 | | AiMX `pim_kernel_operand_layout[]`(panel 배치). UPMEM은 없다(binding 주소는 launch마다 metadata 머리로 보낸다) |
+
 | Device 멤버 | 시점 | 역할 |
 |---|---|---|
 | `alignment`, `region_limit`, `first_unit`, `library` | compile time | operand bytes를 올릴 배수, region 하나의 bytes 상한, unit 0의 장치 번호, Device ABI를 구현한 native runtime |
-| `link(kernel, bundle, entry, launcher, arguments, physical_inputs)` | kernel compile | 생성 코드 적재, `kernel.operands`(종류, bytes) 설정 |
+| `link(kernel, bundle, entry, launcher, arguments, physical_inputs)` | kernel compile | 생성 코드 적재, `kernel.operands = runtime.kernel_operands(kernel, library)` |
 | `place(kernel)` | compile time | `kernel.entries`로 open 전에 정할 것 (UPMEM: program link) |
 | `bind(plan, kernel)` | session 진입 | table 주소에 kernel handle/context 생성 |
 | `load_state(phase)` | phase 진입 | phase의 kernel이 장치에 두는 state (AiMX descriptor chain) |

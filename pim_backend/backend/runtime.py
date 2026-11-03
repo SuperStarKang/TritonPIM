@@ -22,7 +22,9 @@ from threading import RLock, Thread, get_ident
 import time
 from typing import Protocol
 
-from .residency import STATE, WEIGHT, KernelRequirement, OperandRequirement, UnitResources, plan_memory
+from .residency import (
+    INPUT, OUTPUT, STATE, WEIGHT, KernelRequirement, OperandRequirement, UnitResources, plan_memory,
+)
 
 
 current_invocation = ContextVar("pim_invocation", default=None)
@@ -57,6 +59,7 @@ class Device(Protocol):
     memory-table entries. The session sets num_units when it opens.
 
       link(kernel, ...)            compile: load the kernel's generated code, set kernel.operands
+                                   (kernel_operands reads the Kernel ABI operand table)
       place(kernel)                compile: what the target fixes from kernel.entries before open
       bind(plan, kernel)           open: the kernel's native handle at its table addresses
       load_state(phase)            entering a phase: the state its kernels keep on the device
@@ -116,6 +119,40 @@ def device_functions(library):
         function = getattr(library, name)
         function.argtypes = arguments
         function.restype = returns
+
+
+def kernel_operands(kernel, library):
+    """Memory-table kind and per-unit bytes of every operand of a kernel's generated code.
+
+    Kernel ABI: the generated code exports pim_kernel_operand_count and, per operand,
+    pim_kernel_operand_bytes (per unit), _argument (the host argument that fills it, -1
+    for none), _output (1 if the kernel writes it back to the host) and _state (0 none; 1 the
+    kernel keeps it between runs, laid out on the host and sent when its phase is entered;
+    2 kept on the device only). An argument is a GEMM operand
+    (kernel.pointer_operands): the one that reads the key/value cache is KEY/VALUE, a
+    weight is WEIGHT and any other is INPUT.
+    """
+    count = ctypes.c_uint32.in_dll(library, "pim_kernel_operand_count").value
+    columns = [tuple((ctypes.c_int64 * count).in_dll(library, f"pim_kernel_operand_{name}"))
+               for name in ("bytes", "argument", "output", "state")]
+    operands = []
+    for size, argument, output, state in zip(*columns):
+        operand = kernel.pointer_operands.get(argument)
+        if kernel.kv is not None and operand == kernel.kv[0]:
+            kind = kernel.kv[1]
+        elif operand in (0, 1) and kernel.weight_mask[operand]:
+            kind = WEIGHT
+        elif state:
+            kind = STATE
+        elif output:
+            kind = OUTPUT
+        else:
+            kind = INPUT
+        operands.append((kind, size))
+    if kernel.kv is not None and [kind for kind, _ in operands].count(kernel.kv[1]) != 1:
+        raise ValueError(f"{kernel.name}: exactly one operand must read the {kernel.kv[1]} cache; "
+                         f"the generated code has {operands}")
+    return tuple(operands)
 
 
 # target 이름 -> (module, Device class)
