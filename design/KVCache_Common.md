@@ -39,7 +39,8 @@ cache 배치는 세 조건을 함께 만족해야 한다.
 Silent-PIM FPGA 8장이다.
 
 **근거**
-- Silent-PIM의 채널, stripe, vecA 사실은 [AiMX 채널 unit](AiMX_ChannelUnits.md) §1의 FPGA 실측이다.
+- 채널을 계산 unit으로 쓰는 Silent-PIM 설계는 [AiMX 채널 unit](AiMX_ChannelUnits.md)에 있고 보류 상태다.
+  이 문서의 Silent-PIM은 지금 동작하는 FPGA 단위 경로다.
 
 **예시**
 
@@ -47,15 +48,13 @@ Silent-PIM FPGA 8장이다.
 |---|---|---|---|
 | 위치 | KV cache의 token 번호 | 위치 0 ~ capacity−1 | 같음 |
 | cache 행렬 | layer 하나 · K 또는 V 하나 · head 하나의 `[위치 수 × head_dim]` | head 하나에 64개 (layer 32 × K, V) | 같음 |
-| 계산 unit | 입력 하나를 함께 받아 자기 데이터로 계산하는 단위 | DPU | 채널 (lane 256개가 같은 입력으로 동시에 계산) |
+| 계산 unit | 입력 하나를 함께 받아 자기 데이터로 계산하는 단위 | DPU | FPGA (lane 4096개가 descriptor 하나로 동시에 계산) |
 | 전송 단위 | host에서 독립적으로 데이터를 받는 단위 | DPU (scatter-gather 호출 하나가 모든 DPU에 같은 길이) | FPGA (DMA thread 하나) |
-| head group | head 하나의 cache 행렬을 나눠 갖는 계산 unit들 | DPU 64개 (2048 ÷ 32) | 채널 4개 (128 ÷ 32), 한 FPGA 안 |
-| lane | Silent-PIM에서 출력 원소 하나를 맡는 MAC 칸 | 해당 없음 | 채널당 256개 |
-| stripe | Silent-PIM 메모리 한 행(8 KB)에서 채널 하나의 몫. 32 B = BF16 16개 = lane 16개 | 해당 없음 | 512 B 구간마다 stripe 16개 (채널 0 ~ 15) |
-| vecA | Silent-PIM에서 MAC 한 step에 채널의 lane들이 함께 받는 입력 vector | 해당 없음 | 채널마다 다른 값 가능 (실측 PASS) |
-| 폭 | 위치 방향으로 한 번에 연속해서 쓸 수 있는 최소 위치 수 | K 1, V 1 (위치 하나 = 연속 128 B) | K 16 (stripe 하나), V 1 |
+| head group | head 하나의 cache 행렬을 나눠 갖는 계산 unit들 | DPU 64개 (2048 ÷ 32) | FPGA 1장 (FPGA가 이어진 KV head를 통째로 가진다) |
+| lane | Silent-PIM에서 출력 원소 하나를 맡는 MAC 칸 | 해당 없음 | FPGA당 4096개 |
+| 폭 | 위치 방향으로 한 번에 연속해서 쓸 수 있는 최소 위치 수 | K 1, V 1 (위치 하나 = 연속 128 B) | K: Block Group 하나의 token 수, V 1 |
 | flush | host에 모아 둔 새 위치들의 K, V를 장치로 보내는 일 | | |
-| flush 위치 수 (`TAIL`) | 한 번에 보내는 위치 수 | 64 | 16 |
+| flush 위치 수 (`tail`) | 한 번에 보내는 위치 수 | 64 | `512 ÷ FPGA당 KV head 수` (FPGA 8장, Llama-2: 128) |
 | S (확률) | softmax 결과 `p_h[위치]`, SV의 입력 | INT8 | BF16 |
 
 ## 3. 계산 형태
@@ -130,10 +129,11 @@ UPMEM (전송 단위 = DPU, head group 64개, 폭 1)
   DPU 5: 위치 5, 69, 133, …, 1989   (순번 j의 위치 = j × 64 + 5, j = 0 ~ 31)
   kernel이 보는 행 순서: [DPU 0의 위치들][DPU 1의 위치들] … [DPU 63의 위치들]
 
-Silent-PIM (전송 단위 = FPGA, 그 안의 채널 4개)
-  위치 p → 채널 (p ÷ 288)
-  채널 0: 위치 0 ~ 287,  채널 1: 288 ~ 575,  채널 2: 576 ~ 863,  채널 3: 864 ~ 1151
-  kernel이 보는 행 순서: 위치 순서 그대로
+Silent-PIM (전송 단위 = 계산 unit = FPGA, FPGA당 KV head 4개, 폭 128)
+  head 하나의 모든 위치가 FPGA 한 장에 있다
+  V : 위치 p → B 행 p
+  Kᵀ: 위치 p → Group p ÷ 128의 열 (행은 feature)
+  kernel이 보는 열 순서: Group마다 head 4개가 token 128개씩 나란하다 (§8)
 ```
 
 ## 5. flush
@@ -147,12 +147,15 @@ flush 위치 수는 모든 전송 단위가 같은 양을 연속으로 쓸 수 �
 - decode에서는 host에 남은 위치가 flush 위치 수가 될 때마다 그 위치들을 보낸다.
 - host에 남은 위치는 CPU가 attention을 계산한다. 최대 (flush 위치 수 − 1)개다.
 - capacity는 target의 capacity 단위(`kv_capacity_unit`)의 배수로 올린다. 올린 위치는 mask가 가린다.
-  UPMEM은 DPU당 위치 수가 Group 16의 배수여야 하므로 16 × head당 DPU 수, Silent-PIM은 16이다.
+  UPMEM은 DPU당 위치 수가 Group 16의 배수여야 하므로 16 × head당 DPU 수, Silent-PIM은 flush 위치 수다.
+- Silent-PIM은 prompt 위치를 나머지 없이 모두 보낸다. Group 하나를 다 채우기 전에 보내면 그 Group을 host
+  값으로 통째로 다시 쓰므로, flush 위치 수는 저장 배치가 강제하는 값이 아니라 전송 주기다.
 
 **근거**
 - decode는 장치 쪽 유효 위치를 `arange(capacity) < flushed`로 가린다
   (`pim_backend/torch_backend/examples/upmem/e2e/llama_generation.py` `decode_inputs`).
-- host에 남은 위치 수는 decode graph의 tail 크기로 compile 시점에 정해진다(같은 파일 `TAIL`).
+- host에 남은 위치 수는 decode graph의 tail 크기로 compile 시점에 정해진다
+  (`examples/upmem/e2e/llama_generation.py` `kv_plan`, `examples/aimx/llama_decode.py` `flush_tokens`).
 
 **예시**
 
@@ -162,10 +165,12 @@ flush 위치 수는 모든 전송 단위가 같은 양을 연속으로 쓸 수 �
 | UPMEM 1024 DPU | 1 | 32 | 32 | 31 |
 | UPMEM 2048 DPU | 1 | 64 | 64 | 63 |
 | UPMEM 4096 DPU | 1 | 128 | 128 | 127 |
-| Silent-PIM FPGA 8장 | 16 | 1 | 16 | 15 |
+| Silent-PIM FPGA 1장, Llama-2 (KV head 32개) | 16 | 1 | 16 | 15 |
+| Silent-PIM FPGA 8장, Llama-2 (FPGA당 KV head 4개) | 128 | 1 | 128 | 127 |
+| Silent-PIM FPGA 8장, Llama-3 (FPGA당 KV head 1개) | 512 | 1 | 512 | 511 |
 
 ```text
-prompt 1000, TAIL 16
+UPMEM, prompt 1000, tail 16
   prefill이 보내는 위치   [0, 992)     992 = (1000 ÷ 16, 내림) × 16
   처음 host에 남는 위치   [992, 1000)  8개
   decode                  host에 16개가 모일 때마다 보냄
@@ -174,11 +179,12 @@ prompt 1000, TAIL 16
 ## 6. 실행 흐름
 
 **내용**
-decode step 하나, layer 하나의 attention은 두 target에서 같은 순서로 실행된다.
+decode step 하나, layer 하나의 attention은 두 target에서 같은 순서로 실행된다. 아래 그림은 UPMEM이고,
+Silent-PIM은 head의 모든 위치가 FPGA 한 장에 있어 SV의 host 합이 없다(§8).
 
 **근거**
 - QK는 각 unit이 자기 위치의 score를 feature 128개에 걸쳐 끝까지 더하므로 host reduction이 없다.
-  SV는 축소 축(위치)이 unit들에 나뉘므로 unit별 부분합을 host가 더한다.
+  SV는 축소 축(위치)이 unit들에 나뉠 때만 unit별 부분합을 host가 더한다.
 
 **예시**
 
@@ -193,7 +199,7 @@ softmax → p_h
           ── SV: p_h[자기 위치] ──▶   unit마다 부분합 = p_h[자기 위치] · V[자기 위치]
           ◀── 부분합 gather ──────
 부분합을 더함 + host에 남은 위치의 기여 → out_h
-host에 남은 위치가 TAIL개가 되면 flush
+host에 남은 위치가 tail개가 되면 flush
 ```
 
 ## 7. UPMEM 대응
@@ -231,41 +237,54 @@ SV: p_0[위치 5, 69, …] (32 B) → DPU 5,  DPU 5가 부분합[128] → host�
 ## 8. Silent-PIM 대응
 
 **내용**
-계산 unit은 채널, 전송 단위는 FPGA다. head 하나에 같은 FPGA의 채널 4개를 주고, 위치를 채널 사이에
-연속 구간으로 나눈다. 하드웨어는 언제나 lane = 출력, 행 = 축소 축이므로 장치 배치가 정해진다.
+계산 unit과 전송 단위가 모두 FPGA다. FPGA 하나가 이어진 KV head `h`개를 통째로 갖고, 그 head들의 GEMM을
+하나로 묶는다. Q와 S는 A의 행으로 쌓고(0 padding 없음), 출력 행마다 자기 head의 열만 쓴다. K와 V는 padding
+없이 B 행(4096열, 8 KB)을 채우며, 둘의 차이는 전치 여부뿐이다.
 
-- K(QK, 출력 = 위치): 행 = feature, lane = 위치. 새 위치는 128행에 2 B씩 흩어지므로 위치 16개(stripe
-  하나)씩 host에서 전치한 staging으로 보낸다.
-- V(SV, 출력 = feature): 행 = 위치, lane = feature. 새 위치 하나가 한 행이고 host BF16 순서와 같다.
-- QK: `q_h`를 그 head 채널 4개의 vecA stripe에 같은 값으로 쓴다(broadcast).
-- SV: 채널마다 자기 위치 구간의 `p_h`를 vecA stripe에 쓴다(scatter). 채널 부분합 4개를 host가 더한다.
-
-vector-matrix는 Silent-PIM에서 GEMM batch 1(행렬 = B 그대로)과 같은 모양이다. 지금 matrix-vector over
-`Vᵀ`도 장치에는 `V`(행 = 위치)로 저장하므로 물리 배치는 같고, stage의 전치 표시만 없어진다.
+- V(SV): kernel `(M, h × head_dim, C)`. 행 = token, 열 = head × 원소. Group n은 layer의 V 폭이다.
+- Kᵀ(QK): kernel `(M, h × C, head_dim)`. 행 = 원소, 열은 Group마다 head `h`개가 token `512 ÷ h`개씩 나란하다.
+  Group n은 512, Tile n은 `h × C ÷ 512`다.
+- layer 공유: layer 하나가 B 행의 Group n열을 쓴다. `4096 ÷ Group n`개 layer가 한 메모리 영역의 행을 나눠 쓰고,
+  layer i는 그 행의 열 `(i mod 공유 수) × Group n`부터 읽는다. 모든 FPGA의 배치가 같다.
+- 전송: 새 token을 FPGA별 host 버퍼에 쓴 뒤 그 token이 든 B 행을 8 KB 단위로 보낸다. 같은 영역을 쓰는 layer들의
+  행은 offset이 같으므로 한 번만 보낸다. V는 token마다 1행, Kᵀ는 token이 든 Group마다 head_dim행이다.
+- batch: Group n으로 정해진다. Kᵀ는 언제나 8이다(`AiMXModel.kernel_target`).
+- 출력 C: Group을 한 행에 옆으로 이어 저장한다. 행 stride는 8 KB 그대로다.
 
 **근거**
-- 채널마다 다른 vecA는 host가 Arel(vecA를 채널별 stripe로 담는 host 쪽 배치)에 직접 쓰면 가능하다.
-  출력과 B 열의 채널은 stripe `(lane ÷ 16) mod 16`이다([AiMX 채널 unit](AiMX_ChannelUnits.md) §1).
-- GEMV는 lane이 출력 방향이 되도록 행렬을 전치해 저장한다([Silent-PIM 설계](Silent-PIM_Design.md) §5.5).
-- 채널 unit lowering은 보류 상태다. 지금 동작하는 경로는 unit = FPGA, 규칙 ④/⑤(0으로 채워 KV head를
-  묶음)다([TorchIntegration](TorchIntegration.md) §2.7).
+- FPGA 1 시험 `~/kangmlee/Experiment/KVLayout/kv_layout.c`(batch 8): 1 KB 배수 시작 열을 정확히 읽고, A = 0인 MAC이
+  읽는 B 값은 결과를 바꾸지 않으며, C를 옆으로 이어 저장해도 bit가 같다.
+- 시작 주소는 1 KB 배수만 확인했다. 그래서 V 폭이 512열보다 좁은 경우(Llama-3 FPGA 4장, 8장)는 layer별 영역을
+  쓰고 남는 열은 padding이다.
+- MAC 길이는 256행 배수여야 해서 Kᵀ(head_dim 128)는 Group마다 A = 0인 MAC이 절반이다
+  ([Silent-PIM 설계](Silent-PIM_Design.md) §5.4). Kᵀ의 출력 행마다 자기 head 열만 쓰므로 유효 lane은 V와 같은 방식으로 줄어든다.
+- FPGA 1 실측(Llama-2, 32 layer, C = 1152): 이전 코드와 token이 같고 logits 오차도 소수 넷째 자리까지 같다. QK는
+  호출당 2.35 ms에서 6.19 ms로 늘었다. FPGA 8장은 계산값이고 측정하지 않았다.
+- 채널 unit lowering은 보류 상태다([AiMX 채널 unit](AiMX_ChannelUnits.md)).
 
-**예시** — FPGA 0, head 0 = 채널 0 ~ 3, capacity 1152 (채널당 위치 288개)
+**예시** — FPGA 8장, Llama-2, capacity 1152 (FPGA당 KV head 4개, layer 8개가 한 영역)
 
 ```text
-메모리 한 행 (8 KB) = 512 B 구간 16개, 구간마다 stripe 16개 (32 B, 채널 0 ~ 15)
-채널 g의 lane 256개 = 모든 구간의 stripe g
+Kᵀ 영역 (FPGA 한 장, 영역 4개 × 1152행 × 8 KB = 36 MiB)     열 512개씩 layer 8개
+          layer 0                         layer 1
+행 0~127   │ h0 128열 │ h1 │ h2 │ h3 │      │ h0 │ h1 │ h2 │ h3 │ ...   token 0~127
+행 128~255 │ h0 128열 │ h1 │ h2 │ h3 │      │ h0 │ h1 │ h2 │ h3 │ ...   token 128~255
 
-K (layer 0, head 0, 채널 0)                 V (layer 0, head 0, 채널 0)
-행 = feature 0 ~ 127, lane = 위치 0 ~ 287    행 = 위치 0 ~ 287, lane = feature 0 ~ 127
+V 영역 (영역 4개 × 1280행 × 8 KB = 40 MiB, Group 256행 × 5)
+           layer 0             layer 1
+token 0    │ h0 ~ h3 512열 │   │ h0 ~ h3 512열 │ ...
+token 1    │ h0 ~ h3 512열 │   │ h0 ~ h3 512열 │ ...
 
-flush (16 step마다, 위치 p0 ~ p0+15, 채널 c = p0 ÷ 288)
-  K: 128행 × stripe 1개 (32 B) = 4 KB, 전치 staging
-  V:  16행 × stripe 8개 (32 B) = 4 KB, host V 줄 그대로
-  FPGA 하나: head 4개 × layer 32 × 8 KB = 1 MiB, FPGA 8장이 동시에
-QK: Arel stripe 0 ~ 3 ← q_0 → 채널 c가 score[자기 위치 288개] → host가 이어 붙임
-SV: Arel stripe c ← p_0[288c, 288c + 288) → 채널 c가 부분합[128] → host가 4개를 더함
+flush (128 step마다): Kᵀ 영역 4개 × 128행, V 영역 4개 × 128행 = 8 MiB, FPGA 8장이 동시에
+QK: A = 쿼리 head 4행 × 128 → 출력 Group 9개 (8행 × 512열), 행 r은 자기 head의 token 열만 쓴다
+SV: A = 쿼리 head 4행 × C   → 출력 8행 × 512열, 행 r은 자기 head의 원소 열만 쓴다
 ```
+
+| FPGA 수 | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Llama-2 V 폭 / 영역 공유 layer / flush 위치 수 | 4096 / 1 / 16 | 2048 / 2 / 32 | 1024 / 4 / 64 | 512 / 8 / 128 |
+| Llama-3 V 폭 / 영역 공유 layer / flush 위치 수 | 1024 / 4 / 64 | 512 / 8 / 128 | 256 / 1 / 256 | 128 / 1 / 512 |
+| Kᵀ 영역 공유 layer (모든 경우) | 8 | 8 | 8 | 8 |
 
 ## 9. 두 target 비교
 
@@ -279,16 +298,17 @@ SV: Arel stripe c ← p_0[288c, 288c + 288) → 채널 c가 부분합[128] → h
 
 | 항목 | UPMEM | Silent-PIM |
 |---|---|---|
-| 계산 unit / head group | DPU / 64개 | 채널 / 4개 (FPGA 1장 안) |
-| 위치 배정 | DPU 사이 폭 1 순환 | 채널 사이 연속 구간 |
-| QK 입력 `q_h` | DPU 64개에 broadcast | 채널 4개의 vecA stripe에 같은 값 |
-| SV 입력 `p_h` | DPU마다 자기 위치 몫 | 채널마다 자기 위치 몫 |
-| K 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = feature, lane = 위치 / 전치 staging |
-| V 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = 위치, lane = feature / host cache 줄 |
-| flush 위치 수 / 한 번의 양 | 64 / 16 MiB (INT8) | 16 / 8 MiB (BF16) |
-| host reduction | QK 없음, SV 64개 합 | QK 없음, SV 4개 합 |
-| host 순서 맞춤 | score, `p`를 순환 순서로 | 구간을 이어 붙임 |
-| GQA | instance = query head, KV 사본이 group 수만큼 | instance = KV head, query 행을 batch로 쌓음 |
+| 계산 unit / head group | DPU / 64개 | FPGA / 1장 (KV head 여러 개를 함께) |
+| 위치 배정 | DPU 사이 폭 1 순환 | FPGA 한 장에 head 전체 |
+| QK 입력 `q_h` | DPU 64개에 broadcast | A의 행으로 쌓음 |
+| SV 입력 `p_h` | DPU마다 자기 위치 몫 | A의 행으로 쌓음 |
+| K 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = feature, 열 = Group × head × token / FPGA별 host 버퍼 |
+| V 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = 위치, 열 = head × feature / FPGA별 host 버퍼 |
+| 영역 공유 | 없음 (layer마다) | layer 여러 개가 B 행을 나눠 씀 |
+| flush 위치 수 / 한 번의 양 | 64 / 16 MiB (INT8) | 128 / FPGA당 8 MiB (BF16, FPGA 8장, Llama-2) |
+| host reduction | QK 없음, SV 64개 합 | 없음 |
+| host 순서 맞춤 | score, `p`를 순환 순서로 | 출력 행마다 자기 head 열 선택 |
+| GQA | instance = query head, KV 사본이 group 수만큼 | query 행을 더 쌓음 (같은 KV head를 읽는 행) |
 
 ## 10. 구현 단계와 확인할 것
 
@@ -306,10 +326,14 @@ SV: Arel stripe c ← p_0[288c, 288c + 288) → 채널 c가 부분합[128] → h
 | 1 | vector-matrix: template, Common IR 형성, UPMEM·AiMX lowering (problem·config 의미는 matvec과 같아 autotuner는 그대로) | 공통 | 완료 (UPMEM 2048 DPU token 일치 확인) |
 | 2 | UPMEM cache: 회전 제거, 폭 1 순환 배정, unit 우선 행 순서, 행 단위 memory table, flush | UPMEM | 완료 (llama2 2048 DPU 17·70 step token 일치, 첫 step 전송 183.5 ms, flush 한 번 43.1 ms) |
 | 3 | flush 위치 수와 capacity 단위를 target hook으로(`kv_flush_positions`, `kv_capacity_unit`), 예제의 tail·capacity·prompt 나머지 | 공통 | 완료 (UPMEM 예제, tail 64, capacity 2048) |
-| 4 | Silent-PIM 채널 unit: micro-benchmark 확인 후 lowering, stub, 배정 | Silent-PIM | 대기 |
+| 4 | Device `write_kv`를 없애고 전송을 Session으로 통일(`prepare_kv`, `kv_row` 항목) | 공통 | AiMX 완료, UPMEM 실행 확인 전 |
+| 5 | Silent-PIM 행 채우기: layer 공유, Kᵀ 실제 tensor, batch 규칙, B 행 Group k 크기, C를 한 행에 이어 저장 | Silent-PIM | 완료 (FPGA 1, Llama-2 32 layer token 일치) |
+| 6 | Silent-PIM 채널 unit | Silent-PIM | 보류 |
 
 | 확인할 것 | 대상 |
 |---|---|
 | flush 한 번(scatter-gather 호출 64번, 16 MiB) 43.1 ms의 나머지 구성 | UPMEM |
-| stripe(32 B, 행 pitch 8 KB) 쓰기를 pitch 전송 하나로 할 수 있는가 | Silent-PIM |
-| 채널 unit QK batch 4 묶음의 실행 시간 | Silent-PIM |
+| `write_kv` 공통화 뒤 decode token 일치 (`scripts/experiments/run_upmem_decode.sh`) | UPMEM |
+| FPGA 8장 step mean 실측. 계산값은 약 170~173 ms, 이전 코드 실측은 175.2 ms | Silent-PIM |
+| 쓰지 않은 B 행이 NaN, Inf bit일 때 A = 0 MAC의 출력. 유한한 값만 시험했다 | Silent-PIM |
+| V 폭이 512열보다 좁은 경우의 공유. 시작 주소 256 B, 512 B 시험이 먼저 필요하다 | Silent-PIM |

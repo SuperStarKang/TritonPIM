@@ -26,7 +26,7 @@ Device는 target마다 다른 일(생성 코드 연결·호출, host 배치)만 
 
 ```text
 PIMSession (모델 전체)
-   ├ device: Device                 target: 생성 코드 연결·호출, host 배치 (pack, write_kv)
+   ├ device: Device                 target: 생성 코드 연결·호출, host 배치 (pack, prepare_kv)
    │    └ library                   Device ABI: pim_device_open/close/region/image/push
    ├ memory: MemoryTable            offset 배치 (phase·slot·group·scratch·KV) + host 열
    ├ chunks, regions                table을 자른 region과 unit별 장치 주소 기준
@@ -34,7 +34,7 @@ PIMSession (모델 전체)
    │    └ PIMKernel                 GEMM 하나 × instance, config, 생성 코드
    ├ loader: GroupLoader            group 진입 → pack → push (background pack)
    ├ loaded_phase                   state가 올라간 phase
-   └ kv_pending                     write_kv 대기열 → 실행 전 device.write_kv → _push
+   └ kv_pending                     write_kv 대기열 → 실행 전 device.prepare_kv → _push
 ```
 
 ## 준비 과정
@@ -293,15 +293,16 @@ _push([(항목, start, bytes), …]) → pim_device_push(rows) → unit u: hosts
 
 **내용**
 cache를 읽는 kernel operand는 장치 cache 영역을 그대로 읽는다. 배치 규칙은 [KV cache 공통 규칙](KVCache_Common.md)이고,
-target이 정하는 값은 `device.kv_rows(plans)`(줄 bytes, AiMX는 None)와 `device.kv_flush_positions`(flush 위치 수,
-AiMX는 None)다. `write_kv(layer, kind, cache, start, stop)`는 host cache `[kv_heads, positions, head_dim]`의 위치
-범위를 검사해 대기열에 넣는다. cache를 읽는 kernel이 다음에 실행되기 직전에 Session이 대기 위치를
-`device.write_kv`로 넘기고, 돌려받은 (항목, byte 구간)을 항목마다 합쳐 `_push`로 보낸다.
+target이 정하는 값은 `device.kv_rows(plans)`(K, V별 줄 bytes), `device.kv_placements(plans)`(layer가 메모리 영역을 공유할 때
+layer별 영역과 시작 byte, 아니면 None), `device.kv_flush_positions`(flush 위치 수의 배수만 받을 때 그 값, 아니면 None)다.
+`write_kv(layer, kind, cache, start, stop)`는 host cache `[kv_heads, positions, head_dim]`의 위치 범위를 검사해 대기열에
+넣는다. cache를 읽는 kernel이 다음에 실행되기 직전에 Session이 대기 범위를 `device.prepare_kv`로 넘긴다. target은 host 열을
+준비하고 줄 번호를 돌려주며, Session이 `("kv_row", layer, kind, 줄)` 항목을 offset으로 중복 없이 골라 `_push`로 보낸다.
 
 **근거**
-- `PIMSession.write_kv`: `kernel.kv[1] == kind`인 kernel이 없으면 `ValueError`. window 폭, cache 위치 수,
+- `PIMSession.write_kv`: `kernel.kv[1] == kind`인 kernel이 없으면 `ValueError`. window와 cache 모양이 B와 맞는지,
   위치 범위를 검사한다. `device.kv_flush_positions`가 있으면 `start`, `stop`이 그 배수가 아닐 때 `ValueError`다.
-  나머지 위치는 host에 남고 호출자가 계산한다(`TAIL`).
+  나머지 위치는 host에 남고 호출자가 계산한다(tail).
 - UPMEM (`plan_memory(kv_row_bytes=…)`, `UPMEMDevice.kv_rows`):
   - head 하나에 DPU `num_units // instances`개(= flush 위치 수)이고, 위치 p는 DPU `p mod 그 수`의 줄 `p ÷ 그 수`다
     (폭 1). QK(matvec over K)와 SV(vecmat over V) 모두 tile이 `[위치, head_dim]` host 순서다.
@@ -311,10 +312,11 @@ AiMX는 None)다. `write_kv(layer, kind, cache, start, stop)`는 host cache `[kv
   - memory table은 layer마다 cache 영역, 그 안을 줄로 나눈 `("kv_row", layer, kind, 줄)` 항목(모든 DPU에서 같은 offset)이다.
     host 열은 DPU마다 그 줄에 놓이는 host cache 줄을 가리킨다(`_kv_hosts`). 복사본이 없다.
   - host cache 주소가 바뀌면(요청마다 새 cache) host 열을 다시 채운다.
-- AiMX (layer 영역): `write_kv`가 stub pack 모드(`upload=2`)에 `pack_hosts`=FPGA별 region host shadow,
-  `kv_lo/kv_hi`를 준다. stub은 범위 밖 행을 건너뛰고 `kv_spans`에 구간을 모은다. 범위로 자를 수 없는 stage(공유,
-  group layout 없음, 전치)는 `aimx_require`로 거부한다.
-- Session은 항목마다 구간을 합쳐 offset 순서로 보낸다. 맞닿은 항목은 `pim_device_push`가 한 전송으로 묶는다
+- AiMX (`AiMXDevice.prepare_kv`, 줄 = B 행 8 KB): stub pack 모드(`upload=2`)에 `pack_hosts`=FPGA별 region host shadow,
+  `kv_lo/kv_hi`=원본 행, `kv_col_lo/kv_col_hi`=원본 열 Group 범위를 준다. stub은 범위 밖을 건너뛴다. 범위로 자를 수 없는
+  stage(공유, group layout 없음, 전치)는 `aimx_require`로 거부한다. layer들이 영역을 공유하면 줄의 offset이 같아 한 번만
+  보낸다([Silent-PIM 설계](Silent-PIM_Design.md) §8.4).
+- Session은 고른 항목을 offset 순서로 보낸다. 맞닿은 항목은 `pim_device_push`가 한 전송으로 묶는다
   (UPMEM prefill: 행렬 하나의 줄 0 ~ 15가 SG 1회).
 
 **예시**

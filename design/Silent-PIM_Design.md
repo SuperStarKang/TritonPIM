@@ -224,15 +224,16 @@ scf.for (Common scheduling rounds)                ← 그대로 유지
 
 ### 5.2 물리 layout 규칙
 
-tensor SSA 값마다 `Layout {usefulRows, usefulCols, rows, cols, transposed}`를 둔다.
-useful은 Common Group의 논리 크기, rows/cols는 물리 크기다. SSA로 연결된 값(loop carry,
+tensor SSA 값마다 `Layout {usefulRows, usefulCols, rows, cols, transposed, panelCols}`를 둔다.
+useful은 Common Group의 논리 크기, rows/cols는 물리 크기다. `panelCols`는 Group을 한 행에 옆으로 이어
+저장하는 C에서 panel 하나가 담는 논리 열 수이고(§5.3), 그 밖에는 0이다. SSA로 연결된 값(loop carry,
 같은 access, elementwise 피연산자, MAC accumulator와 결과)은 한 layout을 공유한다.
 
 | 연산 | operand | 물리 rows | 물리 cols | 비고 |
 | --- | --- | --- | --- | --- |
 | GEMM | A `[m,k]` | `roundup(Gm, b)` | `roundup(Gk, kAlign)` | `kAlign` 기본 `4096/b` |
-| GEMM | B `[k,n]` | `roundup(Gk, 256)` | `roundup(Gn, rowAlign)` | `rowAlign`: compiler 기본 4096 |
-| GEMM | C `[m,n]` | `roundup(Gm, b)` | `roundup(Gn, rowAlign)` | B와 같은 pitch |
+| GEMM | B `[k,n]` | `roundup(Gk, 256/b)` | `roundup(Gn, rowAlign)` | MAC step까지만 올린다. `rowAlign`: compiler 기본 4096 |
+| GEMM | C `[m,n]` | `roundup(Gm, b)` | `roundup(Gn, rowAlign)` | B와 같은 stride. Group은 한 행에 옆으로 이어 저장한다 (§5.3) |
 | GEMV | W `[m,k]` → B (전치) | `roundup(Gk, 256)` | `roundup(Gm, 4096)` | Wᵀ로 저장 |
 | GEMV | x `[k]` → A (전치) | 1 | `roundup(Gk, 4096)` | b=1의 A pitch 조건 |
 | GEMV | y `[m]` → C (전치) | 1 | `roundup(Gm, 4096)` | |
@@ -256,6 +257,19 @@ physical = (row_groups × rows) × (col_groups × cols)
 
 A: [A(m0,k0)][A(m0,k1)] ... [A(m1,k0)] ...   ← panel마다 rows × cols, 행 pitch = cols × 2
 panel byte offset = (row_group × col_groups + col_group) × rows × cols × 2
+```
+
+MAC 결과가 곧 최종 출력인 C(`canAssignMACCombine`)는 Gn이 `4096/b`의 배수이고 `rowAlign`을 나누면 Group을 한 행에
+옆으로 이어 저장한다(`matmul-useful-n-only`일 때). 행 stride는 그대로이고, panel 하나가 논리 열 `rowAlign`개를 담는다.
+그래서 `unstage`는 `useful_cols = rowAlign`인 group layout으로 그대로 읽는다.
+
+```text
+C (b = 8, Gn = 512, stride 8 KB, Tile n = 9)
+행 0~7  │ G0 │ G1 │ G2 │ G3 │ G4 │ G5 │ G6 │ G7 │
+행 8~15 │ G8 │ 쓰지 않음                        │
+
+panel_cols = rowAlign,  col_groups = ceil(allocation_cols / panel_cols)
+Group 시작 = (row_group × col_groups + n ÷ panel_cols) × rows × cols × 2 + (n mod panel_cols) × 2
 ```
 
 `accessView`는 access origin에서 placement start를 뺀 Group 좌표로 panel을 고른다.
@@ -282,10 +296,14 @@ device 좌표가 지워진다. 그래서 descriptor 주소가 round마다 같고
     for col in 0..columns step 4096/b:             ← output block 열
       for K-Group:                                 ← vACC에 누산, 중간 drain 없음
         accumulate: (A Arel 8192B, B 8192/b B) × ceil(Gk/(256/b))
-      [padding]  마지막 K-Group 뒤 0 MAC (MAC 길이가 256 배수가 아닐 때만)
+      [padding]  마지막 K-Group 뒤 A = 0 MAC (MAC 길이가 256 배수가 아닐 때만)
       drain: vACC → C (Group panel) 1회
 ```
 
+- padding MAC은 Arel의 0 행과 마지막 K-Group의 앞 행을 읽는다. B는 Group 뒤에 빈 행이 없어도 되고, A = 0이면 B 값은
+  출력을 바꾸지 않는다(§11.2).
+- Group을 옆으로 이어 저장하는 C(§5.3)는 drain이 C의 자기 열에 바로 쓴다. `copy`는 8 KiB 단위라 옆 Group을 덮어쓰기
+  때문이다. 그 밖에는 scratch에 drain한 뒤 `pim.combine`이 C로 복사한다. C는 어느 쪽이든 호출마다 0으로 시작한다.
 - `columns`: `matmul-useful-n-only`이면 `roundup(Gn, 4096/b)`, 아니면 물리 cols 전체.
 - Arel 크기: `K-Group 수 × rows × roundup(Gk,256) × 2 × 16`. 같은 lowering 위치의 모든
   M/N Group이 재사용한다. K-Group 수가 이 용량을 넘으면 `aimx.require`가 멈춘다.
@@ -374,7 +392,7 @@ view 인자는 `(buffer, byte offset, byte pitch)`다.
 | | | ② Arel 쓰기 (`slot + row·k·32 + (col/256)·8192·b`) | `8192·b` | `bc\|tp` |
 | `matmul_accumulate` | `K / (256/b)` | ① Arel | 8192 | `a_mask\|matmul\|pim_mode` |
 | | | ② B (`k·pitch`) | `8192/b` | `b_mask\|matmul\|pim_mode\|stride` |
-| `matmul_padding` | 0 MAC 수 | accumulate와 같음 (0 영역) | | |
+| `matmul_padding` | 0 MAC 수 | accumulate와 같음 (Arel의 0 행, 마지막 K-Group의 앞 행) | | |
 | `matmul_drain` | 1 | vACC (pitch `8192/b`) → C (pitch) | `8192/b` | `c_mask\|matmul\|stride` |
 | `matmul`/`matvec` | relayout + output block × K + drain | K Group 누산이 아닌 MAC (`buildMatmul`) | | |
 
@@ -517,15 +535,18 @@ resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`se
 
 host cache는 layer마다 `[kv_heads, positions, head_dim]`이다. cache kernel의 B는 token-row view
 `[positions, kv_heads × head_dim]`의 열 window(연속된 KV head를 열로 이어 붙인 것, `kernel.kv_windows`,
-`residency.token_rows`)이거나 그 전치(QK의 B = Kᵀ)다.
+`residency.token_rows`)이거나 그 전치(QK의 B = Kᵀ, `residency.token_columns`)다. target 공통 규칙과 그림은
+[KV cache 공통 규칙](KVCache_Common.md) §8이다.
 
 | 항목 | 내용 |
 | --- | --- |
 | 실행 | cache kernel은 `devices = 1`, batch round 1회여야 한다(`bind`). instance i가 FPGA `base + i`를 혼자 쓰므로 window 주소가 하나로 고정되고 chain도 바뀌지 않는다 |
-| 주소 | cache operand slot은 memory table의 `("kv", layer, KEY/VALUE)` 항목이다. capacity에서 아래로 layer마다 key, value 순서로 놓인다(`plan_memory`). 실행(upload 0) 호출에서 stage하지 않는다 |
+| V kernel | `(M, h × head_dim, C)`. B 행 = token, 열 = head × 원소 |
+| Kᵀ kernel | `(M, h × C, head_dim)`. B 행 = 원소. 열은 Group마다 head `h`개가 token `512 ÷ h`개씩 나란하다. capacity는 `512 ÷ h`의 배수여야 한다(`kv_group_tokens`) |
+| 주소 | layer 여러 개가 메모리 영역 하나를 나눠 쓴다(`kv_layers_per_area` = `4096 ÷ Group n`, batch 8이고 Group n이 512의 배수일 때). `device.kv_placements`가 layer마다 영역과 시작 byte를 정하고(`KVPlacement`), cache operand slot은 그 시작을 가리킨다. 실행(upload 0) 호출에서 stage하지 않는다 |
 | 배치 | B 행 r, 열 c는 panel `(r // ur, c // uc)`(row-major), panel 안 `(r % ur, c % uc)`. 이 배치는 stub의 group layout stage만 계산한다 |
-| 쓰기 | `write_kv`는 B operand이고 kernel layout이 비전치인 cache만 받는다. Session이 위치를 대기열에 넣고, 다음 cache kernel 실행 직전 `write_kv`가 stub pack(`upload=2`)을 `pack_hosts`=region host shadow, `kv_lo/kv_hi`=위치 범위로 부른다. stub은 범위 안의 B 행만 bf16으로 조립하고 FPGA마다 쓴 byte 구간을 `kv_spans`에 둔다. Session이 cache 항목의 host 열(bind 때 채운 FPGA별 shadow 자리)에서 그 구간을 `pim_device_push`로 보낸다. 범위로 자를 수 없는 stage(공유, group layout 없음, 전치)는 stub이 `aimx_require`로 거부한다 |
-| 비용 | V(B 행 = 위치)는 새 위치의 행 구간만 보낸다. Kᵀ(B 열 = 위치)는 새 위치가 모든 행에 걸쳐 있어 구간이 그 panel의 거의 전체가 된다 |
+| 쓰기 | B operand이고 kernel layout이 비전치인 cache만 받는다. Session이 token 범위를 대기열에 넣고, 다음 cache kernel 실행 직전 `device.prepare_kv`가 stub pack(`upload=2`)을 `pack_hosts`=region host shadow, `kv_lo/kv_hi`=원본 행, `kv_col_lo/kv_col_hi`=원본 열 Group 범위로 부른다. stub은 범위 안만 bf16으로 조립하고 나머지 자리는 그대로 둔다. `prepare_kv`가 돌려준 B 행 번호로 Session이 `("kv_row", layer, kind, 행)` 항목(모든 FPGA에서 같은 offset)을 골라 `pim_device_push`로 보낸다. 범위로 자를 수 없는 stage(공유, group layout 없음, 전치)는 stub이 `aimx_require`로 거부한다 |
+| 비용 | V는 새 token의 행만 보낸다. Kᵀ는 새 token이 든 Group을 통째로 다시 쓴다(head_dim행 × 8 KB). 같은 영역의 layer들은 행 offset이 같아 한 번만 보낸다. `prepare_kv`는 호출마다 window 전체를 host에서 조립한다 |
 
 cache 항목의 offset은 layer마다 다르므로 cache kernel의 chain도 layer마다 다르다. 그래서 cache kernel은
 slot을 공유하지 않고 layer마다 context를 만들며, 그 state는 slot 밖의 layer 전용 영역(`kv_kernel_state_bytes`)에 둔다.
@@ -546,23 +567,29 @@ slot을 공유하지 않고 layer마다 context를 만들며, 그 state는 slot 
   하한을 계산한다(GEMV는 §5.2의 전치 크기). `allocation_reason`은 단일 할당 ≤ 1023 × 2 MiB,
   bank 사용량 ≤ `bank_capacity_limit_bytes`를 검사한다. 최종 판정은 lowering의 용량 검사다.
 - `mapping_reason`을 두지 않으므로 `p_k > 1`도 후보다(§5.8).
-- cache kernel: `resident_operand_reason`은 상주 B가 `roundup(K,256) × roundup(N,4096)`보다 크게
-  저장되는 config를 거부하고, `resident_operand_config`는 그 조건을 만족하는 config 하나
-  (Group m = batch, n = min(4096, N), k = min(256, K), Tile이 문제 전체)를 탐색 초기값으로 낸다.
+- cache kernel: `resident_operand_reason`은 Group n이 target 규칙(`_kv_group_n`: Kᵀ 512, V는 N과 4096 중 작은 값)과
+  다르거나, K를 256행 Group으로 나누지 않거나, 열이 그 규칙보다 크게 저장되는 config를 거부한다.
+  `resident_operand_config`는 그 조건을 만족하는 config 하나(Group m = batch, n = `_kv_group_n`, k = min(256, K),
+  Tile이 문제 전체)를 탐색 초기값으로 낸다. `kv_flush_positions`, `kv_capacity_unit`, `kv_group_tokens`는
+  `512 ÷ FPGA당 KV head 수`다.
 
-**GEMM batch는 GEMM마다 정한다.** `AiMXModel.kernel_target(problem)`이 GEMM의 batch를
-`min(spec batch, M 이상인 가장 작은 2의 거듭제곱)`으로 바꾼 spec을 돌려주고,
-`block(problem)`이 Block m을 `min(8, batch)`로 둔다. 한 B 행을 batch 행이 함께 읽으므로
-M ≥ 8이면 8(B 재읽기 최소), M < 8이면 M에 맞춘 값이 output block 행 padding을 없앤다.
+**GEMM batch는 GEMM마다 정한다.** `AiMXModel.kernel_target(problem, kv_transposed)`이 GEMM의 batch를
+`min(spec batch, max(행 요구, 열 요구))`로 바꾼 spec을 돌려주고, `block(problem)`이 Block m을 `min(8, batch)`로 둔다.
+
+- 행 요구: M 이상인 가장 작은 2의 거듭제곱. 한 B 행을 batch 행이 함께 읽으므로 M ≥ batch이면 batch가 클수록 B 재읽기가 준다.
+- 열 요구: block 폭(`4096/b`)이 N을 나누는 가장 작은 batch. 그러면 block이 N 뒤의 0 열을 읽지 않는다. 나누는 폭이 없으면 1이다.
+  Kᵀ는 N이 token 수만큼 길어지므로 N 대신 Group n 512로 판단한다.
+
 torch 경로의 탐색(`tune_kernel_class`), 기록 조회(`select_layer_config`), compile
-(`resolve_execution`), packing 비용(`fx_packing._cost`)이 모두 이 spec을 쓰므로 기록 key가
+(`resolve_execution`, `PIMTorchConfig.kv_transposed`), packing 비용(`fx_packing._cost`)이 모두 이 spec을 쓰므로 기록 key가
 일치한다. spec의 `batch`는 상한이다. GEMV는 batch 1 고정이라 spec을 바꾸지 않는다.
 
-| GEMM M | batch | Block m | output block |
-| --- | --- | --- | --- |
-| 2 | 2 | 2 | 2 × 2048 |
-| 3, 4 | 4 | 4 | 4 × 1024 |
-| 5 이상 | 8 | 8 | 8 × 512 |
+| GEMM (M, N, K) | 행 요구 | 열 요구 | batch | output block |
+| --- | --- | --- | --- | --- |
+| V `(4, 512, C)` | 4 | 8 | 8 | 8 × 512 |
+| Kᵀ `(4, 4608, 128)` | 4 | 8 (Group n 512) | 8 | 8 × 512 |
+| V `(4, 128, C)` | 4 | 1 | 4 | 4 × 1024 |
+| V `(32, 4096, C)` | 32 | 1 | 8 | 8 × 512 |
 
 torch 경로에서 M = 1 또는 N = 1인 GEMM은 matvec 문제로 바뀐다(`execution.gemm_problem`).
 최종 config는 실측 `total_ms` 최소값이다.
@@ -616,8 +643,8 @@ kernel[grid](..., pim_target="aimx",
 
 | 조건 | 이유 |
 | --- | --- |
-| GEMM `Gn`을 4096의 배수로 | B/C panel 행이 4096 원소다. `Gn = 512`면 B/C가 8배 |
-| GEMM/GEMV `Gk`를 256의 배수로 | B 행이 256 단위로 채워진다 |
+| GEMM `Gn`을 4096의 배수로 | B 행이 4096 원소다. `Gn = 512`면 Group의 B가 8배다. key/value cache는 layer들이 B 행을 나눠 써서 이 padding이 없다 (§8.4) |
+| GEMV `Gk`를 256의 배수로 | B 행이 256 단위로 채워진다. GEMM은 `256/b` 단위다 |
 | GEMV `Gm`을 4096으로 | output block이 M 4096이다. `Gm = 32`면 lane 32/4096만 쓴다 |
 | N(GEMM) 또는 M(GEMV)이 4096 미만인 행렬 | 4096까지 padding은 피할 수 없다 |
 
@@ -639,7 +666,10 @@ autotuner의 Group 상한(§9)이 이 크기를 1순위로 고른다.
 
 | 대상 | 결과 | 반영 |
 | --- | --- | --- |
-| GEMM B/C Group panel 행 pitch 512 (b=8) | 실행마다 결과가 다름 | `aimx_matmul_row_alignment = 4096` |
+| GEMM B/C Group panel 행 pitch 512 (b=8) | 실행마다 결과가 다름. B와 C 중 어느 쪽 때문인지는 분리하지 않았다 | `aimx_matmul_row_alignment = 4096` |
+| C stride 8 KiB, Group 8개를 같은 8행에 옆으로 이어 저장 (b=8) | 넓게 저장한 C와 bit가 같다 (`~/kangmlee/Experiment/KVLayout` `tight_c`) | Group을 옆으로 이어 저장 (§5.3) |
+| B 시작 주소 1 KiB 배수 (b=8) | 그 열을 정확히 읽는다 (같은 시험 `start_address`, `layout`) | layer들이 B 행을 나눠 씀 (§8.4) |
+| A = 0인 MAC이 읽는 B의 유한한 값 (b=8) | 출력 bit가 변하지 않는다 (같은 시험 `zero_a`) | padding MAC, 쓰지 않은 B 행 (§5.4) |
 | GEMM A 행 pitch `4096/b` (b=8: 512) | 4096과 같은 결과 | `aimx_matmul_k_alignment = 0` (= `4096/b`). 검증 스크립트 `torch_backend/examples/aimx/verify_k_alignment.py` |
 | 모델 경로 data buffer 정렬 8 KiB (b=8) | 결과가 틀림 | `OPERAND_ALIGNMENT = 256 KiB` (PMM 정렬과 같다) |
 
@@ -674,6 +704,8 @@ compiler는 FP32 누산이나 CPU와의 bit 일치를 약속하지 않는다.
 | 항목 | 상태 |
 | --- | --- |
 | GEMM batch 혼합 (예: M=12 → 8 + 4) | 미구현. 한 MAC에 batch 하나, M은 `roundup(Gm, b)`로 padding |
+| V 폭이 512열보다 좁을 때의 layer 공유 (Llama-3 FPGA 4장, 8장) | 미구현. layer별 영역을 쓰고 남는 열은 padding이다. B 시작 주소 256 B, 512 B는 하드웨어 미확인 |
+| 쓰지 않은 B 행을 A = 0 MAC이 읽을 때 NaN, Inf | 미확인. 유한한 값만 시험했다 (§11.2) |
 | B/C 행 pitch < 4096 | 하드웨어 미확인. `matmul-row-alignment=0`(= `4096/b`)은 비교용으로만 남아 있다 |
 | Group마다 다른 mask, mask가 걸린 read/write alias | 미구현 (lowering 오류) |
 | GEMV 커널의 rank-1 masked x/y | 예제 커널은 full-block만 허용한다 (`examples/silent_pim/gemv.py`) |

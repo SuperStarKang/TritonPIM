@@ -182,7 +182,7 @@ p* = argmin (bytes(p), −p)     단, compute(p) ≤ compute(1)
 | AiMX | m은 batch, n은 4096/batch, k는 MAC 단위로 올린 값 | 0 블록이 padding 자리를 채우면 p > 1 |
 | UPMEM | `prod(execution_extent)` (기본 구현) | 0도 계산으로 셈 → 대개 p = 1 |
 
-### 2.7 key/value cache를 읽는 GEMM: ④ k-window, ⑤ n-window
+### 2.7 key/value cache를 읽는 GEMM: ④ 전치 window, ⑤ window
 
 **내용**
 host key/value cache는 layer마다 `[kv_heads, positions, head_dim]`이다. B가 KV head 하나 `cache[h]`
@@ -203,13 +203,16 @@ round에 돌아야 하므로, 한 묶음의 GEMM 수가 unit 수보다 많을 �
 
 | 규칙 | window가 놓인 B 축 | 묶은 GEMM | 버리는 것 | 나오는 곳 |
 |---|---|---|---|---|
-| ④ k-window | k (B = windowᵀ) | `[A₁ 0; 0 A₂] @ [W₁ \| W₂]ᵀ` | A의 0 | QK (`q_h @ K_jᵀ`) |
-| ⑤ n-window | n (B = window) | `[A₁; A₂] @ [W₁ \| W₂]` → 행마다 자기 열 | 교차 항 | PV (`p_h @ V_j`) |
+| ④ 전치 window | n (B = `[W₁ᵀ \| W₂ᵀ]`, 열은 Group마다 head가 token 묶음씩, `residency.token_columns`) | `[A₁; A₂] @ [W₁ᵀ \| W₂ᵀ]` → 행마다 자기 열 | 교차 항 | QK (`q_h @ K_jᵀ`) |
+| ⑤ window | n (B = `[W₁ \| W₂]`) | `[A₁; A₂] @ [W₁ \| W₂]` → 행마다 자기 열 | 교차 항 | PV (`p_h @ V_j`) |
+
+두 규칙은 B의 전치 여부만 다르다. 묶은 kernel의 n은 모두 `head 수 × 멤버의 n`이다. Group 하나가 담는 token 수는 target이
+정한다(`TargetModel.kv_group_tokens`, 기본은 cache 전체가 Group 하나).
 
 | target (head 32, m = 1) | unit | 묶음 | 결과 |
 |---|---|---|---|
 | UPMEM | DPU 2048 | 32 ≤ 2048 → 묶지 않음 | head마다 GEMV, 0 없음 |
-| AiMX | FPGA 2 | 32 → FPGA당 16 head | QK `(16, C, 16·head_dim)`, PV `(16, 16·head_dim, C)` × 2 |
+| AiMX | FPGA 2 | 32 → FPGA당 16 head | QK `(16, 16·C, head_dim)`, PV `(16, 16·head_dim, C)` × 2 |
 
 두 target의 decode layer는 같은 graph다: query head h마다 `q_h @ K[h // g]ᵀ`, `p_h @ V[h // g]`,
 cache는 오른쪽 operand(`examples/aimx/llama_decode.py`, `examples/upmem/e2e/llama_workloads.py`).
@@ -254,11 +257,13 @@ offset 0                                                   kv_base              
 | input / output | `(phase, layer, kernel, operand)` | phase의 scratch. 크기는 kernel 최댓값 |
 | KEY / VALUE operand | `(phase, layer, kernel, operand)` | 그 layer cache 항목의 offset을 그대로 씀 |
 | cache | `("kv", layer, KEY/VALUE)` | phase 없음. layer마다 key, value 순서로 용량에서 아래로 |
-| cache 줄 (UPMEM) | `("kv_row", layer, KEY/VALUE, 줄)` | cache 영역을 위치 줄로 나눈 항목. 모든 unit에서 같은 offset이고, unit마다 어느 위치의 줄인지는 host 열 |
+| cache 줄 | `("kv_row", layer, KEY/VALUE, 줄)` | cache 영역을 줄로 나눈 항목. 모든 unit에서 같은 offset이고, 내용이 어디 있는지는 host 열 (UPMEM: host cache 줄, AiMX: B 행 8 KB의 region host shadow) |
 
 - cache 영역 크기는 그 영역을 읽는 kernel operand가 보고한 unit당 bytes이며, 같은 영역을 읽는 kernel은 bytes가 같아야 한다(다르면 예외).
 - target이 줄 bytes를 주면(`device.kv_rows` → `plan_memory(kv_row_bytes=…)`) cache 영역마다 줄 항목을 더 둔다.
   영역 bytes가 줄 bytes의 배수가 아니면 예외다.
+- target이 `device.kv_placements`로 `KVPlacement`를 주면 같은 `area`의 layer들이 메모리 영역 하나를 나눠 쓰고, kernel operand는
+  영역 시작에서 `shift_bytes` 뒤를 읽는다. 지금은 AiMX만 쓴다.
 - cache를 처음 읽는 phase 전의 phase는 cache 범위까지 unit 전체를 쓰고, 그 phase부터는 `kv_base` 아래에서 끝난다.
 - `bytes_per_unit`은 한 시점에 unit이 담는 최대 bytes(cache 전 phase 영역, 또는 cache + 그 뒤 phase 영역)이다.
 
@@ -345,24 +350,26 @@ AiMX에서 cache kernel의 KEY/VALUE operand offset은 layer마다 다르므로 
 **내용**
 host cache가 원본이다. 배치 규칙은 [KV cache 공통 규칙](KVCache_Common.md)이다.
 `PIMSession.write_kv(layer, kind, cache, start, stop)`는 위치 범위를 검사해 Session 대기열에 넣는다. cache kernel이
-다음에 실행되기 직전(`run_kernel`)에 Session이 모든 layer의 대기 위치를 `device.write_kv`로 넘기고, 돌려받은 항목별
-byte 구간을 그 항목의 host 열에서 읽어 보낸다(`_push` → `pim_device_push`).
+다음에 실행되기 직전(`run_kernel`)에 Session이 모든 layer의 대기 위치를 `device.prepare_kv`로 넘기고, 돌려받은 줄 번호의
+`kv_row` 항목을 offset으로 중복 없이 골라 그 항목의 host 열에서 읽어 보낸다(`_push` → `pim_device_push`). 전송은 두 target이
+같은 코드다.
 
 **근거**
-- `PIMSession.write_kv`/`run_kernel`, `AiMXDevice`·`UPMEMDevice`의 `write_kv`.
-- AiMX: stub `upload=2`에 `kv_lo/kv_hi`(위치 범위), `pack_hosts`(region host shadow), `kv_spans`(쓴 구간).
+- `PIMSession.write_kv`/`run_kernel`, `AiMXDevice`·`UPMEMDevice`의 `prepare_kv`.
+- AiMX: stub `upload=2`에 `kv_lo/kv_hi`(원본 행), `kv_col_lo/kv_col_hi`(원본 열 Group), `pack_hosts`(region host shadow).
+  V는 token이 B 행이고, Kᵀ는 token이 든 Group 전체를 쓴다([Silent-PIM 설계](Silent-PIM_Design.md) §8.4).
 - UPMEM: 위치 p는 head group의 DPU `p mod (unit 수 / instances)`, 그 DPU의 줄 `p ÷ (unit 수 / instances)`다.
   K, V 모두 tile이 `[위치, head_dim]` host 순서라 host 열이 host cache 줄을 직접 가리킨다(`UPMEMDevice._kv_hosts`).
-  `write_kv`는 flush 위치 수(`device.kv_flush_positions`)의 배수 범위만 받고 줄 항목들을 돌려준다.
+  `write_kv`는 flush 위치 수(`device.kv_flush_positions`)의 배수 범위만 받는다.
 - 측정(`measure_kernel`)은 cache를 쓰지 않는다. E는 cache 값과 무관하다.
 
 **예시**
 
 ```text
-공통 host KV  K[h, t, f], V[h, t, f] ── write_kv(t0, t1) ──┬── AiMX : stub pack(upload=2, kv_lo/kv_hi), B 패널 배치, BF16
+공통 host KV  K[h, t, f], V[h, t, f] ── write_kv(t0, t1) ──┬── AiMX : stub pack(upload=2, 행과 열 범위), B 패널 배치, BF16
                                                            │         region host shadow에 씀
                                                            └── UPMEM: 쓰지 않음 (줄 항목의 host 열 = host cache 줄), INT8
-                       Session: 항목(AiMX cache 영역, UPMEM cache 줄)마다 구간 → host 열에서 읽어 pim_device_push
+                       Session: prepare_kv가 돌려준 줄의 kv_row 항목 → host 열에서 읽어 pim_device_push
 ```
 
 | target | cache operand 조건 |
@@ -372,9 +379,9 @@ byte 구간을 그 항목의 host 열에서 읽어 보낸다(`_push` → `pim_de
 
 UPMEM GEMV의 행렬은 QK에서 `K[h]`(matvec), SV에서 `V[h]`(vecmat)이고 둘 다 행 = 위치다.
 두 생성 예제는 장치에 위치 `[0, flushed)`를 두고, 그 뒤 위치(최대 tail − 1개)와 새 token은 decode layer가 host
-cache에서 읽어 CPU에서 attention에 합친다. tail이 다 차면 `write_kv`로 한 번에 보낸다. AiMX 예제는 `TAIL = 16`,
-UPMEM 예제는 target 규칙의 flush 위치 수다(`llama_generation.kv_plan`; 2048 DPU, head 32개면 64)
-(`examples/aimx/llama_decode.py`, `examples/upmem/e2e/llama_generation.py`).
+cache에서 읽어 CPU에서 attention에 합친다. tail이 다 차면 `write_kv`로 한 번에 보낸다. tail은 두 예제 모두 target 규칙의
+flush 위치 수다(AiMX `llama_decode.flush_tokens`: FPGA 8장, Llama-2면 128. UPMEM `llama_generation.kv_plan`: 2048 DPU, head
+32개면 64). capacity는 그 배수로 올린다(`examples/aimx/llama_decode.py`, `examples/upmem/e2e/llama_generation.py`).
 
 ### 3.5 성능 식
 
@@ -508,7 +515,7 @@ Device는 target 고유 동작만 구현한다([AddingTarget.md](AddingTarget.md
 | `__enter__` | runtime | 장치 확보, region, kernel bind, 첫 phase 진입 | `library`(Device ABI), `first_unit`, `bind`, `enter_phase` |
 | `prepare(phases)` | runtime | 열린 session에서 compile + bind (측정) | 위 둘 |
 | `run_model(phase, ...)` / `enter_layer(plan)` | runtime | phase 진입, group이 바뀔 때만 업로드, 실행 | `enter_phase`, `pack`/`drop`, `library`(push) |
-| `run_kernel(kernel, ...)` | runtime | cache 대기열 반영, kernel 호출, `kernel_times` | `write_kv`, `library`(push), `run` |
+| `run_kernel(kernel, ...)` | runtime | cache 대기열 반영, kernel 호출, `kernel_times` | `prepare_kv`, `library`(push), `run` |
 | `write_kv(layer, kind, cache, start, stop)` | runtime | 위치 검사, 대기열 | – |
 | `requirements(plans)`, `memory_table()` | 언제든 | operand별 bytes, table 행과 장치 주소 | `alignment` |
 | `release()` / `close()` | runtime | 모델 해제(장치 유지) / 해제 | `free`, `library`(region 해제, close) |
@@ -525,7 +532,7 @@ Device는 target 고유 동작만 구현한다([AddingTarget.md](AddingTarget.md
 | `torch_backend/model_compile.py` | `KernelMeasurer`, `select_configs`, `select_phase`, `compile_model` |
 | `torch_backend/execution.py` | `gemm_problem`, `select_layer_config` |
 | `torch_backend/lowering.py`, `template.py`, `backend.py` | `mm`/`_int_mm` → PIM GEMM/GEMV template, Inductor 설정 override |
-| `backend/residency.py` | `plan_memory`, `MemoryTable`, `token_rows` |
+| `backend/residency.py` | `plan_memory`, `MemoryTable`, `KVPlacement`, `token_rows`, `token_columns` |
 | `backend/runtime.py` | `PIMSession`, `Device` 계약, `CompileInvocation`, `GroupLoader`, `group_order` |
 | `backend/upmem_device.py`, `aimx_device.py` | target Device: 장치·region, 생성 코드 연결, bind, group pack/push, cache 쓰기, 통계 |
 

@@ -121,14 +121,17 @@ feature, model compile 경로는 이 메서드만 부른다. 검사 결과나 ta
 |---|---|---|
 | `launch_timing_name` | 필수 | 동기 device 실행 시간 이름 (UPMEM `kernel`, AiMX `invoke`) |
 | `gemm_profile_spec`, `gemv_profile_spec` | 필수 | profiling 시작 Block/Group과 dtype (`PIMGemmProfileSpec`, `PIMGemvProfileSpec`) |
-| `kernel_target(problem)` | spec 그대로 | GEMM 하나를 tuning·compile할 spec (AiMX: GEMM batch를 M에 맞춤) |
+| `kernel_target(problem, kv_transposed)` | spec 그대로 | GEMM 하나를 tuning·compile할 spec (AiMX: GEMM batch를 M과 Group n에 맞춤) |
 | `block(problem)` | `TRITON_BLOCK` | Triton Block (AiMX matmul: Block m ≤ batch) |
 | `problem_reason(problem)` | None | 지원 연산·dtype 제한 (AiMX: matmul/matvec, BF16/F16/F32) |
 | `group_reason(problem, extent)` | None | Block Group 하나의 계산 가능 여부 (UPMEM: tasklet 분할, AiMX: 연산 단위) |
 | `mapping_reason(problem, partitions)` | None | `[p_m,p_n,p_k]` lowering 불가 사유. model compile은 `(1,1,2)` 결과로 split-K seed 여부를 정한다 |
 | `allocation_reason(problem, config)` | None | unit 용량 외 할당 제한 (AiMX: 단일 할당 상한, bank footprint) |
-| `resident_operand_reason(problem, config)` | None | 상주 B(KV cache)가 extent보다 큰 padding으로 저장되는 사유 |
-| `resident_operand_config(problem)` | None | 상주 B에 추가 padding이 없는 1 device·1 round config |
+| `resident_operand_reason(problem, config, operand, transposed, instances)` | None | 상주 B(KV cache)를 config로 둘 수 없는 사유 |
+| `resident_operand_config(problem, operand, transposed, instances)` | None | target이 상주 B를 두는 config |
+| `kv_flush_positions(...)`, `kv_capacity_unit(...)` | 필수 (cache를 쓸 때) | 한 번에 보내는 token 수, capacity 단위 |
+| `kv_group_tokens(heads, positions)` | `positions` | 전치 cache operand의 Block Group 하나가 head마다 담는 token 수 |
+| `kv_layers_per_area(problem, transposed)` | 1 | 메모리 영역 하나를 나눠 쓰는 layer 수 |
 | `access_allocations`, `overhead_allocations` | 논리 footprint, `{}` | Execution Tile 하나의 access별·access 외 상주 byte |
 | `scheduled_compute(problem, config)` | Tile 원소 곱 | padding 포함 계산점 |
 | `minimum_compute(problem)` | 문제 원소 곱 | target 계산 폭이 만드는 최소 padding 포함 계산점 |
@@ -192,7 +195,8 @@ target의 native runtime은 Device ABI([pim_device.h](../pim_backend/backend/pim
 | `bind(plan, kernel)` | session 진입 | table 주소에 kernel handle/context 생성 |
 | `enter_phase(phase)` | phase 진입 (open 때는 첫 phase) | phase 실행 준비. state 1 operand가 있으면 host에 만들고 그 항목의 host 열을 채운다(AiMX chain). 전송은 Session이 한다. UPMEM은 phase program 적재 |
 | `pack(key, start, stop)`, `drop(packed)` | layer group 진입 | table 범위 안 group weight의 host 배치와 host 열 채우기, 해제 |
-| `write_kv(kernel, cache, start, stop)` | cache kernel 실행 직전 | 생성 코드로 대기 위치 범위를 cache의 host 사본에 쓰고 (cache 항목, first, last) 구간 반환 |
+| `kv_rows(plans)`, `kv_placements(plans)` | compile time | K, V별 cache 줄 bytes, layer가 메모리 영역을 공유할 때 layer별 `KVPlacement`(아니면 None) |
+| `prepare_kv(kernel, cache, start, stop)` | cache kernel 실행 직전 | 대기 token 범위의 host 열을 준비하고 그 token을 담은 줄 번호를 반환. 전송은 Session이 한다 |
 | `run(kernel, matrices, output)` | 실행 | kernel 호출 하나, 시간(ms) dict 반환. 실행에 필요한 host 자원은 이 안에서 잡고 놓는다 |
 | `free()` | release / close | bind한 kernel 해제, unit 유지 |
 | `stats(native)` | 언제든 | device 통계. `native=False`는 Python 계수만 |

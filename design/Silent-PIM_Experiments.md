@@ -59,6 +59,7 @@ AiMX SW 경로). `scripts/experiments/*.sh`는 이 파일을 직접 불러오며
 | `layer/benchmark_layer.py --residency upload\|resident` | layer 하나: 요청마다 weight upload vs 상주 |
 | `verify_llama_layer.py` | layer 하나: AiMX vs HF FP32 |
 | `verify_kv_attention.py` | decode attention: 장치 상주 KV를 읽는 QK/PV vs torch BF16 |
+| `verify_kv_layout.py` | layer 여러 개가 KV 메모리 영역을 공유할 때의 QK/PV vs torch BF16, 전송 bytes |
 | `e2e/verify_decode_model.py` | 모델 전체 decode, KV 상주 |
 | `verify_bf16_gemm.py`, `verify_k_alignment.py` | BF16 host GEMM, A의 K pitch 정렬 |
 | `benchmark_llama_ttft.py` | 32 layer, 1024 token TTFT와 첫 token |
@@ -123,13 +124,14 @@ prompt는 HF 모델이 CPU에서 prefill해 KV를 채운다 (측정 밖).
 
 ```text
 benchmark_decode.py --fpgas N --prompt-tokens S --new-tokens 128
- 1. HF 로드, prompt S token을 CPU prefill → KV cache (BF16, capacity S + 128)       [측정 밖]
+ 1. HF 로드, prompt S token을 CPU prefill → KV cache (BF16, capacity = S + 128을 tail의 배수로 올림)  [측정 밖]
  2. CPU 기준 생성 (같은 decode layer를 eager로)                                      [측정 밖]
  3. compile_model({"decode": …}, repeats={"decode": 127}, kv_inputs=…)              [측정 밖]
  4. session open, prompt KV를 장치에 write_kv
  5. free run 127 step   ← step_breakdown.csv의 대상
-      step = embed → 32 decode layer (GEMV, KV 상주 QK/PV는 PIM, 최근 16 위치는 CPU)
-             → 새 위치를 host cache에 기록 (16 step마다 장치로 전송) → norm/lm_head → argmax
+      step = embed → 32 decode layer (GEMV, KV 상주 QK/PV는 PIM, 최근 tail 미만 위치는 CPU)
+             → 새 위치를 host cache에 기록 (tail step마다 장치로 전송) → norm/lm_head → argmax
+             tail = 512 ÷ FPGA당 KV head 수 (llama_decode.flush_tokens, base와 P 구성은 16)
       step 0 = decode weight upload + prompt KV 전송 + layout 대조 → 평균에서 제외
  6. teacher-forced run 127 step (정확도 비교용, 측정 안 함)
  7. step_breakdown.csv, gemm.csv, attention.csv
