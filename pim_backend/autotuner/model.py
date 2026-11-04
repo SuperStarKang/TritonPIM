@@ -76,6 +76,9 @@ def aimx_runtime_allocations(problem, target, config):
     # while MAC/drain covers only useful N in 4096/batch microtiles.
     physical_n = _round_up(useful_n, 4096)
     computed_n = _round_up(useful_n, 4096 // batch)
+    # C는 Group이 행 폭을 나누면 Group을 한 행에 옆으로 이어 저장한다 (lowering의 panelCols).
+    output_n = (_round_up(config.tile_n * useful_n, physical_n)
+                if useful_n == computed_n and physical_n % useful_n == 0 else config.tile_n * physical_n)
     physical_k = _round_up(useful_k, 256)
     # B의 K는 MAC step(256/batch)까지만 올려 저장한다. 256까지 남은 MAC은 A=0이다.
     stored_k = _round_up(useful_k, 256 // batch)
@@ -97,7 +100,7 @@ def aimx_runtime_allocations(problem, target, config):
         "A": config.tile_m * config.tile_k * physical_m * padded_k * input_bytes,
         "Arel": config.tile_k * physical_m * physical_k * input_bytes * 16,
         "B": config.tile_k * config.tile_n * stored_k * physical_n * input_bytes,
-        "C": config.tile_m * config.tile_n * physical_m * physical_n * output_bytes,
+        "C": config.tile_m * physical_m * output_n * output_bytes,
         "descriptor chain": descriptor_groups * 512,
     }
 

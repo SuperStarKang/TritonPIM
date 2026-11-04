@@ -33,6 +33,10 @@ struct Layout {
   int64_t usefulRows, usefulCols, rows, cols;
   // 물리 배열이 논리 tensor의 전치다: 물리 rows는 논리 열, 물리 cols는 논리 행을 담는다.
   bool transposed = false;
+  // 0이 아니면 panel 하나(rows × cols)가 Group 여러 개를 옆으로 이어 담고, 그 논리 열 수다.
+  int64_t panelCols = 0;
+  bool packed() const { return panelCols != 0; }
+  int64_t panelUsefulCols() const { return packed() ? panelCols : usefulCols; }
 };
 struct View {
   Value buffer, offset, pitch;
@@ -460,6 +464,15 @@ private:
       return WalkResult::advance();
     });
     if (macLayouts.wasInterrupted()) return failure();
+    // MAC 결과가 곧 최종 출력이면 Group을 한 행에 옆으로 이어 저장한다. 행 stride는 그대로다.
+    if (matmulUsefulNOnly)
+      device.walk([&](pim::CombineOp combine) {
+        Value root = layoutRoot(combine.getPartial());
+        Layout &out = layouts[root];
+        if (matmulValues.contains(root) && canAssignMACCombine(combine) && out.usefulCols < out.cols &&
+            out.cols % out.usefulCols == 0 && out.usefulCols % (aimx::kLanes / batch) == 0)
+          out.panelCols = out.cols;
+      });
     for (auto &entry : layouts) {
       Value root = layoutRoot(entry.first);
       auto &layout = layouts[root];
@@ -585,7 +598,8 @@ private:
       if (!rows || !cols || *rows % layout.usefulRows || *cols % layout.usefulCols)
         return place.emitError("AiMX needs a representable fixed Common allocation_shape");
       // 전치 배치에서는 논리 행 group이 물리 열 group, 논리 열 group이 물리 행 group이다.
-      int64_t rowGroups = *rows / layout.usefulRows, colGroups = *cols / layout.usefulCols;
+      int64_t panelCols = layout.panelUsefulCols();
+      int64_t rowGroups = *rows / layout.usefulRows, colGroups = (*cols + panelCols - 1) / panelCols;
       if (layout.transposed) std::swap(rowGroups, colGroups);
       int64_t physicalRows, physicalCols, bytes;
       if (!aimx::checkedProduct({rowGroups, layout.rows}, physicalRows) ||
@@ -788,7 +802,7 @@ private:
   DenseI64ArrayAttr groupLayout(OpBuilder &b, const Placement &placement) {
     const auto &layout = placement.view.layout;
     int64_t usefulRows = layout.transposed ? layout.usefulCols : layout.usefulRows;
-    int64_t usefulCols = layout.transposed ? layout.usefulRows : layout.usefulCols;
+    int64_t usefulCols = layout.transposed ? layout.usefulRows : layout.panelUsefulCols();
     return b.getDenseI64ArrayAttr({usefulRows, usefulCols, layout.rows, layout.cols,
                                    placement.rows / layout.rows, placement.cols / layout.cols});
   }
@@ -849,8 +863,9 @@ private:
     Value col = c(code, 0);
     if (access.getOrigin().size() == 2)
       col = localOffset(mapped(access.getOrigin()[1]), mapped(placement.source.getStart()[1]));
+    int64_t panelCols = view.layout.panelUsefulCols();
     Value rowGroup = code.create<arith::DivSIOp>(loc, row, c(code, view.layout.usefulRows));
-    Value colGroup = code.create<arith::DivSIOp>(loc, col, c(code, view.layout.usefulCols));
+    Value colGroup = code.create<arith::DivSIOp>(loc, col, c(code, panelCols));
     int64_t physicalRowGroups = placement.rows / view.layout.rows;
     int64_t physicalColGroups = placement.cols / view.layout.cols;
     // 전치 배치에서는 논리 열 group이 물리 행 group, 논리 행 group이 물리 열 group이다.
@@ -863,7 +878,7 @@ private:
     Value innerCol = code.create<arith::RemSIOp>(loc, col, c(code, view.layout.usefulCols));
     for (auto [coordinate, remainder, extent] : {
              std::tuple{row, innerRow, rowGroups * view.layout.usefulRows},
-             std::tuple{col, innerCol, colGroups * view.layout.usefulCols}}) {
+             std::tuple{col, innerCol, colGroups * panelCols}}) {
       code.create<aimx::RequireOp>(loc,
           code.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, remainder, c(code, 0)),
           code.getStringAttr("AiMX access must start at a contiguous group boundary"));
@@ -875,7 +890,31 @@ private:
           code.getStringAttr("AiMX access exceeds its resident placement"));
     }
     view.offset = mul(panel, c(code, view.layout.rows * view.layout.cols * aimx::kTypeSize));
+    if (view.layout.packed())
+      view.offset = add(view.offset, mul(code.create<arith::RemSIOp>(loc, col, c(code, panelCols)),
+                                         c(code, aimx::kTypeSize)));
     return view;
+  }
+  // value를 계산하는 아직 복제되지 않은 index 식을 지금 위치에 복제한다.
+  void cloneIndexDefinitions(Value value) {
+    Operation *definition = value.getDefiningOp();
+    if (indices.contains(value) || !definition || !isIndexOperation(definition) ||
+        !device->isAncestor(definition))
+      return;
+    for (Value operand : definition->getOperands()) cloneIndexDefinitions(operand);
+    cloneIndex(*definition, code);
+  }
+  // reduction 결과가 합쳐질 출력 자리. access의 좌표 계산은 reduction 뒤에 있어(pim-map-devices)
+  // MAC 앞에서 쓰도록 먼저 복제한다.
+  FailureOr<View> combineDestination(scf::ForOp loop) {
+    for (Operation *user : loop.getResult(0).getUsers())
+      if (auto combine = dyn_cast<pim::CombineOp>(user)) {
+        auto access = combine.getDestination().getDefiningOp<pim::AccessOp>();
+        for (Value origin : access.getOrigin()) cloneIndexDefinitions(origin);
+        return accessView(access);
+      }
+    loop.emitError("AiMX stored MAC output needs a pim.combine destination");
+    return failure();
   }
   LogicalResult append(aimx::DescriptorSequence sequence, ArrayRef<View> views,
                        ValueRange buffers = {}) {
@@ -1357,10 +1396,18 @@ private:
         !aimx::checkedProduct({std::max<int64_t>(*capacity, 1), arelGroupBytes}, arelBytes))
       return loop.emitError("AiMX resident K-group relayout extent overflows");
     View out;
-    auto zero = valueView(loop.getInitArgs()[0]);
+    if (layout.packed()) {
+      // copy는 8 KB 단위라 옆 Group을 덮어쓴다. 결과를 출력 자리에 바로 저장한다.
+      // 그 자리의 0은 initializeCombines가 채우므로 빈 Group도 0이다.
+      auto destination = combineDestination(loop);
+      if (failed(destination)) return failure();
+      out = *destination;
+    } else {
+      auto zero = valueView(loop.getInitArgs()[0]);
+      if (failed(zero) || failed(scratch(layout, out)) || failed(copy(*zero, out))) return failure();
+    }
     Value arel;
-    if (failed(zero) || failed(scratch(layout, out)) || failed(copy(*zero, out)) ||
-        failed(allocate(arelBytes, aimx::AllocKind::Data, arel))) return failure();
+    if (failed(allocate(arelBytes, aimx::AllocKind::Data, arel))) return failure();
     values[loop.getResult(0)] = out;
     Value lower = mapped(loop.getLowerBound()), upper = mapped(loop.getUpperBound());
     Value stride = mapped(loop.getStep());
@@ -1505,6 +1552,8 @@ private:
         if (!matchPattern(fill.getInputs()[0], m_Constant(&scalar)))
           return fill.emitError("AiMX dynamic fill operands are not implemented");
         for (Value result : fill->getResults()) {
+          // 결과를 출력 자리에 바로 저장하는 MAC의 accumulator는 장치 buffer가 필요 없다.
+          if (layouts.lookup(result).packed()) continue;
           View view;
           if (failed(constant(scalar, layouts.lookup(result), view))) return failure();
           values[result] = view;
@@ -1526,6 +1575,8 @@ private:
       } else if (auto combine = dyn_cast<pim::CombineOp>(op)) {
         if (combine.getKind() != "add")
           return combine.emitError("AiMX does not implement this pim.combine kind");
+        // lowerMACReduction이 이미 출력 자리에 저장했다.
+        if (layouts.lookup(combine.getPartial()).packed()) continue;
         auto access = combine.getDestination().getDefiningOp<pim::AccessOp>();
         auto source = valueView(combine.getPartial());
         auto destination = accessView(access);
