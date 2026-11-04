@@ -184,7 +184,10 @@ class UPMEMDevice:
             kernel.kv_position_rows = position_rows
         self.kv_flush_positions = devices
         self.kv_device_rows = rows
-        return size // rows
+        return {KEY: size // rows, VALUE: size // rows}
+
+    def kv_placements(self, plans):
+        return None
 
     def place(self, kernel):
         """Give the kernel its body in the program of its phase (kind) and the MRAM addresses
@@ -302,17 +305,13 @@ class UPMEMDevice:
             memory.hosts[memory.entries[("kv_row", entry.layer, kernel.kv[1], row)]] = columns[row]
         self.kv_hosts[kernel] = (cache.data_ptr(), columns)
 
-    def write_kv(self, kernel, cache, start, stop):
-        """The row entries of positions [start, stop), whole flushes; their host column points
-        at the host cache, so nothing is copied. Returns [(entry, 0, row bytes)] to send."""
+    def prepare_kv(self, kernel, cache, start, stop):
+        """The rows of positions [start, stop), whole flushes; their host column points at the
+        host cache, so nothing is copied."""
         if kernel not in self.kv_hosts or self.kv_hosts[kernel][0] != cache.data_ptr():
             self._kv_hosts(kernel, cache)
-        memory = self.session.memory
-        entry = next(entry for entry, (kind, _) in zip(kernel.entries, kernel.operands) if kind == kernel.kv[1])
         devices = self.kv_flush_positions
-        rows = [memory.entries[("kv_row", entry.layer, kernel.kv[1], row)]
-                for row in range(start // devices, stop // devices)]
-        return [(row, 0, row.bytes) for row in rows]
+        return range(start // devices, stop // devices)
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()

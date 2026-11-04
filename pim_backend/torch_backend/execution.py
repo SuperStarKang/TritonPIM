@@ -108,7 +108,7 @@ def _cached_config(problem, target, torch_config):
 
 def resolve_execution(torch_config, problem):
     target = target_model(torch_config.spec if torch_config.spec is not None
-                          else target_spec("upmem")).kernel_target(problem)
+                          else target_spec("upmem")).kernel_target(problem, torch_config.kv_transposed)
 
     if torch_config.config is not None:
         config = torch_config.config
@@ -136,7 +136,7 @@ def select_layer_config(problem, target, torch_config, instance_count, *, has_we
     """
     model = target_model(target)
     # 측정 기록은 GEMM마다 compile한 target(AiMX GEMM batch)으로 저장되어 있다.
-    target = model.kernel_target(problem)
+    target = model.kernel_target(problem, kv is not None and kv[2])
     if torch_config.config is not None:
         candidates = ((torch_config.config, 0.0),)
     elif torch_config.autotune_cache_path is not None:

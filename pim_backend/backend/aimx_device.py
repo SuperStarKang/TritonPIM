@@ -26,10 +26,9 @@ shadows (enter_phase) and the session sends them through their host column.
 A kernel that reads the key/value cache runs every instance in one round, instance i
 alone on FPGA base + i, so its cache window stays at one address. Its cache operand
 is a resident buffer at the layer's KEY/VALUE table entry, never staged by a run.
-write_kv has the stub's own pack (upload 2 with a position range) write the positions
-straight into the region's host shadow, in the kernel's group layout, and returns the byte
-span they cover; the host column of the cache entry points every FPGA of the kernel at the
-entry in its region's shadow.
+prepare_kv has the stub's own pack (upload 2 with a position range) write the positions
+straight into the region's host shadow, in the kernel's group layout; the host column of
+every kv_row entry points every FPGA of the kernel at that row in its region's shadow.
 """
 
 import ctypes
@@ -37,7 +36,7 @@ import threading
 import time
 
 from .compiler import _run_translate
-from .residency import WEIGHT, token_rows
+from .residency import KEY, VALUE, WEIGHT, KVPlacement
 from .runtime import kernel_operands
 
 # operand 시작 주소 정렬. data buffer는 16 KB 정렬이 필요하고(8 KB면 결과가 틀린다, batch 8 실측),
@@ -46,6 +45,7 @@ from .runtime import kernel_operands
 OPERAND_ALIGNMENT = 256 * 1024
 # vendor multi_mmap_drv(int size)가 2 GiB에서 overflow하므로 region(pim_malloc) 하나의 상한이다.
 MAX_REGION_BYTES = 1023 * 2 * 1024 * 1024
+BF16_BYTES = 2
 
 
 class AiMXModelCall(ctypes.Structure):
@@ -63,7 +63,8 @@ class AiMXModelCall(ctypes.Structure):
         ("pack_vas", ctypes.POINTER(ctypes.c_uint64)),
         ("kv_lo", ctypes.c_int64),
         ("kv_hi", ctypes.c_int64),
-        ("kv_spans", ctypes.POINTER(ctypes.c_uint64)),
+        ("kv_col_lo", ctypes.c_int64),
+        ("kv_col_hi", ctypes.c_int64),
         ("pack_shared", ctypes.POINTER(ctypes.c_void_p)),
         ("pack_pools", ctypes.POINTER(ctypes.c_void_p)),
         ("pack_pool_bytes", ctypes.POINTER(ctypes.c_uint64)),
@@ -87,7 +88,8 @@ class AiMXDevice:
         self.library = ctypes.CDLL(_aimx_resident_runtime_path())
         signatures = {
             "aimx_model_create": ([ctypes.c_int, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
-                                   ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_void_p)],
+                                   ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_void_p),
+                                   ctypes.POINTER(ctypes.c_uint64)],
                                   ctypes.c_void_p),
             "aimx_model_destroy": ([ctypes.c_void_p], None),
             "aimx_model_live_bytes": ([ctypes.c_void_p], ctypes.c_int64),
@@ -171,13 +173,48 @@ class AiMXDevice:
         kernel.state_kinds = tuple((ctypes.c_int64 * slots).in_dll(library, "pim_kernel_operand_state"))
 
     def kv_rows(self, plans):
-        return None
+        """Bytes of one cache row: one B row."""
+        rows = {}
+        for plan in plans:
+            for kernel in plan.kernels:
+                if kernel.kv is None:
+                    continue
+                kind, _ = kernel.operands[kernel.kv_slot]
+                row = kernel.slot_layouts[kernel.kv_slot][3] * BF16_BYTES
+                if rows.setdefault(kind, row) != row:
+                    raise ValueError(f"{kernel.name}: a {kind} cache row of {row} bytes; "
+                                     f"another kernel has {rows[kind]}")
+        return rows or None
+
+    def kv_placements(self, plans):
+        """Layers whose cache fits one B row share an area, K and V alike: layer i starts at
+        column (i mod share) x Group n of the rows of area i // share."""
+        kernels = [(plan.index, kernel) for plan in plans for kernel in plan.kernels if kernel.kv is not None]
+        if not kernels:
+            return None
+        placements = {}
+        shares = {}
+        for layer, kernel in kernels:
+            kind = kernel.kv[1]
+            share = kernel.kv_layers_per_area
+            if shares.setdefault(kind, share) != share:
+                raise ValueError(f"the {kind} kernels of a model must share memory areas alike; "
+                                 f"got {share} and {shares[kind]}")
+            placements[layer, kind] = KVPlacement(
+                (kind, layer // share), layer % share * kernel.slot_layouts[kernel.kv_slot][1] * BF16_BYTES)
+        return placements
 
     def place(self, kernel):
         """AiMX binds addresses at open, when the regions exist."""
 
     def _address(self, entry, fpga, field):
         return self.session.address(entry, fpga - self.base_fpga, field)
+
+    def _kv_shift(self, entry):
+        """Bytes a cache operand starts after the start of its memory area; 0 for other operands."""
+        if entry.kind not in (KEY, VALUE):
+            return 0
+        return entry.offset - self.session.memory.entries[("kv", entry.layer, entry.kind)].offset
 
     def bind(self, plan, kernel):
         """Contexts at the table addresses: the slot's first layer creates them, the other layers
@@ -198,14 +235,19 @@ class AiMXDevice:
         kernel.offsets = tuple(entry.offset for entry in entries)
         kernel.kv_entry = None if kernel.kv is None else entries[kernel.kv_slot]
         if kernel.kv is not None:
-            # cache 항목의 host 열: 이 kernel의 FPGA마다 그 region host shadow 안의 항목 자리
+            # cache 줄의 host 열: 이 kernel의 FPGA마다 그 region host shadow 안의 줄 자리
             import torch
 
             memory = self.session.memory
-            column = torch.zeros(self.num_units, dtype=torch.int64)
+            layer, kind = kernel.kv_entry.layer, kernel.kv_entry.kind
+            first = torch.zeros(self.num_units, dtype=torch.int64)
             for fpga in range(self.base_fpga, self.base_fpga + jobs):
-                column[fpga - self.base_fpga] = self._address(kernel.kv_entry, fpga, "host")
-            memory.hosts[memory.entries[("kv", kernel.kv_entry.layer, kernel.kv_entry.kind)]] = column
+                first[fpga - self.base_fpga] = self._address(memory.entries[("kv", layer, kind)], fpga, "host")
+            row_bytes = memory.entries[("kv_row", layer, kind, 0)].bytes
+            rows = torch.arange(kernel.kv_entry.bytes // row_bytes, dtype=torch.int64)
+            columns = torch.where(first != 0, first + rows[:, None] * row_bytes, 0)
+            for row in rows.tolist():
+                memory.hosts[memory.entries[("kv_row", layer, kind, row)]] = columns[row]
         if slot_kernel is kernel:
             kernel.fpgas = (ctypes.c_int * jobs)(*(self.base_fpga + job for job in range(jobs)))
             kernel.contexts = (ctypes.c_void_p * jobs)(*(
@@ -213,7 +255,8 @@ class AiMXDevice:
                     fpga, len(entries),
                     (ctypes.c_uint64 * len(entries))(*(self._address(entry, fpga, "va") for entry in entries)),
                     (ctypes.c_int64 * len(entries))(*(entry.bytes for entry in entries)),
-                    (ctypes.c_void_p * len(entries))(*(self._address(entry, fpga, "host") for entry in entries)))
+                    (ctypes.c_void_p * len(entries))(*(self._address(entry, fpga, "host") for entry in entries)),
+                    (ctypes.c_uint64 * len(entries))(*(self._kv_shift(entry) for entry in entries)))
                 for fpga in kernel.fpgas))
             self.kernels.append(kernel)
             self.phase_kernels.setdefault(plan.phase, []).append(kernel)
@@ -342,41 +385,46 @@ class AiMXDevice:
         for pool, size in pools:
             self.library.aimx_host_free(pool, size)
 
-    def write_kv(self, kernel, cache, start, stop):
-        """Write positions [start, stop) of the host cache into the region host shadows with the
-        stub's own pack (cache positions are B rows); returns the byte span written in the
-        cache entry."""
+    def prepare_kv(self, kernel, cache, start, stop):
+        """Write tokens [start, stop) of the host cache into the region host shadows with the
+        stub's own pack; returns the B rows that hold them. Tokens are rows of V. In K^T they are
+        columns, and every Group that holds one is written whole: its other values are the same."""
         import torch
 
-        if kernel.kv[0] != 1 or kernel.slot_layouts[kernel.kv_slot][6]:
-            raise ValueError(f"{kernel.name}: AiMX writes a cache that is the untransposed B operand of a GEMM")
+        useful_rows, useful_cols, group_rows, _, _, col_groups, transpose = kernel.slot_layouts[kernel.kv_slot]
+        if kernel.kv[0] != 1 or transpose:
+            raise ValueError(f"{kernel.name}: AiMX writes a cache that is the B operand of a GEMM, "
+                             f"laid out in the order of the operand")
+        _, n, k = kernel.shape
+        if kernel.kv[2]:
+            tokens = kernel.kv_group_tokens
+            rows = range(k)
+            columns = range(start // tokens * useful_cols, ((stop - 1) // tokens + 1) * useful_cols, useful_cols)
+        else:
+            rows = range(start, stop)
+            columns = range(0, n, useful_cols)
         entry = kernel.kv_entry
         jobs = len(kernel.fpgas)
         regions = [self.session.region(entry, fpga - self.base_fpga) for fpga in kernel.fpgas]
         # pack은 VA v의 buffer를 host + (v - pack_va)에 쓴다. region의 shadow와 VA를 주면 shadow의 제자리다.
         kernel.pack_hosts = (ctypes.c_void_p * jobs)(*(region.host for region in regions))
         kernel.pack_vas = (ctypes.c_uint64 * jobs)(*(region.va for region in regions))
-        spans = (ctypes.c_uint64 * (2 * jobs))()
         call = kernel.call
         call.pack_hosts = ctypes.cast(kernel.pack_hosts, ctypes.POINTER(ctypes.c_void_p))
         call.pack_vas = ctypes.cast(kernel.pack_vas, ctypes.POINTER(ctypes.c_uint64))
-        call.kv_lo, call.kv_hi = start, stop
-        call.kv_spans = ctypes.cast(spans, ctypes.POINTER(ctypes.c_uint64))
+        call.kv_lo, call.kv_hi = rows.start, rows.stop
+        call.kv_col_lo, call.kv_col_hi = columns.start, columns.stop
         # pack은 cache operand(B)만 조립한다. A 자리에는 아무 tensor나 둔다. kernel은 cache operand를
         # 연속 배치로 compile했다 (PIMKernel.prepare).
         placeholder = torch.empty((1, 1), dtype=cache.dtype)
-        matrices = tuple((placeholder, token_rows(cache, slice(None), *window).contiguous())
-                         for window in kernel.kv_windows)
+        matrices = tuple((placeholder, kernel.kv_operand(cache, instance))
+                         for instance in range(kernel.instance_count))
         with kernel.library_lock:
             self._call(kernel, matrices, kernel.preparation_output, upload=2)
-        call.kv_lo = call.kv_hi = 0
-        call.kv_spans = None
-        written = [(spans[2 * job], spans[2 * job + 1]) for job in range(jobs) if spans[2 * job] < spans[2 * job + 1]]
-        if not written:
-            return []
-        memory = self.session.memory
-        return [(memory.entries[("kv", entry.layer, entry.kind)],
-                 min(first for first, _ in written), max(last for _, last in written))]
+        call.kv_lo = call.kv_hi = call.kv_col_lo = call.kv_col_hi = 0
+        # stub의 panel 순서: (행 Group, 열 Group)마다 group_rows행 (AiMXToRuntimeStub.cpp의 stage)
+        return [(row // useful_rows * col_groups + column // useful_cols) * group_rows + row % useful_rows
+                for column in columns for row in rows]
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()

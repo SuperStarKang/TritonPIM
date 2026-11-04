@@ -147,11 +147,10 @@ struct aimx_model_call {
   void *const *pack_hosts;          // [batch_size * devices]
   const uint64_t *pack_vas;         // [batch_size * devices]
   // pack only, key/value cache write: when kv_lo < kv_hi the cache stage writes only source
-  // rows (cache positions) [kv_lo, kv_hi) at the pack target and leaves the other bytes as
-  // they are (no zero padding). Each job's written byte span from the target goes to
-  // kv_spans[2 * job], kv_spans[2 * job + 1] (first >= last when it wrote nothing).
+  // rows [kv_lo, kv_hi) of the source column Groups starting in [kv_col_lo, kv_col_hi) at the
+  // pack target and leaves the other bytes as they are (no zero padding).
   int64_t kv_lo, kv_hi;
-  uint64_t *kv_spans;               // [2 * batch_size * devices]
+  int64_t kv_col_lo, kv_col_hi;
   // pack only, stages shared over devices (shared_over): the layout of slot s for a job is
   // pack_shared[job * slots + s], in a pool the stub hands over as pack_pools[i]
   // (pack_pool_bytes[i] bytes, freed by the caller with aimx_host_free), instead of in the
@@ -196,9 +195,11 @@ extern "C" {
 // slot share the context, so its buffers and descriptor chain are built once.
 // Buffer i (the PMM included) is placed at va[i], its memory-table address in a
 // region of this FPGA, may use at most capacity[i] bytes, and assembles in host[i],
-// the same offset in the region's host shadow.
+// the same offset in the region's host shadow. A cache buffer in a memory area that
+// layers share starts shift[i] bytes after the area start; other buffers have shift 0.
 aimx_resident_context *aimx_model_create(int fpga, size_t slots, const uint64_t *va,
-                                         const int64_t *capacity, void *const *host);
+                                         const int64_t *capacity, void *const *host,
+                                         const uint64_t *shift);
 void aimx_model_destroy(aimx_resident_context *context);
 int64_t aimx_model_live_bytes(aimx_resident_context *context);
 }

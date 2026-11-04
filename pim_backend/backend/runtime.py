@@ -62,22 +62,24 @@ class Device(Protocol):
                                    (kernel_operands reads the Kernel ABI operand table)
       place(kernel)                compile: what the target fixes from kernel.entries before open
       bind(plan, kernel)           open: the kernel's native handle at its table addresses
-      kv_rows(plans)               compile: the bytes of one cache row if the target sends the
-                                   key/value cache a position row at a time (plan_memory
-                                   kv_row_bytes), else None; it also sets kernel.kv_order and
-                                   kv_flush_positions (write_kv ranges are its multiples, or
-                                   None for any range)
-      enter_phase(phase)           entering a phase: what the target does before the phase runs
+      kv_rows(plans)               compile: {KEY/VALUE: bytes of one cache row} (plan_memory
+                                   kv_row_bytes), None without a cache kernel; it also sets
+                                   kernel.kv_order and kv_flush_positions (write_kv ranges are
+                                   its multiples, or None for any range)
+      kv_placements(plans)         compile: {(layer, KEY/VALUE): KVPlacement} if layers share
+                                   memory areas of the key/value cache (plan_memory
+                                   kv_placements), else None
+      enter_phase(phase)          entering a phase: what the target does before the phase runs
                                    (UPMEM loads the phase program, AiMX builds its descriptor
                                    chains on the host and fills their host column)
       pack(key, start, stop)       lay the weights of layer group key in the table range
                                    [start, stop) out on the host and fill their host column;
                                    touches no device (it may run while kernels compute)
       drop(packed)                 release what pack laid out
-      write_kv(kernel, cache, start, stop)
-                                   cache positions [start, stop) on the host for the device,
-                                   with the host column of their entries set; returns
-                                   [(entry, first, last)], the byte spans to send
+      prepare_kv(kernel, cache, start, stop)
+                                   make the host column of the kv_row entries that hold cache
+                                   positions [start, stop) point at those bytes; returns the
+                                   row numbers, which the session sends
       run(kernel, ...)             one kernel call; returns its times in ms
       free()                       release the bound kernels, keep the units
       stats(native)                counters; native=False reads Python counters only
@@ -91,12 +93,13 @@ class Device(Protocol):
 
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs): ...
     def kv_rows(self, plans): ...
+    def kv_placements(self, plans): ...
     def place(self, kernel): ...
     def bind(self, plan, kernel): ...
     def enter_phase(self, phase): ...
     def pack(self, key, start, stop): ...
     def drop(self, packed): ...
-    def write_kv(self, kernel, cache, start, stop) -> list: ...
+    def prepare_kv(self, kernel, cache, start, stop): ...
     def run(self, kernel, matrices, output) -> dict: ...
     def free(self): ...
     def stats(self, native=True) -> dict: ...
@@ -487,10 +490,12 @@ class PIMSession:
                 self.plans[phase] = tuple(plans)
 
         profile = self.spec.common_profile
+        all_plans = list(self._all_plans())
         self.memory = plan_memory(
             UnitResources(profile.num_units, profile.banks_per_unit * profile.bank_capacity_limit_bytes),
             {phase: self.requirements(plans) for phase, plans in self.plans.items()},
-            shared_slot=not stationary, kv_row_bytes=self.device.kv_rows(list(self._all_plans())))
+            shared_slot=not stationary, kv_row_bytes=self.device.kv_rows(all_plans),
+            kv_placements=self.device.kv_placements(all_plans))
         self._place(keep_packed, prefetch)
 
     def requirements(self, plans):
@@ -710,10 +715,10 @@ class PIMSession:
 
         cache is the whole host cache of that layer and kind, [kv_heads, positions, head_dim],
         as the kv_inputs of compile() return it; instance i of a kernel reads the columns
-        kernel.kv_windows[i] of its token-row view (residency.token_rows), or their transpose.
-        Right before the next run of a kernel that reads the cache, the device turns every
-        queued range into table entries whose host column holds those positions (device.write_kv)
-        and the session sends them; cache must keep the positions until then.
+        kernel.kv_windows[i] of its token-row view (residency.token_rows), or their transpose
+        (residency.token_columns). Right before the next run of a kernel that reads the cache, the device prepares the
+        host column of the rows that hold every queued range (device.prepare_kv) and the session
+        sends those rows; cache must keep the positions until then.
         """
         self._check_owner()
         kernels = [kernel for plans in self.plans.values() for plan in plans if plan.index == layer
@@ -724,11 +729,13 @@ class PIMSession:
             operand, _, transposed = kernel.kv
             m, n, k = kernel.shape
             rows, cols = (m, k) if operand == 0 else (k, n)
-            # operand가 window의 전치면 위치가 열 쪽이다.
-            positions, width = (cols, rows) if transposed else (rows, cols)
-            if ({window_stop - window_start for window_start, window_stop in kernel.kv_windows} != {width}
-                    or cache.shape[1] != positions
-                    or max(window_stop for _, window_stop in kernel.kv_windows) > cache.shape[0] * cache.shape[2]):
+            positions, head_dim = cache.shape[1:]
+            # 전치면 B의 행이 head 원소, 열이 window의 모든 head의 token이다 (residency.token_columns).
+            shapes = {(head_dim, (window_stop - window_start) // head_dim * positions) if transposed
+                      else (positions, window_stop - window_start)
+                      for window_start, window_stop in kernel.kv_windows}
+            if (shapes != {(rows, cols)}
+                    or max(window_stop for _, window_stop in kernel.kv_windows) > cache.shape[0] * head_dim):
                 raise ValueError(f"{kernel.name}: cache {tuple(cache.shape)} with windows {kernel.kv_windows} "
                                  f"does not match operand {operand} of (M, N, K) = {kernel.shape}")
             if not 0 <= start < stop <= positions:
@@ -747,19 +754,19 @@ class PIMSession:
         times = self.kernel_times.setdefault((kernel.name, tuple(kernel.shape)),
                                              {"calls": 0, "invoke_ms": 0.0, "kv_push_ms": 0.0})
         if kernel.kv is not None and self.kv_pending:
-            # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 device.write_kv로 넘기고
-            # 돌려받은 항목마다 byte 구간을 합쳐 그 host 열에서 보낸다.
+            # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 담은 줄을 그 host 열에서 보낸다.
+            # 영역을 공유하는 layer들의 줄은 offset이 같으므로 한 번만 보낸다.
             start = time.perf_counter_ns()
-            spans = {}
+            rows = {}
             for pending, writes in self.kv_pending.items():
+                layer = pending.entries[0].layer
                 for cache, write_start, write_stop in writes:
-                    for entry, first, last in self.device.write_kv(pending, cache, write_start, write_stop):
-                        previous = spans.get(entry, (first, last))
-                        spans[entry] = (min(previous[0], first), max(previous[1], last))
+                    for row in self.device.prepare_kv(pending, cache, write_start, write_stop):
+                        entry = self.memory.entries[("kv_row", layer, pending.kv[1], row)]
+                        rows[entry.offset] = entry
             self.kv_pending.clear()
-            self.totals["kv_bytes"] += self._push(sorted(
-                ((entry, first, last - first) for entry, (first, last) in spans.items()),
-                key=lambda row: row[0].offset + row[1]))
+            self.totals["kv_bytes"] += self._push([(entry, 0, entry.bytes)
+                                                   for _, entry in sorted(rows.items(), key=lambda row: row[0])])
             push_ms = (time.perf_counter_ns() - start) / 1e6
             self.totals["kv_push_ms"] += push_ms
             times["kv_push_ms"] += push_ms

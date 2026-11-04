@@ -392,7 +392,7 @@ def tune_kernel_class(kernel_class, spec, *, cache_path, search_budget, warmup, 
     key = kernel_class.key
     problem = key.problem
     # 이 class가 compile될 target(AiMX GEMM batch)으로 탐색하고 기록한다 (select_layer_config와 같은 key).
-    spec = target_model(spec).kernel_target(problem)
+    spec = target_model(spec).kernel_target(problem, key.kv_transposed)
     constraint = kernel_constraint(key, max_kernel_rounds(problem, spec), spec)
     cache = PIMConfigCache(cache_path, template_version=cache_version(key))
     # cache에는 다른 제약으로 잰 기록도 있을 수 있으므로 지금 제약으로 다시 거른다.
@@ -494,14 +494,17 @@ def tune_phase(phase, layers, example_inputs, spec, kv, *, cache_path, search_bu
             "analysis_ms": analysis_ms, "tuning_ms": (time.perf_counter_ns() - start) / 1e6}
 
 
-def kv_bytes_bound(tuned, layers):
+def kv_bytes_bound(tuned, layers, spec):
     """Per-unit cache bytes of the phase's layers under its largest measured cache candidates.
 
     The cache sits below every phase area, so the configs are chosen for what is left
     after this bound; the memory table then places the bytes the chosen configs need.
+    Layers that share a memory area count once.
     """
-    return layers * sum(
-        kernel_class.count * max(candidate.footprint.kv for candidate in tuned["candidates"][kernel_class.key])
+    model = target_model(spec)
+    return sum(
+        math.ceil(layers / model.kv_layers_per_area(kernel_class.key.problem, kernel_class.key.kv_transposed))
+        * kernel_class.count * max(candidate.footprint.kv for candidate in tuned["candidates"][kernel_class.key])
         for kernel_class in tuned["classes"] if kernel_class.key.has_kv)
 
 
@@ -666,7 +669,7 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
                                cache_path=cache_path, search_budget=search_budget,
                                warmup=warmup, repeat=repeat, seed=seed, packing=packing, configs=configs)
              for phase, (layers, example_inputs) in phases.items()}
-    kv_bounds = {phase: kv_bytes_bound(tuned[phase], len(tuple(layers))) for phase, (layers, _) in phases.items()}
+    kv_bounds = {phase: kv_bytes_bound(tuned[phase], len(tuple(layers)), spec) for phase, (layers, _) in phases.items()}
     kv_bytes = max(kv_bounds.values())
     unit_bytes = spec.common_profile.banks_per_unit * spec.common_profile.bank_capacity_limit_bytes
     # plan_memory와 같은 규칙: cache를 처음 읽는 phase부터 cache 아래 영역만 쓴다.

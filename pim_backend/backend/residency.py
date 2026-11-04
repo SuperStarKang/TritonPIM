@@ -30,10 +30,14 @@ group are therefore one contiguous range, so a group upload is one transfer per
 unit. Every kernel uses the scratch from its start, so each scratch part is as
 large as its largest kernel.
 
-A target that sends the cache a position row at a time (plan_memory kv_row_bytes, the UPMEM
-placement of design/KVCache_Common.md §7) also gets one entry per row of every cache region,
-("kv_row", layer, kind, row): the same unit offset on every unit, whose host column points
-every unit at the host cache row that unit keeps there.
+The cache is sent in rows (plan_memory kv_row_bytes): one entry per row of every cache region,
+("kv_row", layer, kind, row), at the same offset on every unit, whose host column points every
+unit at the bytes of that row: the host cache row on UPMEM (design/KVCache_Common.md §7), the
+region host shadow on AiMX. Layers that share a memory area have rows at the same offsets.
+
+A target that lets several layers share one memory area of the cache (plan_memory
+kv_placements) gives every cache region a KVPlacement: the regions of one area take one
+place, and a kernel operand reading a region starts shift_bytes after the area start.
 
 The table also has a host column (MemoryTable.hosts): for an entry whose bytes are on the
 host, the address of those bytes on every unit. Units that receive the same bytes share
@@ -70,10 +74,38 @@ def token_rows(cache, positions, start, stop):
     return heads.permute(1, 0, 2).reshape(heads.shape[1], stop - start)
 
 
+def token_columns(cache, start, stop, group_tokens):
+    """The transpose of the columns [start, stop) of the token-row view, as a cache kernel's B.
+
+    Returns [head_dim, heads * positions]. Its columns run Block Group by Block Group: one Group
+    holds group_tokens consecutive tokens of every head, the heads side by side, so new tokens
+    land in whole Groups. positions is a multiple of group_tokens.
+    """
+    head_dim = cache.shape[2]
+    heads = cache[start // head_dim:stop // head_dim]
+    count, positions = heads.shape[:2]
+    groups = heads.reshape(count, positions // group_tokens, group_tokens, head_dim)
+    return groups.permute(3, 1, 0, 2).reshape(head_dim, count * positions)
+
+
 @dataclass(frozen=True)
 class UnitResources:
     units: int
     capacity_bytes: int
+
+
+@dataclass(frozen=True)
+class KVPlacement:
+    """Where one cache region (layer, KEY/VALUE) lies when layers share a memory area.
+
+    Regions with the same area take one place. Kernel operands of the region start
+    shift_bytes after the area start. tail_bytes follow the operand bytes in the area:
+    kernels may read them, and buffers that start after the area start end inside them.
+    """
+
+    area: tuple
+    shift_bytes: int
+    tail_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -182,7 +214,7 @@ class MemoryTable:
     hosts: dict = field(default_factory=dict)
 
 
-def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot):
+def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot, kv_placements):
     """Slots, groups and operand offsets of one phase area that starts at base.
 
     shared_slot puts every layer in one slot (groups = layers) even when all would fit.
@@ -251,9 +283,10 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot)
             for operand in requirement.operands:
                 if operand.kind in (KEY, VALUE):
                     # phase 영역을 쓰지 않고 key/value cache 영역을 그대로 읽는다.
+                    shift = 0 if kv_placements is None else kv_placements[(layer, operand.kind)].shift_bytes
                     entries[(phase, layer, requirement.kernel, operand.operand)] = MemoryEntry(
                         operand.kind, phase, layer, requirement.kernel, operand.operand, None, None,
-                        entries[("kv", layer, operand.kind)].offset, operand.bytes)
+                        entries[("kv", layer, operand.kind)].offset + shift, operand.bytes)
                     continue
                 if operand.kind == STATE and requirement.kv_bytes:
                     entries[(phase, layer, requirement.kernel, operand.operand)] = MemoryEntry(
@@ -272,7 +305,7 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot)
                        kv_state_end + scratch - base)
 
 
-def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None):
+def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None, kv_placements=None):
     """The memory table that fits one unit.
 
     requirements maps each phase, in execution order, to its kernel requirements.
@@ -281,8 +314,10 @@ def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None
     model without them has no cache on the device. The phases before the first one
     that reads the cache may use the whole unit. Every kernel is assumed to occupy
     the first unit, so kernel sums bound the most loaded unit.
-    kv_row_bytes, from a target that sends the cache a row at a time, splits every cache
-    region into ("kv_row", layer, kind, row) entries of that many bytes.
+    kv_row_bytes maps KEY/VALUE to the bytes of one cache row and splits every cache region of
+    that kind into ("kv_row", layer, kind, row) entries.
+    kv_placements, from a target whose layers share cache memory areas, maps every
+    (layer, KEY/VALUE) cache region to its KVPlacement.
     """
     # (layer, KEY/VALUE) -> unit당 bytes. 같은 영역을 읽는 kernel은 모두 같은 bytes여야 한다.
     regions = {}
@@ -302,19 +337,32 @@ def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None
                         f"{regions[region]}")
     entries = {}
     kv_base = resources.capacity_bytes
-    # capacity에서 아래로 layer마다 key, value 순서로 놓는다.
+    # 공유 영역 -> (offset, bytes). kv_placements가 없으면 영역마다 layer의 key 또는 value 하나다.
+    areas = {}
+    # capacity에서 아래로 layer마다 key, value 순서로 놓는다. 공유 영역은 처음 나올 때 한 번 놓는다.
     for layer, kind in sorted(regions, key=lambda region: (region[0], region[1] != KEY)):
-        kv_base -= regions[layer, kind]
+        if kv_placements is None:
+            area, area_bytes = (layer, kind), regions[layer, kind]
+        else:
+            area = kv_placements[layer, kind].area
+            area_bytes = regions[layer, kind] + kv_placements[layer, kind].tail_bytes
+        if area not in areas:
+            kv_base -= area_bytes
+            areas[area] = (kv_base, area_bytes)
+        if areas[area][1] != area_bytes:
+            raise ValueError(f"layer {layer} {kind} cache needs {area_bytes} bytes in area {area}; "
+                             f"the area has {areas[area][1]}")
         entries[("kv", layer, kind)] = MemoryEntry(
-            kind, None, layer, None, None, None, None, kv_base, regions[layer, kind])
+            kind, None, layer, None, None, None, None, areas[area][0], area_bytes)
         if kv_row_bytes is None:
             continue
-        if regions[layer, kind] % kv_row_bytes:
+        row_bytes = kv_row_bytes[kind]
+        if regions[layer, kind] % row_bytes:
             raise ValueError(f"layer {layer} {kind} cache of {regions[layer, kind]} bytes per unit is not "
-                             f"whole rows of {kv_row_bytes} bytes")
-        for row in range(regions[layer, kind] // kv_row_bytes):
+                             f"whole rows of {row_bytes} bytes")
+        for row in range(regions[layer, kind] // row_bytes):
             entries[("kv_row", layer, kind, row)] = MemoryEntry(
-                KV_ROW, None, layer, None, None, None, None, kv_base + row * kv_row_bytes, kv_row_bytes)
+                KV_ROW, None, layer, None, None, None, None, areas[area][0] + row * row_bytes, row_bytes)
     kv_bytes = resources.capacity_bytes - kv_base
     if kv_base < 0:
         raise ValueError(f"the key/value cache needs {kv_bytes} bytes per unit; "
@@ -322,7 +370,7 @@ def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None
     # 모든 phase가 offset 0부터 같은 영역을 번갈아 쓴다. cache를 처음 읽는 phase부터는 cache 아래에서 끝난다.
     phases = {phase: _plan_phase(phase, phase_requirements, 0,
                                  kv_base if index >= first_reader else resources.capacity_bytes, entries,
-                                 shared_slot)
+                                 shared_slot, kv_placements)
               for index, (phase, phase_requirements) in enumerate(requirements.items())}
     # cache 전 phase는 자기 영역만, 그 뒤 phase는 cache와 함께 담긴다.
     held = [layout.bytes + (kv_bytes if index >= first_reader else 0)

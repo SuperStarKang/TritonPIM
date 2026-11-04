@@ -19,17 +19,17 @@ place. A host cache is [kv_heads, positions, head_dim]; B is one KV head of it, 
 (h+1)·head_dim) of the token-row view [positions, kv_heads·head_dim]
 (residency.token_rows). A kernel reading the cache runs all its instances in one round,
 one unit or more each, so when a group has more GEMMs than the target has units,
-consecutive windows are packed until it fits, the B becoming their union window, the
-heads side by side (cat of cache[h] along the columns; the kernel reads the device region,
-so this B is never built on the host):
-  (4) transposed windows (B = window^T, window on B's k): rows of A stacked, each
-      row zero outside its own window's columns  -> [A1 0; 0 A2] @ [W1 | W2]^T
-  (5) windows on B's n: rows of A stacked, each output row keeps its own window's
-      columns (the other columns are cross terms)  -> [A1; A2] @ [W1 | W2]
-A target with as many units as GEMMs (UPMEM) packs nothing and keeps one GEMM per
-head without zeros; one with fewer (AiMX FPGAs) packs, its zeros and cross terms
-being the price of one instance per unit. Query heads sharing a KV head (GQA) read
-the same window and simply become more rows of the same packed GEMM.
+consecutive windows are packed until it fits, the heads side by side on B's n (the kernel
+reads the device region, so this B is never built on the host). Rows of A are stacked and
+each output row keeps its own head's columns (the other columns are cross terms):
+  (4) transposed windows: [A1; A2] @ [W1^T | W2^T], n = heads x positions. The columns run
+      Block Group by Block Group, each Group holding the target's number of consecutive
+      tokens of every head (residency.token_columns, TargetModel.kv_group_tokens)
+  (5) windows on B's n: [A1; A2] @ [W1 | W2], n = heads x head_dim
+A target with as many units as GEMMs (UPMEM) packs nothing and keeps one GEMM per head;
+one with fewer (AiMX FPGAs) packs, its cross terms being the price of one instance per
+unit. Query heads sharing a KV head (GQA) read the same window and simply become more rows
+of the same packed GEMM.
 
 gemms maps a GEMM node name to a PackedGemm. Packed nodes take a member's mapping
 and the members' sources, and record their origin so that tuning can start from
@@ -395,32 +395,24 @@ def _pack_cache_windows(graph, gemms, members, spec, caches):
         group_windows = [windows[index] for index in order[first:first + size]]
         start = min(window[2] for window in group_windows)
         stop = max(window[3] for window in group_windows)
-        lefts = [gemm_operands(member)[0] for member in group]
+        heads = (stop - start) // head_dim
         with graph.inserting_before(max(group, key=position.get)):
+            # right는 graph 위의 표시이고 실행되지 않는다 (model.build_layer_plan은 cache 입력을 넘긴다).
             union = graph.call_function(aten.cat.default, ([
                 graph.call_function(aten.select.int, (cache, 0, head))
                 for head in range(start // head_dim, stop // head_dim)], 1))
-            if transposed:
-                # (4) B = union^T: 행마다 자기 window 열 자리에만 A를 두고 나머지는 0이다.
-                right = graph.call_function(aten.permute.default, (union, [1, 0]))
-                left = graph.call_function(aten.cat.default, ([
-                    graph.call_function(aten.constant_pad_nd.default,
-                                        (operand, [window[2] - start, stop - window[3]], 0.0))
-                    for operand, window in zip(lefts, group_windows)], 0))
-                mnk = (size * m, n, stop - start)
-            else:
-                # (5) B = union: A 행을 쌓고, 결과 행마다 자기 window 열만 쓴다.
-                right = union
-                left = graph.call_function(aten.cat.default, (lefts, 0))
-                mnk = (size * m, stop - start, k)
+            right = graph.call_function(aten.permute.default, (union, [1, 0])) if transposed else union
+            left = graph.call_function(aten.cat.default, ([gemm_operands(member)[0] for member in group], 0))
             packed = graph.call_function(group[0].target, (left, right))
-        _packed_entry(gemms, group, packed, mnk, left, right, None, None)
+        _packed_entry(gemms, group, packed, (size * m, heads * n, k), left, right, None, None)
+        # 출력 열: [Group, head, head의 열]. V는 Group 하나이고 head의 열이 head_dim개다.
+        columns = target_model(spec).kv_group_tokens(heads, n) if transposed else n
         with graph.inserting_after(packed):
             for index, (member, window) in enumerate(zip(group, group_windows)):
                 piece = graph.call_function(aten.slice.Tensor, (packed, 0, index * m, (index + 1) * m))
-                if not transposed:
-                    piece = graph.call_function(aten.slice.Tensor,
-                                                (piece, 1, window[2] - start, window[2] - start + n))
+                piece = graph.call_function(aten.reshape.default, (piece, [m, n // columns, heads, columns]))
+                piece = graph.call_function(aten.select.int, (piece, 2, (window[2] - start) // head_dim))
+                piece = graph.call_function(aten.reshape.default, (piece, [m, n]))
                 member.replace_all_uses_with(graph.call_function(
                     aten.clone.default, (piece,), {"memory_format": torch.contiguous_format}))
         for member in group:

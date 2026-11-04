@@ -17,6 +17,8 @@ AIMX_MAX_SINGLE_ALLOCATION_BYTES = 1023 * AIMX_RUNTIME_POOL_BYTES
 # AiMX DRAM은 8 KiB를 256 bank에 32 B씩 interleave한다.
 AIMX_INTERLEAVE_BYTES = 8192
 AIMX_BANK_SLICE_BYTES = 32
+# K^T의 Block Group n: batch 8의 block 폭이다. B 행 하나(4096열)를 layer 8개가 나눠 쓴다.
+AIMX_KEY_GROUP_N = 512
 
 
 def _round_up(value, unit):
@@ -75,6 +77,8 @@ def aimx_runtime_allocations(problem, target, config):
     physical_n = _round_up(useful_n, 4096)
     computed_n = _round_up(useful_n, 4096 // batch)
     physical_k = _round_up(useful_k, 256)
+    # B의 K는 MAC step(256/batch)까지만 올려 저장한다. 256까지 남은 MAC은 A=0이다.
+    stored_k = _round_up(useful_k, 256 // batch)
     # A의 K 저장 pitch (lowering의 matmul-k-alignment, 0이면 4096/batch).
     padded_k = _round_up(useful_k, runtime.matmul_k_alignment or 4096 // batch)
 
@@ -92,7 +96,7 @@ def aimx_runtime_allocations(problem, target, config):
         "PMM": AIMX_PMM_BYTES,
         "A": config.tile_m * config.tile_k * physical_m * padded_k * input_bytes,
         "Arel": config.tile_k * physical_m * physical_k * input_bytes * 16,
-        "B": config.tile_k * config.tile_n * physical_k * physical_n * input_bytes,
+        "B": config.tile_k * config.tile_n * stored_k * physical_n * input_bytes,
         "C": config.tile_m * config.tile_n * physical_m * physical_n * output_bytes,
         "descriptor chain": descriptor_groups * 512,
     }
@@ -133,8 +137,9 @@ class TargetModel:
     def unit_capacity(self):
         return self.profile.banks_per_unit * self.profile.bank_capacity_limit_bytes
 
-    def kernel_target(self, problem):
-        """Target spec one GEMM of ``problem`` is tuned and compiled with."""
+    def kernel_target(self, problem, kv_transposed=False):
+        """Target spec one GEMM of ``problem`` is tuned and compiled with; kv_transposed if its
+        operand is the transpose of key/value cache windows."""
         return self.target
 
     def block(self, problem):
@@ -164,6 +169,15 @@ class TargetModel:
     def kv_capacity_unit(self, instances):
         """The cache capacity (positions) is a multiple of this."""
         raise NotImplementedError(f"{type(self).__name__} defines no key/value cache capacity rule")
+
+    def kv_layers_per_area(self, problem, transposed):
+        """Layers whose cache regions of this kernel share one memory area."""
+        return 1
+
+    def kv_group_tokens(self, heads, positions):
+        """Tokens of each head that one Block Group of a transposed cache operand holds
+        (residency.token_columns). By default the whole cache is one Group."""
+        return positions
 
     def resident_operand_reason(self, problem, config, operand, transposed, instances):
         """Why the resident operand (the key/value cache) cannot be kept with config.
@@ -305,7 +319,7 @@ class AiMXModel(TargetModel):
     def _compute_unit(self, compute_kind):
         """Block Group extent one device computes without storage padding.
 
-        GEMM: B/C panels store n 4096 wide, Arel/B store k in 256 and A in
+        GEMM: B/C panels store n 4096 wide, Arel stores k in 256, B in 256/batch and A in
         matmul_k_alignment. GEMV: Wᵀ stores m 4096 wide and k in 256 (batch 1).
         """
         runtime = self.target.runtime_config
@@ -317,16 +331,22 @@ class AiMXModel(TargetModel):
         return (runtime.batch, 4096,
                 max(256, runtime.matmul_k_alignment or 4096 // runtime.batch))
 
-    def kernel_target(self, problem):
-        """GEMM batch = M 이상인 가장 작은 2의 거듭제곱, spec의 batch가 상한이다.
+    def kernel_target(self, problem, kv_transposed=False):
+        """GEMM batch = 행과 열이 요구하는 값 중 큰 값, spec의 batch가 상한이다.
 
-        한 B 행을 batch 행이 함께 읽으므로 M ≥ batch이면 batch가 클수록 B 재읽기가 준다.
-        M < 8이면 batch를 M에 맞춰야 output block 행이 0으로 채워지지 않는다. GEMV는 batch 1 고정이다.
+        행: M 이상인 가장 작은 2의 거듭제곱. 한 B 행을 batch 행이 함께 읽으므로 M ≥ batch이면
+        batch가 클수록 B 재읽기가 준다. 열: block 폭(4096/batch)이 N을 나누는 가장 작은 batch.
+        그러면 block이 N 뒤의 0 열을 읽지 않는다. N을 나누는 block 폭이 없으면 행만 본다.
+        K^T는 N이 token 수만큼 길어지므로 N 대신 Group n으로 판단한다.
+        GEMV는 batch 1 고정이다.
         """
         runtime = self.target.runtime_config
         if problem.compute_kind != "matmul":
             return self.target
-        batch = min(runtime.batch, 1 << (problem.M - 1).bit_length())
+        rows = 1 << (problem.M - 1).bit_length()
+        width = AIMX_KEY_GROUP_N if kv_transposed else problem.N
+        columns = next((batch for batch in (1, 2, 4, 8) if width % (4096 // batch) == 0), 1)
+        batch = min(runtime.batch, max(rows, columns))
         return replace(self.target, runtime_config=replace(runtime, batch=batch))
 
     def _matmul_block(self):
@@ -375,28 +395,54 @@ class AiMXModel(TargetModel):
         if problem.compute_kind != "matmul":
             return None
         _, group_n, group_k = group_extent(config)
-        # B Group panel은 행(K)을 256, 열(N)을 4096 원소로 올려 저장한다. Group 경계와 빈 Group마다
-        # padding이 다시 생기면 상주 영역과 그 쓰기가 그만큼 커진다.
+        # cache token이 B 행과 어긋나지 않도록 K는 256행 Group으로만 나눈다(K가 256 이하면 Group 하나).
+        # 열은 Group n을 4096 원소로 올려 저장한다. Group 경계와 빈 Group마다 padding이 다시 생기면 상주 영역과 쓰기가 커진다.
         rows = config.tile_k * _round_up(group_k, 256)
         cols = config.tile_n * _round_up(group_n, 4096)
-        if (rows, cols) != (_round_up(problem.K, 256), _round_up(problem.N, 4096)):
-            return (f"AiMX stores the resident B as {rows} x {cols}; it needs "
-                    f"{_round_up(problem.K, 256)} x {_round_up(problem.N, 4096)}")
+        resident_n = self._kv_group_n(problem, transposed)
+        if group_n != resident_n:
+            return f"AiMX keeps the resident B in Block Groups of {resident_n} columns; got {group_n}"
+        needed_cols = ceil_div(problem.N, resident_n) * _round_up(resident_n, 4096)
+        if (rows, cols) != (_round_up(problem.K, 256), needed_cols):
+            return (f"AiMX rounds the resident B Groups to {rows} x {cols}; it needs "
+                    f"{_round_up(problem.K, 256)} x {needed_cols}")
         return None
 
-    def kv_flush_positions(self, instances):
-        """16 positions: one 32 B burst (BF16) per key row; FPGAs take their writes independently."""
-        return 16
+    def _kv_group_n(self, problem, transposed):
+        """Group n of a cache operand. K^T grows with the tokens, so it is cut to one share of a B
+        row. V is the whole layer width: N, 4096 at most."""
+        return AIMX_KEY_GROUP_N if transposed else min(4096, _round_up(problem.N, self.block(problem)[1]))
 
-    def kv_capacity_unit(self, instances):
-        return 16
+    def kv_flush_positions(self, heads):
+        """Tokens sent at once: they fill one K^T Group over heads, the KV heads of one FPGA."""
+        if AIMX_KEY_GROUP_N % heads:
+            raise ValueError(f"{heads} KV heads per FPGA do not split a K^T Group of {AIMX_KEY_GROUP_N} columns")
+        return AIMX_KEY_GROUP_N // heads
+
+    def kv_capacity_unit(self, heads):
+        return self.kv_flush_positions(heads)
+
+    def kv_group_tokens(self, heads, positions):
+        tokens = self.kv_flush_positions(heads)
+        if positions % tokens:
+            raise ValueError(f"a K^T Group holds {tokens} tokens of each of {heads} KV heads; "
+                             f"the cache capacity {positions} must be a multiple of it")
+        return tokens
+
+    def kv_layers_per_area(self, problem, transposed):
+        # B 행 하나(4096열)를 Group n열씩 layer들이 나눠 쓴다. K와 V의 규칙이 같다.
+        group_n = self._kv_group_n(problem, transposed)
+        if (problem.compute_kind != "matmul" or group_n % 512
+                or self.kernel_target(problem, transposed).runtime_config.batch != 8):
+            return 1
+        return 4096 // group_n
 
     def resident_operand_config(self, problem, operand, transposed, instances):
-        # Group: m는 batch 행, n은 N(4096 이하면 전체, 넘으면 4096), k는 K(256 이하면 전체, 넘으면 256).
+        # Group: m는 batch 행, n은 _kv_group_n, k는 K(256 이하면 전체, 넘으면 256).
         # Tile이 문제 전체를 덮는다. Group은 그 축의 Block 수를 넘을 수 없다(ConstraintEngine).
         block_m, block_n, block_k = self.block(problem)
         group_m = self.target.runtime_config.batch
-        group_n = min(4096, _round_up(problem.N, block_n))
+        group_n = self._kv_group_n(problem, transposed)
         group_k = min(256, _round_up(problem.K, block_k))
         return PIMConfig(block_m, block_n, block_k,
                          group_m // block_m, group_n // block_n, group_k // block_k,

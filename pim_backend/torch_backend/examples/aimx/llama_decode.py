@@ -8,32 +8,37 @@ per query head h, reading its KV head h // group:
   PV  p_h [1, capacity] @ value[h // group]   -> [1, head_dim]
 The compiler packs them for the target (torch_backend/fx_packing.py, rules (4) and (5)):
 a cache kernel runs one instance per unit in one round, so on AiMX (one unit per FPGA) the
-heads of consecutive windows become one GEMM per FPGA over their union window, the query
-rows zero outside their own KV head (QK) and each output row keeping its own KV head's
-columns (PV). MHA and GQA differ only in how many rows read one KV head.
+heads of consecutive windows become one GEMM per FPGA over their union window, each output
+row keeping its own KV head's columns. MHA and GQA differ only in how many rows read one
+KV head.
 
 The device holds positions [0, flushed). A new token's key and value go into the host cache
-right after its step; positions [flushed, position) are the tail, at most TAIL - 1, and
+right after its step; positions [flushed, position) are the tail, at most tail - 1, and
 join the attention on the CPU together with the token's own key and value. When the tail
-reaches TAIL positions, store sends them (one burst of 32 B per key row on the device).
+reaches tail positions (flush_tokens), store sends them. The capacity is a multiple of tail.
 """
 
 import time
 
 import torch
+from torch_backend._autotuner import target_model, target_spec
 from triton.backends.pim.residency import KEY, VALUE
 
 from llama_workloads import CheckpointLinear, CheckpointRMSNorm, rotate_half
 
 
-TAIL = 16
+def flush_tokens(config, fpgas):
+    """Positions sent at once: they fill one K^T Block Group of the KV heads of one FPGA."""
+    return target_model(target_spec("aimx", num_units=fpgas)).kv_flush_positions(
+        config.num_key_value_heads // fpgas)
 
 
 class LlamaAimxDecodeLayer(torch.nn.Module):
-    def __init__(self, layer, index):
+    def __init__(self, layer, index, tail):
         super().__init__()
         config = layer.self_attn.config
         self.index = index
+        self.tail = tail
         self.heads = config.num_attention_heads
         self.kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
@@ -74,7 +79,7 @@ class LlamaAimxDecodeLayer(torch.nn.Module):
         tail_scores = torch.einsum("hd,htd->ht", query.float(), tail_keys.float())
         own_scores = (query.float() * key.repeat_interleave(self.group, dim=0).float()).sum(dim=-1, keepdim=True)
         scores = torch.cat((device_scores.masked_fill(~device_valid, float("-inf")),
-                            tail_scores.masked_fill(~tail_valid.reshape(1, TAIL), float("-inf")),
+                            tail_scores.masked_fill(~tail_valid.reshape(1, self.tail), float("-inf")),
                             own_scores), dim=1) * self.scaling
         probability = torch.softmax(scores, dim=-1)
 
@@ -84,7 +89,7 @@ class LlamaAimxDecodeLayer(torch.nn.Module):
             torch.mm(device_probability[head].reshape(1, capacity), self.window(value_cache, head))
             for head in range(self.heads)]).float()
         tail_values = value_cache[:, tail_rows].repeat_interleave(self.group, dim=0)
-        tail_context = torch.einsum("ht,htd->hd", probability[:, capacity:capacity + TAIL], tail_values.float())
+        tail_context = torch.einsum("ht,htd->hd", probability[:, capacity:capacity + self.tail], tail_values.float())
         own_context = probability[:, -1:] * value.repeat_interleave(self.group, dim=0).float()
         context = (device_context + tail_context + own_context).reshape(1, 1, self.heads * self.head_dim)
 
@@ -103,14 +108,14 @@ def empty_caches(config, capacity):
                  for _ in range(config.num_hidden_layers))
 
 
-def decode_inputs(model, hidden, position, flushed, caches):
+def decode_inputs(model, hidden, position, flushed, caches, tail):
     """First decode layer inputs for the token at position: the device holds [0, flushed),
     the tail [flushed, position) is read from the host cache."""
     cosine, sine = model.model.rotary_emb(hidden, position_ids=torch.tensor([[position]]))
     capacity = caches[0][0].shape[1]
-    tail = torch.arange(flushed, flushed + TAIL)
+    tail_positions = torch.arange(flushed, flushed + tail)
     return (hidden, cosine, sine, (torch.arange(capacity) < flushed).unsqueeze(0),
-            tail.clamp(max=capacity - 1), tail < position, caches, ())
+            tail_positions.clamp(max=capacity - 1), tail_positions < position, caches, ())
 
 
 def decode_kv_inputs(index, inputs):
@@ -131,7 +136,7 @@ def prefill_caches(model, input_ids, capacity):
     return output.logits[:, -1].argmax(dim=-1), caches
 
 
-def generate(model, token, caches, prompt, new_tokens, run_decode, store, head, forced=None):
+def generate(model, token, caches, prompt, new_tokens, tail, run_decode, store, head, forced=None):
     """Greedy decode from the prompt's next token; store(layer, cache pair, start, stop) sends rows.
 
     head(hidden) -> logits. forced, a token list like the result, feeds its tokens instead of
@@ -148,11 +153,11 @@ def generate(model, token, caches, prompt, new_tokens, run_decode, store, head, 
     for position in range(prompt, prompt + new_tokens - 1):
         start = time.perf_counter_ns()
         hidden = model.model.embed_tokens(token.reshape(1, 1)).float()
-        hidden, *_, new = run_decode(*decode_inputs(model, hidden, position, flushed, caches))
+        hidden, *_, new = run_decode(*decode_inputs(model, hidden, position, flushed, caches, tail))
         for (key_cache, value_cache), (key, value) in zip(caches, new, strict=True):
             key_cache[:, position] = key
             value_cache[:, position] = value
-        if position + 1 - flushed == TAIL:
+        if position + 1 - flushed == tail:
             for layer, cache in enumerate(caches):
                 store(layer, cache, flushed, position + 1)
             flushed = position + 1

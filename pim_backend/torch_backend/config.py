@@ -58,6 +58,9 @@ class PIMTorchConfig:
     # False면 fx_packing이 이 GEMM을 다른 GEMM과 묶지 않는다. model compile이
     # 따로 실행하는 쪽이 더 빠르다고 측정한 GEMM에 쓴다.
     pack: bool = True
+    # ── key/value cache ───────────────────────────────────────────────────
+    # 이 GEMM의 operand가 cache window의 전치이면 True. target의 batch 규칙이 본다 (kernel_target).
+    kv_transposed: bool = False
     # ── Triton compile config ─────────────────────────────────────────────
     # PIM은 warp/stage 개념이 없지만 triton.compile 옵션 스키마에는 있어서
     # 채운다. PIMOptions의 기본값(num_warps=0, num_stages=1)과 어긋나지 않게 둔다.

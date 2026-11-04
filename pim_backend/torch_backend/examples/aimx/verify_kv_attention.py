@@ -1,13 +1,11 @@
 """Decode attention reading a device-resident key/value cache on AiMX: QK and PV against torch BF16.
 
-The host cache is [kv_heads, positions, head_dim]. FPGA f owns the consecutive KV heads of
-group f, side by side (cat of cache[h] along the columns: the window f of the token-row view),
-so every cache kernel runs one instance per FPGA in one round and its window stays at one
-address:
-  QK  scores[f]  = q_rows[f] (rows x W) @ window f(key).T   B = K window^T, positions on N
-  PV  context[f] = p_rows[f] (rows x C) @ window f(value)   B = V window, positions on K
-rows = heads / fpgas query heads, W = kv_heads * head_dim / fpgas. The rows are random here:
-the check is the GEMM over the resident cache, not the attention block structure.
+The host cache is [kv_heads, positions, head_dim]. Query head h reads KV head h // group:
+  QK  scores[h]  = q[h] @ key[h // group]^T
+  PV  context[h] = p[h] @ value[h // group]
+The compiler packs the heads of one FPGA into one GEMM (fx_packing rules (4), (5)), so every
+cache kernel runs one instance per FPGA in one round. The inputs are random here: the check
+is the GEMM over the resident cache, not the attention block structure.
 
 Steps: write the whole cache and compare; overwrite the last --append positions on the host,
 write only those and compare again (the device must see the new positions, the rest unchanged).
@@ -31,18 +29,16 @@ from torch_backend._autotuner import DEFAULT_CACHE_PATH
 
 
 class Attention(torch.nn.Module):
-    def __init__(self, fpgas, heads_per_fpga):
+    def __init__(self, heads, kv_heads):
         super().__init__()
-        self.fpgas = fpgas
-        self.heads_per_fpga = heads_per_fpga
+        self.heads = heads
+        self.group = heads // kv_heads
 
-    def window(self, cache, f):
-        """KV heads of FPGA f side by side, [positions, heads_per_fpga * head_dim]."""
-        return torch.cat([cache[f * self.heads_per_fpga + head] for head in range(self.heads_per_fpga)], dim=1)
-
-    def forward(self, q_rows, p_rows, key_cache, value_cache):
-        scores = tuple(torch.mm(q_rows[f], self.window(key_cache, f).t()) for f in range(self.fpgas))
-        context = tuple(torch.mm(p_rows[f], self.window(value_cache, f)) for f in range(self.fpgas))
+    def forward(self, query, probability, key_cache, value_cache):
+        scores = tuple(torch.mm(query[head].reshape(1, query.shape[1]), key_cache[head // self.group].t())
+                       for head in range(self.heads))
+        context = tuple(torch.mm(probability[head].reshape(1, probability.shape[1]), value_cache[head // self.group])
+                        for head in range(self.heads))
         return scores, context
 
 
@@ -72,22 +68,18 @@ def main():
     parser.add_argument("--append", type=int, default=16, help="positions rewritten in the second step")
     parser.add_argument("--p-scale", type=int, default=0, help="probabilities times 2**p_scale")
     args = parser.parse_args()
-    if args.heads % args.fpgas or args.kv_heads % args.fpgas:
-        parser.error("heads and kv-heads must split evenly over the FPGAs")
-    rows = args.heads // args.fpgas
-    width = args.kv_heads * args.head_dim // args.fpgas
+    if args.heads % args.fpgas or args.kv_heads % args.fpgas or args.heads % args.kv_heads:
+        parser.error("heads and kv-heads must split evenly over the FPGAs, heads over the KV heads")
 
     generator = torch.Generator().manual_seed(0)
-    module = Attention(args.fpgas, args.kv_heads // args.fpgas).eval()
+    module = Attention(args.heads, args.kv_heads).eval()
     key_cache = torch.randn((args.kv_heads, args.positions, args.head_dim), generator=generator).bfloat16()
     value_cache = torch.randn((args.kv_heads, args.positions, args.head_dim), generator=generator).bfloat16()
-    inputs = (torch.randn((args.fpgas, rows, width), generator=generator).bfloat16(),
-              (torch.softmax(torch.randn((args.fpgas, rows, args.positions), generator=generator), dim=-1)
+    inputs = (torch.randn((args.heads, args.head_dim), generator=generator).bfloat16(),
+              (torch.softmax(torch.randn((args.heads, args.positions), generator=generator), dim=-1)
                * 2.0 ** args.p_scale).bfloat16(),
               key_cache, value_cache)
-    print(f"fpgas={args.fpgas} positions={args.positions} heads={args.heads} kv_heads={args.kv_heads} "
-          f"rows={rows} window={width}: qk ({rows},{args.positions},{width}) pv ({rows},{width},{args.positions}) "
-          f"x{args.fpgas}", flush=True)
+    print(f"fpgas={args.fpgas} positions={args.positions} heads={args.heads} kv_heads={args.kv_heads}", flush=True)
 
     compiled = compile_model(
         {"decode": ([module], inputs)}, target="aimx", units=args.fpgas,

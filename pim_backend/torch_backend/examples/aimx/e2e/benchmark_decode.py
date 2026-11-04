@@ -3,7 +3,7 @@
 The Hugging Face model prefills the prompt on the CPU; its keys after RoPE and its values
 fill the host caches, which are then written to the FPGAs once. Every decode step runs the
 first --layers decoder layers (llama_decode.LlamaAimxDecodeLayer) on AiMX while the cache
-stays there; new positions go to the FPGAs TAIL at a time. The same layers on the CPU give
+stays there; new positions go to the FPGAs tail at a time. The same layers on the CPU give
 the reference tokens. The final norm and lm_head run on the CPU in FP32.
 
 Two AiMX runs: free (its own argmax feeds the next step) and teacher-forced (the CPU tokens
@@ -41,6 +41,7 @@ one row per PIM kernel, summed over the layers and averaged over the steps after
 
 import argparse
 import copy
+import math
 from pathlib import Path
 import statistics
 import sys
@@ -51,7 +52,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiment_common import (
     SLOTS, VARIANTS, add_device_arguments, slot_totals, kernel_records, kernel_rows, write_csv,
 )
-from llama_decode import LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, generate, prefill_caches
+from llama_decode import (
+    LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, flush_tokens, generate, prefill_caches,
+)
 from llama_workloads import load_llama
 
 import torch
@@ -106,7 +109,13 @@ def main():
                           max_length=args.prompt_tokens)["input_ids"]
     if input_ids.shape[1] != args.prompt_tokens:
         parser.error(f"the prompt has {input_ids.shape[1]} tokens; --prompt-tokens is {args.prompt_tokens}")
+    # stationary가 아니면 cache는 host에 남고, decode layer가 매 step 그 cache를 operand로 보낸다.
+    stationary, packing = VARIANTS[args.variant]
     capacity = args.prompt_tokens + args.new_tokens
+    tail = 16
+    if stationary:
+        tail = flush_tokens(model.config, args.fpgas)
+        capacity = math.ceil(capacity / tail) * tail
     norm = copy.deepcopy(model.model.norm).float()
     lm_head = copy.deepcopy(model.lm_head).float()
 
@@ -115,19 +124,17 @@ def main():
 
     with torch.no_grad():
         token, caches = prefill_caches(model, input_ids, capacity)
-        layers = [LlamaAimxDecodeLayer(layer, index).eval()
+        layers = [LlamaAimxDecodeLayer(layer, index, tail).eval()
                   for index, layer in enumerate(model.model.layers)]
         # CPU 기준: 같은 layer를 eager로 돌린다. store는 할 일이 없다.
         reference_tokens, reference_logits, reference_ms = generate(
-            model, token, copy.deepcopy(caches), args.prompt_tokens, run_tokens,
+            model, token, copy.deepcopy(caches), args.prompt_tokens, run_tokens, tail,
             lambda *inputs: run_layers(layers, *inputs), lambda *store: None, head)
         example = decode_inputs(model, model.model.embed_tokens(token.reshape(1, 1)).float(),
-                                args.prompt_tokens, args.prompt_tokens, caches)
-    print(f"layers={len(layers)} capacity={capacity} cpu tokens={reference_tokens} "
+                                args.prompt_tokens, args.prompt_tokens, caches, tail)
+    print(f"layers={len(layers)} capacity={capacity} tail={tail} cpu tokens={reference_tokens} "
           f"cpu step ms median={statistics.median(reference_ms):.1f}", flush=True)
 
-    # stationary가 아니면 cache는 host에 남고, decode layer가 매 step 그 cache를 operand로 보낸다.
-    stationary, packing = VARIANTS[args.variant]
     compiled = compile_model(
         {"decode": (layers, example)}, target="aimx", units=args.fpgas,
         kv_inputs={"decode": decode_kv_inputs} if stationary else None,
@@ -183,7 +190,7 @@ def main():
         prompt_caches = copy.deepcopy(caches)
         with torch.no_grad():
             tokens, _, step_ms = generate(
-                model, token, caches, args.prompt_tokens, run_tokens, run_decode, store, head)
+                model, token, caches, args.prompt_tokens, run_tokens, tail, run_decode, store, head)
         totals = session.stats(native=False)
         # 같은 session으로 처음부터 다시: prompt 위치만 다시 보내고 CPU 토큰을 입력으로 쓴다.
         if stationary:
@@ -192,7 +199,7 @@ def main():
                 session.write_kv(layer, VALUE, value_cache, 0, capacity)
         with torch.no_grad():
             forced_tokens, forced_logits, _ = generate(
-                model, token, prompt_caches, args.prompt_tokens, run_tokens,
+                model, token, prompt_caches, args.prompt_tokens, run_tokens, tail,
                 lambda *inputs: session.run_model("decode", *inputs), store, head, forced=reference_tokens)
 
     matches = [left == right for left, right in zip(tokens, reference_tokens)]

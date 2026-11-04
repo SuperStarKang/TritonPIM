@@ -21,10 +21,11 @@ struct DeviceState {
   std::vector<aimx_resident_buffer> buffers;
   aimx_resident_context context{};
   // model context만 쓴다. buffer i는 memory table 주소 va[i]에 놓이고 capacity[i]까지 쓰며,
-  // host 조립본은 region host shadow의 같은 offset(host[i])이다.
+  // host 조립본은 region host shadow의 같은 offset(host[i])이다. shift[i]는 공유 영역 시작에서 buffer 시작까지다.
   std::vector<uint64_t> placed_va;
   std::vector<int64_t> placed_capacity;
   std::vector<void *> placed_host;
+  std::vector<uint64_t> placed_shift;
 };
 struct Registry {
   std::mutex mutex;
@@ -207,7 +208,9 @@ extern "C" aimx_resident_buffer *aimx_resident_alloc(
     aimx_require(buffer.va != 0, "resident PIM allocation failed");
   }
   buffer.pa = VA2PA(buffer.va, state.fpga);
-  aimx_require(buffer.pa % (uint64_t)alignment == 0 &&
+  // layer들이 공유하는 cache 영역의 buffer는 영역 시작이 정렬되고, buffer 시작은 shift만큼 뒤에 있다.
+  uint64_t shift = state.placed_shift.empty() ? 0 : state.placed_shift[slot];
+  aimx_require((buffer.pa - shift) % (uint64_t)alignment == 0 &&
                    buffer.pa < (1ull << 33) && (uint64_t)bytes <= (1ull << 33) - buffer.pa,
                "resident physical address is misaligned or exceeds descriptor address width");
   // Base PA + offset is legal only for a physically linear allocation. Check
@@ -442,20 +445,22 @@ extern "C" uint64_t pim_device_push(const pim_device_row *rows, size_t count) {
 }
 
 extern "C" aimx_resident_context *aimx_model_create(int fpga, size_t slots, const uint64_t *va,
-                                                    const int64_t *capacity, void *const *host) {
+                                                    const int64_t *capacity, void *const *host,
+                                                    const uint64_t *shift) {
   Registry &r = registry();
   checkProcess(r);
   {
     std::lock_guard<std::mutex> lock(r.mutex);
     aimx_require(r.devices.count(fpga) == 1, "model context on an unopened FPGA");
   }
-  aimx_require(slots > 0 && va && capacity && host, "a model context needs buffer addresses");
+  aimx_require(slots > 0 && va && capacity && host && shift, "a model context needs buffer addresses");
   auto *state = new DeviceState;
   state->fpga = fpga;
   state->plan = "model";
   state->placed_va.assign(va, va + slots);
   state->placed_capacity.assign(capacity, capacity + slots);
   state->placed_host.assign(host, host + slots);
+  state->placed_shift.assign(shift, shift + slots);
   state->buffers.resize(slots);
   state->context = {state->buffers.data(), slots, false, state};
   return &state->context;

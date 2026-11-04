@@ -447,9 +447,10 @@ private:
       int64_t columnAlignment = aimx::kLanes / batch;
       if (matmulRowAlignment != 0) columnAlignment = matmulRowAlignment;
       // A의 K 저장 pitch. MAC은 K를 256 단위로만 채운 Arel을 읽으므로 계산 순서와 무관하다.
+      // B의 K는 MAC step(256/batch)까지만 올려 저장한다. 256까지 남은 MAC은 A=0이다.
       if (!aimx::checkedRoundUp(a.rows, batch, a.rows) ||
           !aimx::checkedRoundUp(a.cols, matmulKAlignment, a.cols) ||
-          !aimx::checkedRoundUp(b.rows, aimx::kRegSize, b.rows) ||
+          !aimx::checkedRoundUp(b.rows, aimx::kRegSize / batch, b.rows) ||
           !aimx::checkedRoundUp(b.cols, columnAlignment, b.cols) ||
           !aimx::checkedRoundUp(out.rows, batch, out.rows) ||
           !aimx::checkedRoundUp(out.cols, columnAlignment, out.cols)) {
@@ -1451,14 +1452,13 @@ private:
       Value paddingCount = code.create<arith::SelectOp>(loc, last, paddingSteps, c(code, 0));
       auto padding = code.create<scf::ForOp>(loc, c(code, 0), paddingCount, c(code, 1));
       code.setInsertionPoint(padding.getBody()->getTerminator());
-      View zeroA = relayout, zeroB = *b;
+      View zeroA = relayout;
       zeroA.offset = add(zeroA.offset, c(code, (macK / stepK) * aimx::kDeviceWidth));
-      zeroB.offset = add(zeroB.offset, mul(c(code, macK), zeroB.pitch));
-      // Each repeated pair reads the same known-zero portion of the last panel.
+      // A가 0이라 B 값은 출력에 영향이 없다. B는 뒤에 빈 행이 없으므로 마지막 Group의 앞 행을 읽는다.
       if (llvm::MulOverflow(outputRepetitions, macBatch - 1, repetitions))
         return loop.emitError("AiMX final K padding extent overflows");
       if (failed(append(aimx::buildMatmulAccumulate(
-              module, name("matmul_padding"), macBatch, stepK), {zeroA, zeroB})))
+              module, name("matmul_padding"), macBatch, stepK), {zeroA, *b})))
         return failure();
     }
     code.setInsertionPointAfter(accumulate);

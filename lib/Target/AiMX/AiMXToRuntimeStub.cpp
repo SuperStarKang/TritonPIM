@@ -460,6 +460,9 @@ struct StubEmitter {
       for (auto [d, axis] : llvm::enumerate(fd.getAxes()))
         if (!llvm::is_contained(shared, axis))
           slots *= counts[d];
+      // 공유 축의 device가 하나면 나눠 쓸 FPGA가 없으므로 자기 buffer로 stage한다.
+      if (slots == devices)
+        continue;
       SharedPool pool{e.temp("_pool"), e.temp("_once"), slots,
                       static_cast<int64_t>(alloc.getBytes())};
       e.indent(depth);
@@ -992,21 +995,20 @@ struct StubEmitter {
       os() << "char *" << host << " = _model->upload == 2 ? (char*)aimx_model_pack_target(_model, "
            << "(uint32_t)_job, (void*)" << b.va << ") : (char*)" << b.host << ";\n";
     }
-    // model pack 의 key/value cache 쓰기: 원본 행(cache 위치) [kv_lo, kv_hi) 만 쓰고 나머지 자리는
-    // 그대로 둔다. 비전치 group layout 의 자기 buffer stage 만 이 방식을 지원한다.
+    // model pack 의 key/value cache 쓰기: 원본 행 [kv_lo, kv_hi) 와 [kv_col_lo, kv_col_hi) 에서 시작하는
+    // 원본 열 Group 만 쓰고 나머지 자리는 그대로 둔다. 비전치 group layout 의 자기 buffer stage 만
+    // 이 방식을 지원한다.
     std::string range;
     if (model) {
       bool rangeable = shared == sharedPools.end() && op.getGroupLayoutAttr() && !op.getTranspose();
       range = e.temp("_range");
       e.indent(pd + 1);
       os() << "const bool " << range << " = _model->upload == 2 && _model->kv_lo < _model->kv_hi;\n";
-      e.indent(pd + 1);
-      if (!rangeable)
+      if (!rangeable) {
+        e.indent(pd + 1);
         os() << "aimx_require(!" << range << ", \"a cache write needs an unshared, untransposed "
              << "group-layout stage\");\n";
-      else
-        os() << "if (" << range << ") { _model->kv_spans[2 * _job] = UINT64_MAX; "
-             << "_model->kv_spans[2 * _job + 1] = 0; }\n";
+      }
     }
     e.indent(pd + 1);
     os() << "aimx_require(" << rows << " >= 0 && " << cols << " >= 0 && "
@@ -1064,11 +1066,23 @@ struct StubEmitter {
       os() << "uint16_t *" << panel << " = " << base << " + (" << gr << " * "
            << colGroups << "ll + " << gc << ") * " << pr * pc << "ll;\n";
       if (!transpose) {
+        if (model) {
+          // cache 쓰기면 범위 밖의 원본 열 Group은 건너뛴다.
+          e.indent(pd + 3);
+          os() << "if (" << range << ") {\n";
+          e.indent(pd + 4);
+          os() << "int64_t _col = " << e.name(op.getOrigin()[rank - 1]) << " + " << gc << " * "
+               << uc << "ll;\n";
+          e.indent(pd + 4);
+          os() << "if (_col < _model->kv_col_lo || _col >= _model->kv_col_hi) continue;\n";
+          e.indent(pd + 3);
+          os() << "}\n";
+        }
         e.indent(pd + 3);
         os() << "for (int64_t " << i << " = 0; " << i << " < " << validRows
              << "; ++" << i << ") {\n";
         if (model) {
-          // cache 쓰기면 범위 밖의 원본 행(cache 위치)은 건너뛴다.
+          // cache 쓰기면 범위 밖의 원본 행은 건너뛴다.
           e.indent(pd + 4);
           os() << "if (" << range << ") {\n";
           e.indent(pd + 5);
@@ -1091,20 +1105,9 @@ struct StubEmitter {
         os() << dr << "[" << j << "] = " << toBF16(srcElem, sr + "[(" + gc + " * " +
             std::to_string(uc) + "ll + " + j + ") * " + e.name(op.getStrides()[rank - 1]) + "]") << ";\n";
         e.indent(pd + 4);
-        if (model) {
-          // cache 쓰기는 0 padding 을 하지 않고 쓴 byte 구간만 넓힌다.
-          os() << "if (" << range << ") {\n";
-          e.indent(pd + 5);
-          os() << "uint64_t _first = (uint64_t)(" << dr << " - " << base << ") * " << bytes
-               << "u, _last = _first + (uint64_t)" << validCols << " * " << bytes << "u;\n";
-          e.indent(pd + 5);
-          os() << "if (_first < _model->kv_spans[2 * _job]) _model->kv_spans[2 * _job] = _first;\n";
-          e.indent(pd + 5);
-          os() << "if (_last > _model->kv_spans[2 * _job + 1]) _model->kv_spans[2 * _job + 1] = _last;\n";
-          e.indent(pd + 4);
-          os() << "} else\n";
-          e.indent(pd + 5);
-        }
+        // cache 쓰기는 0 padding 을 하지 않는다. 같은 행의 다른 열은 다른 layer 의 값일 수 있다.
+        if (model)
+          os() << "if (!" << range << ") ";
         os() << "memset(" << dr << " + " << validCols << ", 0, (size_t)(" << pc
              << "ll - " << validCols << ") * " << bytes << "u);\n";
         e.indent(pd + 3);

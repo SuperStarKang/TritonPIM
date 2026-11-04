@@ -16,6 +16,7 @@ the wall time of one call with its native breakdown (layout, transfer, invoke).
 import argparse
 import copy
 import json
+import math
 from pathlib import Path
 import statistics
 import sys
@@ -23,7 +24,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import add_device_arguments
-from llama_decode import LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, generate, prefill_caches
+from llama_decode import (
+    LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, flush_tokens, generate, prefill_caches,
+)
 from llama_workloads import load_llama
 
 import torch
@@ -63,7 +66,8 @@ def main():
                           max_length=args.prompt_tokens)["input_ids"]
     if input_ids.shape[1] != args.prompt_tokens:
         parser.error(f"the prompt has {input_ids.shape[1]} tokens; --prompt-tokens is {args.prompt_tokens}")
-    capacity = args.prompt_tokens + args.new_tokens
+    tail = flush_tokens(model.config, args.fpgas)
+    capacity = math.ceil((args.prompt_tokens + args.new_tokens) / tail) * tail
     norm = copy.deepcopy(model.model.norm).float()
     lm_head = copy.deepcopy(model.lm_head).float()
 
@@ -74,13 +78,13 @@ def main():
         hf_tokens = model.generate(input_ids, max_new_tokens=args.new_tokens, do_sample=False)[
             0, args.prompt_tokens:].tolist()
         token, caches = prefill_caches(model, input_ids, capacity)
-        layers = [LlamaAimxDecodeLayer(layer, index).eval()
+        layers = [LlamaAimxDecodeLayer(layer, index, tail).eval()
                   for index, layer in enumerate(model.model.layers)]
         cpu_tokens, cpu_logits, cpu_ms = generate(
-            model, token, copy.deepcopy(caches), args.prompt_tokens, args.new_tokens,
+            model, token, copy.deepcopy(caches), args.prompt_tokens, args.new_tokens, tail,
             lambda *inputs: run_layers(layers, *inputs), lambda *store: None, head)
         example = decode_inputs(model, model.model.embed_tokens(token.reshape(1, 1)).float(),
-                                args.prompt_tokens, args.prompt_tokens, caches)
+                                args.prompt_tokens, args.prompt_tokens, caches, tail)
     print(f"layers={len(layers)} capacity={capacity} cpu vs hf: {agreement(cpu_tokens, hf_tokens)} "
           f"cpu step ms median={statistics.median(cpu_ms):.1f}", flush=True)
 
@@ -123,14 +127,14 @@ def main():
 
         write_all(caches, args.prompt_tokens)
         with torch.no_grad():
-            aimx_tokens, _, aimx_ms = generate(model, token, caches, args.prompt_tokens, args.new_tokens,
+            aimx_tokens, _, aimx_ms = generate(model, token, caches, args.prompt_tokens, args.new_tokens, tail,
                                                run_decode, store, head)
         stats = session.stats()
         # 같은 session으로 다시: prompt 위치만 다시 보내고 cpu 토큰을 입력으로 쓴다.
         write_all(prompt_caches, capacity)
         with torch.no_grad():
             forced_tokens, forced_logits, _ = generate(model, token, prompt_caches, args.prompt_tokens,
-                                                       args.new_tokens, run_decode, store, head,
+                                                       args.new_tokens, tail, run_decode, store, head,
                                                        forced=cpu_tokens)
 
     errors = [((got - reference).norm() / reference.norm()).item()

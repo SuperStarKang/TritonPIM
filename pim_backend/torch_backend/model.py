@@ -8,8 +8,9 @@ from torch import fx
 from torch.export.graph_signature import InputKind, OutputKind
 from torch.fx.passes.split_module import split_module
 from torch.utils import _pytree
-from triton.backends.pim.residency import token_rows
+from triton.backends.pim.residency import token_columns, token_rows
 
+from ._autotuner import target_model
 from .backend import PIMInductorBackend
 from .execution import gemm_problem, select_layer_config
 from .fx_normalization import normalize_fx_gemms
@@ -116,7 +117,7 @@ class LayerPlan:
 
 
 class PIMKernel(torch.nn.Module):
-    def __init__(self, name, gemms, weights, torch_config, sources, origin, kv, kv_windows):
+    def __init__(self, name, gemms, weights, torch_config, sources, origin, kv, kv_windows, kv_group_tokens):
         super().__init__()
         self.name = name
         # 이 kernel이 계산하는 원래 GEMM 이름 (packing으로 여러 개일 수 있다)
@@ -134,6 +135,8 @@ class PIMKernel(torch.nn.Module):
         # token-row view의 열 범위 (start, stop)다 (residency.token_rows). 아니면 None.
         self.kv = kv
         self.kv_windows = kv_windows
+        # 전치 cache operand의 Block Group 하나가 head마다 담는 token 수 (residency.token_columns)
+        self.kv_group_tokens = kv_group_tokens
         # target이 cache를 위치 순서와 다른 행 순서로 둘 때(UPMEM, design/KVCache_Common.md §4):
         # kv_row_positions[r]은 kernel 행 r의 위치, kv_position_rows는 그 역순열이다. 아니면 None.
         self.kv_row_positions = None
@@ -156,6 +159,8 @@ class PIMKernel(torch.nn.Module):
             problem, spec, self.torch_config, self.instance_count, has_weights=any(self.weight_mask),
             kv=self.kv,
         )
+        self.kv_layers_per_area = (1 if self.kv is None
+                                   else target_model(spec).kv_layers_per_area(problem, self.kv[2]))
         m, n, k = self.shape
         if problem.compute_kind == "matmul":
             # GEMM lowering은 연속 operand만 받는다(lowering.make_pim_gemm_lowering). weight view는
@@ -182,7 +187,8 @@ class PIMKernel(torch.nn.Module):
         compiled = torch.compile(
             fx.GraphModule(torch.nn.Module(), graph),
             backend=PIMInductorBackend(replace(self.torch_config, spec=spec, config=self.config,
-                                               autotune_cache_path=None)),
+                                               autotune_cache_path=None,
+                                               kv_transposed=self.kv is not None and self.kv[2])),
             fullgraph=True, dynamic=False,
         )
         with session.compile_invocation(self, physical):
@@ -203,14 +209,20 @@ class PIMKernel(torch.nn.Module):
         return (tuple(self._weight(operand) if self.weight_mask[operand]
                       else torch.empty((1, 1), dtype=self.input_dtype) for operand in range(2)),)
 
+    def kv_operand(self, cache, instance):
+        """The cache operand of one instance as this kernel's GEMM reads it, from the host cache."""
+        start, stop = self.kv_windows[instance]
+        if self.kv[2]:
+            return token_columns(cache, start, stop, self.kv_group_tokens).contiguous()
+        return token_rows(cache, slice(None), start, stop).contiguous()
+
     def _reference_operand(self, inputs, instance, operand):
         if self.weight_mask[operand]:
             return self._weight(operand)
         tensor = inputs[2 * instance + operand]
         if self.kv is None or self.kv[0] != operand:
             return tensor.contiguous()
-        window = token_rows(tensor, slice(None), *self.kv_windows[instance])
-        return (window.t() if self.kv[2] else window).contiguous()
+        return self.kv_operand(tensor, instance)
 
     def reference(self, *inputs):
         if self.batched_operand:
@@ -361,6 +373,11 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
                                  f"with the same operand")
             if kv_operands and gemms[nodes[0].name].origin is not None:
                 raise ValueError(f"{nodes[0].name}: a packed GEMM cannot read the key/value cache")
+            kv_group_tokens = None
+            if kv_operands and cache_sources[kv_operands[0]][0][1]:
+                start, stop = cache_sources[kv_operands[0]][0][2]
+                cache_shape = cache_window(operands[kv_operands[0]], kv_inputs)[0].meta["val"].shape
+                kv_group_tokens = target_model(spec).kv_group_tokens((stop - start) // cache_shape[2], cache_shape[1])
             # weight operand는 kernel이 가지므로 넘기지 않는다(None). cache operand 자리에는 cache 입력을
             # 넘긴다. 규칙 ②의 weight cat과 cache window(head cat 포함)는 host에서 만들지 않는다.
             arguments = tuple(None if operand in frozen
@@ -376,6 +393,7 @@ def build_layer_plan(exported_program, example_inputs, *, configs, index, spec, 
                 gemms[nodes[0].name].origin,
                 (kv_operands[0], *cache_sources[kv_operands[0]][0][:2]) if kv_operands else None,
                 tuple(window for _, _, window in cache_sources[kv_operands[0]]) if kv_operands else None,
+                kv_group_tokens,
             )
             name = "pim_kernel_" + str(len(kernels))
             frozen_graph.add_module(name, kernel)
