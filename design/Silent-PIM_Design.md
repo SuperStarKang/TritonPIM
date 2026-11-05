@@ -450,7 +450,7 @@ construction 경계마다 descriptor 인자의 불변성을 분류한다.
 
 | 분류 | 조건 | 동작 |
 | --- | --- | --- |
-| `Unchanged` | 모든 주소·loop 범위가 상주 buffer·device 좌표·상수에만 의존 | `_resident->ready`이면 build·업로드 생략. 업로드 뒤 host record 페이지 반납(`MADV_DONTNEED`) |
+| `Unchanged` | 모든 주소·loop 범위가 상주 buffer·device 좌표·상수에만 의존 | `_resident->ready`이면 build·업로드 생략. 업로드 뒤 host record 페이지 반납(`MADV_DONTNEED`). 모델 경로는 Session이 보낸 뒤 `upload=4` 호출이 반납하고, `upload=3` 호출은 `ready`여도 다시 만든다 |
 | `Addresses` | loop 구조는 같고 주소만 바뀜 | `ready`이면 `aimx_patch_*`로 src/dst만 고쳐 다시 업로드 |
 | `Rebuild` | 그 밖 | 매번 build·업로드 |
 
@@ -512,7 +512,7 @@ group 업로드, phase state, cache 대기열)는 `PIMSession`이 맡는다([Mod
 | 정렬 | `alignment` = 256 KiB(`OPERAND_ALIGNMENT`). Session이 operand 크기를 이 배수로 올려 모든 offset을 정렬한다 |
 | context | `aimx_model_create`가 slot마다 buffer를 table 주소(va), 용량, host shadow 위치에 놓는다 |
 | slot 공유 | 한 phase에서 slot을 공유하는 layer들은 그 slot 첫 layer의 context·descriptor chain을 함께 쓴다. `bind`는 operand 종류·bytes, offset, job 수가 같아야 한다. cache kernel은 layer마다 자기 context를 만든다 |
-| chain | 물리 주소를 담으므로 slot마다 하나. phase에 들어갈 때(`enter_phase`, open 때는 첫 phase) 그 phase의 context 주인 kernel마다 `upload=3`으로 region host shadow에 만들고(`chain_build_ms`), operand 표 state가 1인 항목의 host 열을 채운다. Session이 그 항목을 `pim_device_push`로 보낸다(`state_bytes`). PMM(state 2)은 장치만 쓴다 |
+| chain | 물리 주소를 담으므로 slot마다 하나. phase에 들어갈 때(`enter_phase`, open 때는 첫 phase) 그 phase의 context 주인 kernel마다 `upload=3`으로 region host shadow에 만들고(`chain_build_ms`), operand 표 state가 1인 항목의 host 열을 채운다. Session이 그 항목을 `pim_device_push`로 보낸 뒤(`state_bytes`) `upload=4`로 `Unchanged` chain의 host page를 돌려준다. kernel마다 이 순서로 하므로 host에는 kernel 하나의 chain만 남는다. PMM(state 2)은 장치만 쓴다 |
 
 resident weight GEMM은 instance 1개, scheduling round 1회로 제한한다(`select_layer_config`).
 여러 round가 같은 buffer에 다른 weight tile을 올리면 상주가 성립하지 않기 때문이다.

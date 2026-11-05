@@ -313,10 +313,10 @@ open (PIMSession.__enter__, _bind)
     AiMX : (phase, slot) 첫 layer의 kernel마다 job별 context (aimx_model_create)
            같은 phase·slot의 다른 layer kernel은 context를 공유. 종류·bytes, offset, job 수가 다르면 예외
   첫 phase 진입 (_load_phase)
-    device.enter_phase(phase)
+    device.enter_phase(phase, send)
       UPMEM: 처음 호출이면 모든 phase의 program build, 그 phase program 적재 (program_load_ms)
-      AiMX : descriptor chain을 region host shadow에 만듦 (upload=3, 장치 접근 없음), state 항목 host 열 채움
-    state 항목 _push (state_bytes)
+      AiMX : kernel마다 descriptor chain을 region host shadow에 만듦 (upload=3, 장치 접근 없음), state 항목 host 열 채움
+             → state 항목 _push (send, state_bytes) → 보낸 chain의 host page 반환 (upload=4)
 
 run_model(phase) — phase가 바뀌면 _load_phase(phase), 그 뒤 layer마다
   enter_layer: GroupLoader.enter((phase, group(l)))

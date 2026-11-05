@@ -128,16 +128,17 @@ kernel 앞뒤에서 graph를 잘라(`split_module`) CPU partition과 PIM kernel�
 
 **내용**
 `run_model(phase, *inputs, after_layer=None)`은 그 phase의 layer를 순서대로 실행하고 tuple 출력을 다음
-layer의 positional 입력으로 넘긴다. phase가 바뀌면 먼저 `_load_phase`가 `device.enter_phase(phase)`를 부르고,
-host 열을 가진 그 phase의 state 항목을 `_push`로 보낸다. layer마다 `enter_layer` → `plan.run_model` 순서이며,
+layer의 positional 입력으로 넘긴다. phase가 바뀌면 먼저 `_load_phase`가 `device.enter_phase(phase, send)`를 부르고,
+target이 host 열을 채운 state 항목을 `send`로 넘기면 Session이 `_push`로 보낸다. layer마다 `enter_layer` → `plan.run_model` 순서이며,
 `enter_layer`는 `(phase, group)`이 바뀔 때만 그 group의 weight를 올린다. group 업로드 순서와 background pack은
 `GroupLoader`가 맡는다.
 
 **근거**
 - phase 영역은 offset 0부터 서로 덮어쓴다. weight는 다음 phase의 첫 group이 덮어쓰고, state(AiMX descriptor
   chain)는 phase 진입 때 다시 만들어 올린다.
-  - AiMX `enter_phase`: chain을 region host shadow에 만들고(stub `upload=3`, 장치 접근 없음) 그 state 항목의 host
-    열을 채운다. 전송은 Session이 다른 항목과 같은 `_push`로 한다(`state_bytes`).
+  - AiMX `enter_phase`: kernel마다 chain을 region host shadow에 만들고(stub `upload=3`, 장치 접근 없음) 그 state 항목의
+    host 열을 채운다. 전송은 Session이 다른 항목과 같은 `_push`로 한다(`send`, `state_bytes`). 전송 뒤 `Unchanged` chain의
+    host page를 돌려주므로(stub `upload=4`) host에는 kernel 하나의 chain만 남는다. phase에 다시 들어오면 `upload=3`이 다시 만든다.
   - UPMEM `enter_phase`: MRAM에 state가 없다. 그 phase의 DPU program 하나를 IRAM에 적재한다. phase 안의 kernel은
     모두 이 program의 body이므로 kernel 실행은 program을 적재하지 않는다(아래 "UPMEM phase program").
 - `group_order(memory)`: 한 요청이 들어가는 `(phase, group)` 순서.
@@ -159,7 +160,7 @@ host 열을 가진 그 phase의 state 항목을 `_push`로 보낸다. layer마�
 order = [(prefill, 0), (prefill, 1), ..., (decode, 0), ...]
 
 run_model(phase)
-  phase != loaded_phase    → _load_phase: device.enter_phase(phase) → state 항목 _push
+  phase != loaded_phase    → _load_phase: device.enter_phase(phase, send) (kernel마다 state 생성 → _push → host 해제)
   layer마다 enter(key)
     key == loaded          → 업로드 없음
     else                   → pack(대개 background에서 끝남) → push → release
@@ -255,7 +256,8 @@ unit마다 `hosts[unit] + start`에서 읽어 보낸다.
     host 열이 같은 pool block을 가리킨다. 나머지는 FPGA별 image다.
   - weight 행의 bytes는 table 항목(alignment로 올린 값)이 아니라 operand의 실제 bytes다(`operand_bytes`). 공유 pool
     block은 operand bytes만큼만 있기 때문이다.
-  - state: AiMX `enter_phase`가 chain을 region host shadow에 만든 뒤 채운다(state 1인 operand만).
+  - state: AiMX `enter_phase`가 chain을 region host shadow에 만든 뒤 채운다(state 1인 operand만). 전송 뒤에는
+    다음 `enter_phase`가 다시 만들기 전까지 이 열로 보내지 않는다.
   - key/value cache: AiMX는 bind 때 region host shadow로, UPMEM은 첫 쓰기 때 cache 줄마다 host cache 주소로
     채우고(아래 "Key/value cache") host cache가 바뀔 때까지 유지한다.
 - KV 항목: 두 target 모두 layer마다 cache 영역 `("kv", layer, KEY/VALUE)`이 있고, kernel의 KEY/VALUE operand

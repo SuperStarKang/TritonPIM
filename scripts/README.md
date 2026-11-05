@@ -45,10 +45,10 @@ git clone -b experiment https://github.com/SuperStarKang/TritonPIM.git triton_sh
 | 2 | GEMV 성능 | (AiMX GEMV autotune 준비 후) | |
 | 3 | Autotuning 수렴 곡선 | `experiments/run_gemm.sh` (1과 같은 실행) | `gemms[].tuning[].best_ms` |
 | 4 | Attention | `experiments/run_attention.sh` | `summary.attention_ms`, `summary.kinds` |
-| 5 | e2e prefill (1024 token) | `experiments/run_prefill.sh` | `report.json`의 `summary.ttft_ms`, `per_layer_ms` |
-| 6 | prefill (128/256/512/1024 token) | `experiments/run_prefill.sh --seq ...` | `forward_breakdown.csv` warm_median `ttft_without_group0_load_ms`, `gemm.csv`, `attention.csv` |
-| 7 | decode (128/256/512/1024 token 뒤) | `experiments/run_decode.sh --seq ...` | `step_breakdown.csv` mean_after_first `step_ms`, `gemm.csv`, `attention.csv` |
-| 8 | ablation: 상주(S)·FX packing(P) 켜고 끄기 | `run_prefill.sh` / `run_decode.sh --variant ...` | 구성(`base`/`S`/`P`/`all`)별 위 6, 7의 결과 |
+| 5 | e2e prefill (1024 token) | `experiments/run_silent_prefill.sh` | `report.json`의 `summary.ttft_ms`, `per_layer_ms` |
+| 6 | prefill (128/256/512/1024 token) | `experiments/run_silent_prefill.sh --seq ...` | `forward_breakdown.csv` warm_median `ttft_without_group0_load_ms`, `gemm.csv`, `attention.csv` |
+| 7 | decode (128/256/512/1024 token 뒤) | `experiments/run_silent_decode.sh --seq ...` | `step_breakdown.csv` mean_after_first `step_ms`, `gemm.csv`, `attention.csv` |
+| 8 | ablation: 상주(S)·FX packing(P) 켜고 끄기 | `run_silent_prefill.sh` / `run_silent_decode.sh --variant ...` | 구성(`base`/`S`/`P`/`all`)별 위 6, 7의 결과 |
 
 1, 3, 4는 첫 인자로 모델, 그 뒤에 FPGA 개수들을 준다 (예: `llama3 4 8`). 결과는 `results/<실험>/<model>/f<N>/{report.json,log.txt}`.
 
@@ -59,7 +59,7 @@ for model in llama2 llama3; do
 done
 ```
 
-5~8은 `run_prefill.sh`, `run_decode.sh` 두 스크립트가 옵션으로 받는다. 여러 값은 쉼표로 잇고, 스크립트는
+5~8은 `run_silent_prefill.sh`, `run_silent_decode.sh` 두 스크립트가 옵션으로 받는다. 여러 값은 쉼표로 잇고, 스크립트는
 FPGA 개수 × 모델 × 길이 × 구성을 차례로 돈다. 옵션 전체와 기본값은 각 스크립트 머리 주석에 있다.
 
 | 옵션 | 기본값 | prefill | decode |
@@ -82,14 +82,14 @@ FPGA 개수 × 모델 × 길이 × 구성을 차례로 돈다. 옵션 전체와 
 
 ```bash
 # 5, 6, 7
-./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --models llama3                # prefill/llama3/f4/s1024 ...
-./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
-./triton_shared/scripts/experiments/run_decode.sh --fpgas 4,8 --seq 128,256,512,1024
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 4,8 --models llama3                # prefill/llama3/f4/s1024 ...
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 4,8 --seq 128,256,512,1024
 # 8
-./triton_shared/scripts/experiments/run_prefill.sh --fpgas 4,8 --variant base,S,P,all          # f4_base, f4_S, f4_P, f4
-./triton_shared/scripts/experiments/run_decode.sh --fpgas 8 --variant base,all --seq 128,1024 --new-tokens 17
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 4,8 --variant base,S,P,all          # f4_base, f4_S, f4_P, f4
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 8 --variant base,all --seq 128,1024 --new-tokens 17
 # FPGA 1번 한 장, decode 4 step(첫 step + 측정 3), group image 보관        -> decode/<model>/f1_fpga1_keep/s1024
-./triton_shared/scripts/experiments/run_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed
 ```
 
 `--keep-packed`의 Llama-2는 BF16으로 저장한 checkpoint 사본(`$MODELS_DIR/Llama-2-7b-hf-bf16`)을 읽는다

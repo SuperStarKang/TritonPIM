@@ -193,7 +193,7 @@ target의 native runtime은 Device ABI([pim_device.h](../pim_backend/backend/pim
 | `link(kernel, bundle, entry, launcher, arguments, physical_inputs)` | kernel compile | 생성 코드 적재, `kernel.operands = runtime.kernel_operands(kernel, library)` |
 | `place(kernel)` | compile time | `kernel.entries`로 open 전에 정할 것 (UPMEM: phase program의 body 번호 `kind`와 binding 주소) |
 | `bind(plan, kernel)` | session 진입 | table 주소에 kernel handle/context 생성 |
-| `enter_phase(phase)` | phase 진입 (open 때는 첫 phase) | phase 실행 준비. state 1 operand가 있으면 host에 만들고 그 항목의 host 열을 채운다(AiMX chain). 전송은 Session이 한다. UPMEM은 phase program 적재 |
+| `enter_phase(phase, send)` | phase 진입 (open 때는 첫 phase) | phase 실행 준비. state 1 operand가 있으면 kernel마다 host에 만들어 그 항목의 host 열을 채우고, `send(entries)`로 Session에 전송을 맡긴 뒤 실행이 다시 읽지 않는 host state를 해제한다(AiMX chain). phase에 다시 들어오면 다시 만든다. UPMEM은 phase program 적재 |
 | `pack(key, start, stop)`, `drop(packed)` | layer group 진입 | table 범위 안 group weight의 host 배치와 host 열 채우기, 해제 |
 | `kv_rows(plans)`, `kv_placements(plans)` | compile time | K, V별 cache 줄 bytes, layer가 메모리 영역을 공유할 때 layer별 `KVPlacement`(아니면 None) |
 | `prepare_kv(kernel, cache, start, stop)` | cache kernel 실행 직전 | 대기 token 범위의 host 열을 준비하고 그 token을 담은 줄 번호를 반환. 전송은 Session이 한다 |
