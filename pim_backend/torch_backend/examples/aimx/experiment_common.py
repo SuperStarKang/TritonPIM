@@ -25,7 +25,7 @@ CONFIG_SOURCES = ("analytical", "autotune")
 SLOTS = _STAGE_NAMES["aimx"]
 # native 칸을 묶은 시간. setup은 device buffer 할당과 descriptor 생성이다.
 SLOT_GROUPS = {
-    "transfer": ("desc_h2d", "h2d", "d2h"),
+    "transfer": ("desc_h2d", "h2d", "h2d_const", "d2h"),
     "layout": ("layout_in", "layout_out"),
     "compute": ("invoke",),
     "setup": ("alloc", "build"),

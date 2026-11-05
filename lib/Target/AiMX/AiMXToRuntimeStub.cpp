@@ -85,8 +85,9 @@ struct StubEmitter {
   // 칸 순서는 driver.py 의 _STAGE_NAMES["aimx"] 와 같아야 한다. layout 변환(host 조립)과
   // DMA 를 다른 칸에 둔다: stage = layout_in + h2d, unstage = d2h + layout_out,
   // descriptor 는 build(생성) + desc_h2d(업로드).
+  // kH2D 는 host tensor(인자)의 업로드, kH2DConst 는 그 밖의 상수(0 초기화) 업로드다.
   enum TimingSlot {
-    kAlloc, kBuild, kDescH2D, kLayoutIn, kH2D, kInvoke, kD2H, kLayoutOut, kTimingSlots
+    kAlloc, kBuild, kDescH2D, kLayoutIn, kH2D, kInvoke, kD2H, kLayoutOut, kH2DConst, kTimingSlots
   };
 
   void emitTimingPreamble() {
@@ -335,7 +336,7 @@ struct StubEmitter {
       if (!model) {
         if (failed(emitStage(st, depth)))
           return failure();
-        mark(kH2D, depth);
+        mark(hostArgument(st.getSrc()) >= 0 ? kH2D : kH2DConst, depth);
         return success();
       }
       // weight 는 upload(1)·pack(2) 호출에서만, activation 과 상수는 실행 호출에서만 올린다.
@@ -359,7 +360,7 @@ struct StubEmitter {
         os() << "if (!_model->upload) {\n";
       if (failed(emitStage(st, depth + 1)))
         return failure();
-      mark(kH2D, depth + 1);
+      mark(argument >= 0 ? kH2D : kH2DConst, depth + 1);
       e.indent(depth);
       os() << "}\n";
       return success();

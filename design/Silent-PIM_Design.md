@@ -472,14 +472,15 @@ stub은 `-O3`로 빌드한다.
 
 ### 7.5 timing
 
-`pim_timing_ms[8]`을 누적한다(여러 FPGA면 thread 합계). 순서는
+`pim_timing_ms[9]`을 누적한다(여러 FPGA면 thread 합계). 순서는
 `driver._STAGE_NAMES["aimx"]`와 같다.
 
 | 칸 | 뜻 |
 | --- | --- |
 | `alloc` | 할당·해제 |
 | `build` / `desc_h2d` | descriptor 생성(patch 포함) / chain 업로드 |
-| `layout_in` / `h2d` | stage의 host 조립 / 업로드 |
+| `layout_in` / `h2d` | stage의 host 조립 / host tensor 업로드 |
+| `h2d_const` | 상수(0 초기화) stage의 업로드. 인자가 아닌 stage다 |
 | `invoke` | `pim_exec` (동기) |
 | `d2h` / `layout_out` | unstage의 다운로드 / host scatter |
 

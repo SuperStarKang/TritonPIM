@@ -12,7 +12,7 @@ Besides report.json, <report-dir>/forward_breakdown.csv has one row per request 
 first request), warm_mean and warm_median (per column) of the later requests, with
 group0_load_ms (group 0's pack + push, inside h2d) and ttft_without_group0_load_ms, in the columns of the UPMEM
 run_upmem.py CSV: first_token_ms (embedding to the first token, without tokenization) in the
-items h2d (weight pack + push, runs waiting for a background pack, desc_h2d, h2d), pim (invoke), d2h
+items h2d (weight pack + push, runs waiting for a background pack, desc_h2d, h2d, h2d_const), pim (invoke), d2h
 and cpu (the rest), their
 shares, then every breakdown item as detail_* (they add up to ttft_ms). gemm.csv (weight GEMMs)
 and attention.csv (QK^T and PV) have one row per PIM kernel, summed over the layers and averaged
@@ -202,7 +202,8 @@ def main():
             "lm_head_ms": call["lm_head_ms"],
         }
         first_token_ms = call["ttft_ms"] - call["tokenization_ms"]
-        items = {"h2d_ms": detail["weight_upload_ms"] + detail["pack_wait_ms"] + run["desc_h2d"] + run["h2d"],
+        items = {"h2d_ms": (detail["weight_upload_ms"] + detail["pack_wait_ms"] + run["desc_h2d"] + run["h2d"]
+                            + run["h2d_const"]),
                  "pim_ms": run["invoke"], "d2h_ms": run["d2h"]}
         items["cpu_ms"] = first_token_ms - sum(items.values())
         items.update({name.replace("_ms", "_pct"): 100 * value / first_token_ms for name, value in list(items.items())})

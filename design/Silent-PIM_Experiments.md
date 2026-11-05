@@ -105,13 +105,14 @@ TTFT = ttft_ms − group0_load_ms   (= ttft_without_group0_load_ms)
 | `report.json` | — | `memory` (slots, groups), `config_report`, `kernels`, `calls`, `summary` |
 | `log.txt` | — | 선택된 config, `matches=`, `logits_cosine=` |
 
-PIM-LLM 항목: `h2d` = weight pack + push + `desc_h2d` + `h2d`, `pim` = `invoke`, `d2h` = `d2h`,
+PIM-LLM 항목: `h2d` = weight pack + push + `desc_h2d` + `h2d` + `h2d_const`, `pim` = `invoke`, `d2h` = `d2h`,
 `cpu` = `first_token_ms`에서 나머지. `detail_*` 합은 각 요청 행의 `ttft_ms`다. `warm_median`은 열마다 따로
 고른 중앙값이라 합이 맞지 않을 수 있다. breakdown을 group 0 기준으로 보려면 `h2d_ms`와
 `detail_weight_upload_ms`에서 `group0_load_ms`를 뺀다.
 
 native 단계 (`backend/driver.py` `_STAGE_NAMES["aimx"]`): `alloc`, `build`, `desc_h2d`, `layout_in`, `h2d`,
-`invoke`, `d2h`, `layout_out`.
+`invoke`, `d2h`, `layout_out`, `h2d_const`. `h2d`는 activation 입력(padding 포함), `h2d_const`는 출력을 0으로 시작하는
+상수의 전송이다. 이 상수를 C로 복사하는 시간은 PIM 실행이라 `invoke`에 들어간다.
 
 ---
 
@@ -146,7 +147,7 @@ benchmark_decode.py --fpgas N --prompt-tokens S --new-tokens 128
 | `attention.csv` | KV 상주 QK, PV kernel별 | 같음 |
 | `log.txt` | — | `free: match=`, `forced: argmax match=`, `rel_l2` |
 
-PIM-LLM 항목은 UPMEM과 같은 규칙이다: `h2d` = weight upload + `desc_h2d` + `h2d`, KV 전송(`kv_push`)은
+PIM-LLM 항목은 UPMEM과 같은 규칙이다: `h2d` = weight upload + `desc_h2d` + `h2d` + `h2d_const`, KV 전송(`kv_push`)은
 `cpu`에 들어가고 `detail_kv_push_ms`로 따로 본다. `detail_*` 합은 각 step의 `step_ms`다.
 
 ---
