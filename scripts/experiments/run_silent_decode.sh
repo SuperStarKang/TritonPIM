@@ -1,5 +1,5 @@
 #!/bin/bash
-# LLM decode: Llama-2와 Llama-3 32 layer decode(e2e/benchmark_decode.py)를 FPGA 개수, prompt 길이, 구성마다 측정한다.
+# Silent-PIM LLM decode: Llama-2와 Llama-3 32 layer decode(e2e/benchmark_decode.py)를 FPGA 개수, prompt 길이, 구성마다 측정한다.
 # decode phase만 compile한다(AiMX는 phase 하나만 배치한다). prompt는 Hugging Face 모델이 CPU에서 prefill해
 # key/value cache를 채운다(측정 밖). autotune cache는 결과 폴더에 둔다(있으면 탐색 없이 측정만 한다).
 #
@@ -19,9 +19,9 @@
 #   step_breakdown.csv(mean_after_first 행의 step_ms), gemm.csv, attention.csv, autotune_cache.json, log.txt
 # --keep-packed의 Llama-2는 BF16으로 저장한 checkpoint 사본($MODELS_DIR/Llama-2-7b-hf-bf16)이 있어야 한다.
 # 예:
-#   run_decode.sh --fpgas 4,8 --seq 128,256,512,1024
-#   run_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed     -> decode/<model>/f1_fpga1_keep/s1024
-#   run_decode.sh --fpgas 8 --variant base,S,P,all --new-tokens 17
+#   run_silent_decode.sh --fpgas 4,8 --seq 128,256,512,1024
+#   run_silent_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed     -> decode/<model>/f1_fpga1_keep/s1024
+#   run_silent_decode.sh --fpgas 8 --variant base,S,P,all --new-tokens 17
 set -eo pipefail
 usage() {
   echo "usage: $0 --fpgas N[,N...] [--seq S[,S...]] [--models M[,M...]] [--base-fpga B] [--new-tokens T]" \

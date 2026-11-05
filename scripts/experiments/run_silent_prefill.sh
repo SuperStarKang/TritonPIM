@@ -1,5 +1,5 @@
 #!/bin/bash
-# LLM prefill: Llama-2와 Llama-3 32 layer prefill(e2e/benchmark_e2e.py)을 FPGA 개수, prompt 길이, 구성마다 측정한다.
+# Silent-PIM LLM prefill: Llama-2와 Llama-3 32 layer prefill(e2e/benchmark_e2e.py)을 FPGA 개수, prompt 길이, 구성마다 측정한다.
 # kv share, head packing과 config는 컴파일러가 고르고, autotune cache는 결과 폴더에 둔다(있으면 탐색 없이
 # 측정만 한다). prefill phase만 compile하고, 첫 요청 1회 + 이후 요청 --repeat회를 잰다 (warm_median).
 #
@@ -15,9 +15,9 @@
 #       base-fpga 0과 variant all은 이름에 넣지 않는다.
 #   report.json, forward_breakdown.csv, gemm.csv, attention.csv, autotune_cache.json, log.txt
 # 예:
-#   run_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
-#   run_prefill.sh --fpgas 1 --base-fpga 1 --tag retune     -> prefill/<model>/f1_fpga1_retune/s1024
-#   run_prefill.sh --fpgas 8 --variant base,S,P,all          -> prefill/<model>/f8_base/s1024 ... f8/s1024
+#   run_silent_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
+#   run_silent_prefill.sh --fpgas 1 --base-fpga 1 --tag retune     -> prefill/<model>/f1_fpga1_retune/s1024
+#   run_silent_prefill.sh --fpgas 8 --variant base,S,P,all          -> prefill/<model>/f8_base/s1024 ... f8/s1024
 set -eo pipefail
 usage() {
   echo "usage: $0 --fpgas N[,N...] [--seq S[,S...]] [--models M[,M...]] [--base-fpga B] [--repeat R]" \
