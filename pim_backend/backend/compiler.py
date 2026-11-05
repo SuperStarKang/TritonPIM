@@ -417,7 +417,7 @@ class PIMBackend(BaseBackend):
     @functools.lru_cache()
     def hash(self):
         # Regenerate artifacts when the Common/UPMEM execution plan changes.
-        return f"{self.target}-pim-common-ir-v10-model-batching-device-active-host-pools-upmem-metadata-v2-rhs-row-major-v1-timing-v3-aimx-bundle-target-ir-v1-aimx-matvec-transposed-v1-aimx-b-group-k-v1-aimx-c-groups-in-row-v1"
+        return f"{self.target}-pim-common-ir-v10-model-batching-device-active-host-pools-upmem-metadata-v2-rhs-row-major-v1-timing-v3-aimx-bundle-target-ir-v1-aimx-matvec-transposed-v1-aimx-b-group-k-v1-aimx-c-groups-in-row-v1-aimx-chain-release-v1"
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         return {}

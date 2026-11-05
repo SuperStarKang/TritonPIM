@@ -224,10 +224,10 @@ class UPMEMDevice:
         kernel.physical_mapping = (uint * self.num_units)()
         self.library.upmem_model_mapping(kernel.handle, kernel.physical_mapping)
 
-    def enter_phase(self, phase):
-        """Load the DPU program of the phase. The first call builds the programs of every phase,
-        so running the model compiles nothing. The session enters the first phase at open,
-        before any transfer, so transfers always reach DPUs with a program loaded."""
+    def enter_phase(self, phase, send):
+        """Load the DPU program of the phase; UPMEM has no state to send. The first call builds the
+        programs of every phase, so running the model compiles nothing. The session enters the first
+        phase at open, before any transfer, so transfers always reach DPUs with a program loaded."""
         if not self.programs:
             self.programs = {name: _build_phase_program(bodies, self.phase_tasklets[name], stats=self.totals)
                              for name, bodies in self.phase_bodies.items()}

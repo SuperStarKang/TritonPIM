@@ -20,8 +20,9 @@ Kernels of the layers that share a slot in one phase share the context of the sl
 first layer, so its buffers and descriptor chain are built once. A kernel that reads
 the key/value cache has its own context in every layer: its chain holds that layer's
 cache address. Descriptor chains hold physical addresses and live in the phase area,
-which the phases overlay, so entering a phase builds its chains in the region host
-shadows (enter_phase) and the session sends them through their host column.
+which the phases overlay, so entering a phase, kernel by kernel, builds its chains in the
+region host shadows, has the session send them through their host column and gives their
+host pages back: a run reads only the device copy (enter_phase).
 
 A kernel that reads the key/value cache runs every instance in one round, instance i
 alone on FPGA base + i, so its cache window stays at one address. Its cache operand
@@ -280,29 +281,35 @@ class AiMXDevice:
         self.breakdown.setdefault(f"run:{kernel.name}", {
             "calls": 0, "jobs": jobs, "wall_ms": 0.0, **dict.fromkeys(kernel.timing_names, 0.0)})
 
-    def enter_phase(self, phase):
-        """Build the descriptor chains of the phase's contexts in the region host shadows and fill
-        the host column of their entries; the session sends them (no PIM operation runs)."""
+    def enter_phase(self, phase, send):
+        """For each context of the phase: build its descriptor chains in the region host shadows,
+        fill the host column of their entries, send(entries), then give their host pages back, so
+        the host holds the chains of one kernel at a time (no PIM operation runs). Chains whose
+        records are patched again keep their pages (the stub decides)."""
         import torch
 
-        start = time.perf_counter_ns()
         hosts = self.session.memory.hosts
         for kernel in self.phase_kernels.get(phase, ()):
+            start = time.perf_counter_ns()
             with kernel.library_lock:
                 self._call(kernel, None, None, upload=3)
             # operand 표 state 1: stub이 host에 배치하는 chain. 2(PMM)는 장치에만 있다.
-            for entry, state in zip(kernel.entries, kernel.state_kinds):
-                if state == 1:
-                    column = torch.zeros(self.num_units, dtype=torch.int64)
-                    for fpga in kernel.fpgas:
-                        column[fpga - self.base_fpga] = self._address(entry, fpga, "host")
-                    hosts[entry] = column
-        self.totals["chain_build_ms"] += (time.perf_counter_ns() - start) / 1e6
+            chains = [entry for entry, state in zip(kernel.entries, kernel.state_kinds) if state == 1]
+            for entry in chains:
+                column = torch.zeros(self.num_units, dtype=torch.int64)
+                for fpga in kernel.fpgas:
+                    column[fpga - self.base_fpga] = self._address(entry, fpga, "host")
+                hosts[entry] = column
+            self.totals["chain_build_ms"] += (time.perf_counter_ns() - start) / 1e6
+            send(chains)
+            with kernel.library_lock:
+                self._call(kernel, None, None, upload=4)
 
     def _call(self, kernel, matrices, output, upload):
         """One stub call; upload 0 runs the kernel, 2 packs its weights into kernel.pack_hosts,
-        3 builds its descriptor chains in the region host shadows. A chain call reads no tensor, so it
-        passes no matrices and the kernel keeps its previous pointers."""
+        3 builds its descriptor chains in the region host shadows, 4 gives their host pages back.
+        Chain calls (3, 4) read no tensor, so they pass no matrices and the kernel keeps its
+        previous pointers."""
         arguments = len(kernel.scalar_arguments)
         if matrices is not None:
             for instance in range(kernel.instance_count):

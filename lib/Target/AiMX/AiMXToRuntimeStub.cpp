@@ -307,7 +307,7 @@ struct StubEmitter {
         return emitConstruction(region, depth);
       // model kernel 의 pack(2) 호출은 host image 만 채운다. device 에 아무것도 보내지 않아야
       // 다른 kernel 이 PIM 연산을 하는 동안 background 에서 돌 수 있다 (연산과 DMA 는 겹칠 수 없다).
-      // chain(3) 호출은 이 construction 만 한다.
+      // chain(3)·release(4) 호출은 이 construction 만 한다.
       e.indent(depth);
       os() << "if (_model->upload != 2) {\n";
       if (failed(emitConstruction(region, depth + 1)))
@@ -339,7 +339,7 @@ struct StubEmitter {
         return success();
       }
       // weight 는 upload(1)·pack(2) 호출에서만, activation 과 상수는 실행 호출에서만 올린다.
-      // chain(3) 호출은 아무것도 stage 하지 않는다.
+      // chain(3)·release(4) 호출은 아무것도 stage 하지 않는다.
       int64_t argument = hostArgument(st.getSrc());
       int slot = buffers.lookup(st.getDst()).slot;
       if (slot < 0)
@@ -351,7 +351,7 @@ struct StubEmitter {
                              st.getTranspose() ? 1 : 0};
       }
       e.indent(depth);
-      // weight 인자: upload(1)·pack(2). activation 인자와 상수: 실행(0). chain(3): 둘 다 아님.
+      // weight 인자: upload(1)·pack(2). activation 인자와 상수: 실행(0). chain(3)·release(4): 둘 다 아님.
       if (argument >= 0)
         os() << "if (_model->weights[" << argument
              << "] ? (_model->upload == 1 || _model->upload == 2) : !_model->upload) {\n";
@@ -751,6 +751,11 @@ struct StubEmitter {
       if (!llvm::is_contained(chains, build.getChain()))
         chains.push_back(build.getChain());
     });
+    for (Value value : chains) {
+      auto found = buffers.find(value);
+      if (found == buffers.end() || found->second.kind != aimx::AllocKind::Descriptor)
+        return region.emitError("AiMX construction requires an allocated descriptor chain");
+    }
     DescriptorReusePlan plan;
     if (persistentBody) {
       auto classified = classifyDescriptorReuse(region);
@@ -763,6 +768,28 @@ struct StubEmitter {
       else fullTile += " && ";
       fullTile += "(" + e.name(bound) + " == " + std::to_string(full) + ")";
     }
+    DescriptorReuse reuse = plan.kind;
+    // 그대로 재사용하는 chain 은 올린 뒤 host record 를 다시 읽지 않으므로 page 를 돌려준다.
+    // 다시 만들 때는 0 page 에 처음부터 쓴다. 주소만 고치는 chain 은 record 를 고쳐 다시 올린다.
+    auto releaseHost = [&](unsigned at, const char *guard) {
+      if (!persistentBody || reuse != DescriptorReuse::Unchanged)
+        return;
+      for (Value value : chains) {
+        const Buffer &chain = buffers[value];
+        e.indent(at);
+        os() << guard << "aimx_require(madvise(" << chain.host << ", " << chain.bytes
+             << "ull, MADV_DONTNEED) == 0, \"descriptor host release failed\");\n";
+      }
+    };
+    // model 의 release(4) 호출은 session 이 보낸 chain 의 host page 를 돌려주기만 한다.
+    if (model) {
+      e.indent(depth);
+      os() << "if (_model->upload == 4) {\n";
+      releaseHost(depth + 1, "");
+      e.indent(depth);
+      os() << "} else {\n";
+      ++depth;
+    }
     // 'ready' denotes a full-tile chain when topology is conditional. A tail
     // overwrites the same storage, so invalidate before building it and leave
     // ready false afterward. The next full tile must build before it can reuse.
@@ -770,16 +797,16 @@ struct StubEmitter {
       e.indent(depth);
       os() << "if (!(" << fullTile << ")) _resident->ready = false;\n";
     }
-    DescriptorReuse reuse = plan.kind;
     bool guarded = reuse == DescriptorReuse::Unchanged;
     e.indent(depth);
-    os() << (guarded ? "if (!_resident->ready) {\n" : "{\n");
+    // model 의 chain(3) 호출은 ready 여도 다시 만든다. record 는 앞선 release(4) 가 돌려주었다.
+    if (guarded)
+      os() << (model ? "if (!_resident->ready || _model->upload == 3) {\n" : "if (!_resident->ready) {\n");
+    else
+      os() << "{\n";
     ++depth;
     for (Value value : chains) {
-      auto found = buffers.find(value);
-      if (found == buffers.end() || found->second.kind != aimx::AllocKind::Descriptor)
-        return region.emitError("AiMX construction requires an allocated descriptor chain");
-      const Buffer &chain = found->second;
+      const Buffer &chain = buffers[value];
       e.indent(depth);
       os() << chain.idx << " = 0;\n";
     }
@@ -817,19 +844,8 @@ struct StubEmitter {
            << ", sizeof(pim_isa_32_t) * (size_t)" << chain.idx
            << ", _fpga) >= 0, \"descriptor upload failed\");\n";
     }
-    // 그대로 재사용하는 chain 은 올린 뒤 host record 를 다시 읽지 않으므로 page 를 돌려준다.
-    // 다시 만들 때는 0 page 에 처음부터 쓴다. 주소만 고치는 chain 은 record 를 고쳐 다시 올린다.
-    // model chain(3) 호출의 record 는 session 이 보낼 때까지 남는다.
-    if (persistentBody && reuse == DescriptorReuse::Unchanged) {
-      for (Value value : chains) {
-        const Buffer &chain = buffers[value];
-        e.indent(depth);
-        if (model)
-          os() << "if (_model->upload != 3) ";
-        os() << "aimx_require(madvise(" << chain.host << ", " << chain.bytes
-             << "ull, MADV_DONTNEED) == 0, \"descriptor host release failed\");\n";
-      }
-    }
+    // model chain(3) 호출의 record 는 session 이 보낸 뒤 release(4) 호출이 돌려준다.
+    releaseHost(depth, model ? "if (_model->upload != 3) " : "");
     if (persistentBody) {
       e.indent(depth);
       os() << "_resident->ready = " << fullTile << ";\n";
@@ -837,6 +853,10 @@ struct StubEmitter {
     e.indent(depth - 1);
     os() << "}\n";
     mark(kDescH2D, depth - 1);
+    if (model) {
+      e.indent(depth - 2);
+      os() << "}\n";
+    }
     return success();
   }
 

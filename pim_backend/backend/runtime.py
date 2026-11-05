@@ -69,9 +69,10 @@ class Device(Protocol):
       kv_placements(plans)         compile: {(layer, KEY/VALUE): KVPlacement} if layers share
                                    memory areas of the key/value cache (plan_memory
                                    kv_placements), else None
-      enter_phase(phase)          entering a phase: what the target does before the phase runs
-                                   (UPMEM loads the phase program, AiMX builds its descriptor
-                                   chains on the host and fills their host column)
+      enter_phase(phase, send)     entering a phase: what the target does before the phase runs
+                                   (UPMEM loads the phase program; AiMX, kernel by kernel, builds
+                                   its descriptor chains on the host, fills their host column,
+                                   calls send(entries) and gives their host pages back)
       pack(key, start, stop)       lay the weights of layer group key in the table range
                                    [start, stop) out on the host and fill their host column;
                                    touches no device (it may run while kernels compute)
@@ -96,7 +97,7 @@ class Device(Protocol):
     def kv_placements(self, plans): ...
     def place(self, kernel): ...
     def bind(self, plan, kernel): ...
-    def enter_phase(self, phase): ...
+    def enter_phase(self, phase, send): ...
     def pack(self, key, start, stop): ...
     def drop(self, packed): ...
     def prepare_kv(self, kernel, cache, start, stop): ...
@@ -605,13 +606,13 @@ class PIMSession:
         return getattr(region, field) + entry.offset - region.start
 
     def _load_phase(self, phase):
-        # phase 영역은 offset 0부터 겹쳐 쓰므로, phase가 바뀌면 target이 그 phase를 준비하고
-        # host 열을 가진 그 phase의 state 항목(AiMX descriptor chain)을 보낸다.
-        self.device.enter_phase(phase)
-        self.totals["state_bytes"] += self._push(sorted(
-            ((entry, 0, entry.bytes) for entry in self.memory.hosts
-             if entry.kind == STATE and entry.phase == phase), key=lambda row: row[0].offset))
+        # phase 영역은 offset 0부터 겹쳐 쓰므로, phase가 바뀌면 target이 그 phase를 준비한다.
+        # host 열을 채운 state 항목(AiMX descriptor chain)은 target이 _push_state로 보낸다.
+        self.device.enter_phase(phase, self._push_state)
         self.loaded_phase = phase
+
+    def _push_state(self, entries):
+        self.totals["state_bytes"] += self._push([(entry, 0, entry.bytes) for entry in entries])
 
     def run_model(self, phase, *inputs, after_layer=None):
         """Chain the prepared blocks of one phase; tuple outputs become the next block's inputs.

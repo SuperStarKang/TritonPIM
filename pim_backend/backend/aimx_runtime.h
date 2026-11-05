@@ -138,8 +138,9 @@ struct aimx_model_call {
   uint32_t instances, batch_size, arguments;
   // 0: run (stage activations, invoke, unstage). 1: stage weights to the device.
   // 2: pack, assemble weights in pack_hosts instead of the device; touches no device.
-  // 3: chain, build and upload descriptor chains only. 1 and 3 build chains, and
-  // only 0 invokes or unstages.
+  // 3: chain, build descriptor chains in the host shadow only; the session sends them.
+  // 4: release, give back the host pages of the chains the session has sent.
+  // 1 and 3 build chains, and only 0 invokes or unstages.
   int upload;
   uint32_t batch_base;
   // pack only: per job, the host image of the job's weight range and the device
