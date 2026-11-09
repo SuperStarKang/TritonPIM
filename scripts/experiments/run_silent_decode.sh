@@ -1,11 +1,11 @@
 #!/bin/bash
-# Silent-PIM LLM decode: Llama-2와 Llama-3 32 layer decode(e2e/benchmark_decode.py)를 FPGA 개수, prompt 길이, 구성마다 측정한다.
+# Silent-PIM LLM decode: Llama-2, Llama-3(32 layer)와 Qwen3(36 layer) decode(e2e/benchmark_decode.py)를 FPGA 개수, prompt 길이, 구성마다 측정한다.
 # decode phase만 compile한다(AiMX는 phase 하나만 배치한다). prompt는 Hugging Face 모델이 CPU에서 prefill해
 # key/value cache를 채운다(측정 밖). autotune cache는 결과 폴더에 둔다(있으면 탐색 없이 측정만 한다).
 #
 #   --fpgas N[,N...]     FPGA 개수 (필수)
 #   --seq S[,S...]       prompt token 수 (1024)
-#   --models M[,M...]    llama2, llama3 (llama2,llama3)
+#   --models M[,M...]    llama2, llama3, qwen3 (llama2,llama3)
 #   --base-fpga B        첫 FPGA 번호 (0)
 #   --new-tokens T       prefill의 token을 포함해 생성할 token 수 (128). cache capacity와 compile이 이 값을 따른다
 #   --steps N            처음 N decode step만 실행한다 (0: 전부, T - 1). 첫 step은 평균에서 빠지므로 측정 step + 1
@@ -71,7 +71,8 @@ for fpgas in ${fpgas_list//,/ }; do
     case $model in
       llama2) checkpoint=Llama-2-7b-hf ;;
       llama3) checkpoint=Meta-Llama-3-8B ;;
-      *) echo "model must be llama2 or llama3: $model" >&2; exit 1 ;;
+      qwen3) checkpoint=Qwen3-8B ;;
+      *) echo "model must be llama2, llama3 or qwen3: $model" >&2; exit 1 ;;
     esac
     # 보관한 image와 checkpoint가 host RAM(30 GB)에 함께 있어야 한다. FP16 checkpoint(Llama-2)는 BF16으로
     # 바꿀 때 메모리로 복사되므로 BF16 사본을 읽는다. BF16 checkpoint는 파일 mmap이라 밀려날 수 있다.

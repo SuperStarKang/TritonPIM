@@ -1,11 +1,11 @@
 #!/bin/bash
-# Silent-PIM LLM prefill: Llama-2와 Llama-3 32 layer prefill(e2e/benchmark_e2e.py)을 FPGA 개수, prompt 길이, 구성마다 측정한다.
+# Silent-PIM LLM prefill: Llama-2, Llama-3(32 layer)와 Qwen3(36 layer) prefill(e2e/benchmark_e2e.py)을 FPGA 개수, prompt 길이, 구성마다 측정한다.
 # kv share, head packing과 config는 컴파일러가 고르고, autotune cache는 결과 폴더에 둔다(있으면 탐색 없이
 # 측정만 한다). prefill phase만 compile하고, 첫 요청 1회 + 이후 요청 --repeat회를 잰다 (warm_median).
 #
 #   --fpgas N[,N...]     FPGA 개수 (필수)
 #   --seq S[,S...]       prompt token 수 (1024)
-#   --models M[,M...]    llama2, llama3 (llama2,llama3)
+#   --models M[,M...]    llama2, llama3, qwen3 (llama2,llama3)
 #   --base-fpga B        첫 FPGA 번호 (0)
 #   --repeat R           첫 요청 뒤 요청 수 (3). 0이면 첫 요청만 잰다
 #   --variant V[,V...]   상주(S)·FX packing(P) 구성 base, S, P, all (all, experiment_common.VARIANTS)
@@ -55,9 +55,10 @@ export PYTHONFAULTHANDLER=1
 for fpgas in ${fpgas_list//,/ }; do
   for model in ${models//,/ }; do
     case $model in
-      llama2) checkpoint=Llama-2-7b-hf ;;
-      llama3) checkpoint=Meta-Llama-3-8B ;;
-      *) echo "model must be llama2 or llama3: $model" >&2; exit 1 ;;
+      llama2) checkpoint=Llama-2-7b-hf; layers=32 ;;
+      llama3) checkpoint=Meta-Llama-3-8B; layers=32 ;;
+      qwen3) checkpoint=Qwen3-8B; layers=36 ;;
+      *) echo "model must be llama2, llama3 or qwen3: $model" >&2; exit 1 ;;
     esac
     for seq in ${seqs//,/ }; do
       for variant in ${variants//,/ }; do
@@ -69,7 +70,7 @@ for fpgas in ${fpgas_list//,/ }; do
         out=$ROOT/results/prefill/$model/$name/s$seq
         mkdir -p $out
         python $EXAMPLES/aimx/e2e/benchmark_e2e.py --fpgas $fpgas --base-fpga $base_fpga \
-          --layers 32 --seq $seq --repeat $repeat --variant $variant $no_prefetch \
+          --layers $layers --seq $seq --repeat $repeat --variant $variant $no_prefetch \
           --checkpoint $MODELS_DIR/$checkpoint --prompt-file $EXAMPLES/upmem/e2e/prompt.txt \
           --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
       done

@@ -48,6 +48,11 @@ class LlamaAimxDecodeLayer(torch.nn.Module):
         self.q_proj = CheckpointLinear(layer.self_attn.q_proj)
         self.k_proj = CheckpointLinear(layer.self_attn.k_proj)
         self.v_proj = CheckpointLinear(layer.self_attn.v_proj)
+        # Qwen3는 RoPE 전에 query와 key를 head마다 head_dim으로 RMSNorm한다 (q_norm, k_norm). Llama에는 없다.
+        self.qk_norm = config.model_type == "qwen3"
+        if self.qk_norm:
+            self.q_norm = CheckpointRMSNorm(layer.self_attn.q_norm)
+            self.k_norm = CheckpointRMSNorm(layer.self_attn.k_norm)
         self.o_proj = CheckpointLinear(layer.self_attn.o_proj)
         # decode GEMV는 출력을 장치가 4096 lane 단위로 채우므로 host에서 pad하지 않는다 (복사 없음).
         self.gate_proj = CheckpointLinear(layer.mlp.gate_proj)
@@ -66,6 +71,9 @@ class LlamaAimxDecodeLayer(torch.nn.Module):
         query = self.q_proj(normalized).reshape(self.heads, self.head_dim)
         key = self.k_proj(normalized).reshape(self.kv_heads, self.head_dim)
         value = self.v_proj(normalized).reshape(self.kv_heads, self.head_dim).bfloat16()
+        if self.qk_norm:
+            query = self.q_norm(query)
+            key = self.k_norm(key)
         rotation = cosine.reshape(1, self.head_dim), sine.reshape(1, self.head_dim)
         query = (query * rotation[0] + rotate_half(query) * rotation[1]).bfloat16()
         key = (key * rotation[0] + rotate_half(key) * rotation[1]).bfloat16()

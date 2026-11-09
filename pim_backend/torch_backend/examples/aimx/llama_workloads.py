@@ -46,15 +46,15 @@ def block_diagonal(blocks):
 
 
 def load_llama(checkpoint):
-    """Tokenizer and BF16 Llama-family model; FP32 would not fit host memory."""
+    """Tokenizer and BF16 Llama-family or Qwen3 model; FP32 would not fit host memory."""
     tokenizer = AutoTokenizer.from_pretrained(str(checkpoint), local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(
         str(checkpoint), local_files_only=True, dtype=torch.bfloat16,
         attn_implementation="eager",
     ).cpu().eval().requires_grad_(False)
     config = model.config
-    if config.model_type != "llama" or config.num_attention_heads % config.num_key_value_heads:
-        raise ValueError(f"this experiment requires a Llama-family checkpoint with grouped KV heads; "
+    if config.model_type not in ("llama", "qwen3") or config.num_attention_heads % config.num_key_value_heads:
+        raise ValueError(f"this experiment requires a Llama-family or Qwen3 checkpoint with grouped KV heads; "
                          f"got {config.model_type} with {config.num_attention_heads} query and "
                          f"{config.num_key_value_heads} KV heads")
     return tokenizer, model
@@ -159,6 +159,11 @@ class LlamaAimxAttention(torch.nn.Module):
         self.q_proj = PrefillLinear(layer.self_attn.q_proj)
         self.k_proj = PrefillLinear(layer.self_attn.k_proj)
         self.v_proj = PrefillLinear(layer.self_attn.v_proj)
+        # Qwen3는 RoPE 전에 query와 key를 head마다 head_dim으로 RMSNorm한다 (q_norm, k_norm). Llama에는 없다.
+        self.qk_norm = config.model_type == "qwen3"
+        if self.qk_norm:
+            self.q_norm = CheckpointRMSNorm(layer.self_attn.q_norm)
+            self.k_norm = CheckpointRMSNorm(layer.self_attn.k_norm)
         self.scaling = layer.self_attn.scaling
         # prompt 길이는 RoPE 표의 위치 수다 (position_embeddings(model, sequence)).
         self.sequence = cosine.shape[1]
@@ -172,6 +177,9 @@ class LlamaAimxAttention(torch.nn.Module):
         query = self.q_proj(normalized).reshape(sequence, self.heads, self.head_dim).transpose(0, 1)
         key = self.k_proj(normalized).reshape(sequence, self.kv_heads, self.head_dim).transpose(0, 1)
         value = self.v_proj(normalized).reshape(sequence, self.kv_heads, self.head_dim).transpose(0, 1).bfloat16()
+        if self.qk_norm:
+            query = self.q_norm(query)
+            key = self.k_norm(key)
         query = (query * self.cosine + rotate_half(query) * self.sine).bfloat16()
         key = (key * self.cosine + rotate_half(key) * self.sine).bfloat16()
         if self.kv == "repeat":
