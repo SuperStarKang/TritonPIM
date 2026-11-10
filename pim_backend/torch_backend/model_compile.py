@@ -116,7 +116,8 @@ def measure_kernel(key, weights, session, config, *, warmup, repeat):
     inputs = kernel_inputs(key)
 
     def configure(gemms, spec):
-        return {gemm.node: PIMTorchConfig(spec=spec, config=config) for gemm in gemms}
+        # module은 이미 class의 kernel 모양이라 다시 묶지 않는다. cache kernel만 rule (4)/(5)로 묶는다.
+        return {gemm.node: PIMTorchConfig(spec=spec, config=config, pack=key.has_kv) for gemm in gemms}
 
     # 후보마다 새로 컴파일한다. dynamo가 앞 후보의 컴파일 결과를 돌려주지 않게 한다.
     torch._dynamo.reset()
