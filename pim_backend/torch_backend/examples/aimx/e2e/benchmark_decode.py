@@ -27,6 +27,9 @@ host then holds all the decode weights in AiMX layout besides the checkpoint.
 residency (base, P) every layer uploads its weights at every step and the cache stays on the
 host, sent with the GEMMs that read it.
 
+--rule picks the config selection (experiment_common.RULES): optimal (default), or only the
+fastest or the smallest (weight + state bytes) measured config of every kernel class.
+
 Every step of the free run is split as a UPMEM benchmark_model_llama_generate.py step into
 <report-dir>/step_breakdown.csv: one row per step and mean_after_first (the first step also
 sends the prompt cache and checks the cache layout once), step_ms in PIM-LLM's items h2d
@@ -50,7 +53,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
-    SLOTS, VARIANTS, add_device_arguments, slot_totals, kernel_records, kernel_rows, write_csv,
+    RULES, SLOTS, VARIANTS, add_device_arguments, slot_totals, kernel_records, kernel_rows, write_csv,
 )
 from llama_decode import (
     LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, flush_tokens, generate, prefill_caches,
@@ -90,6 +93,8 @@ def main():
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
                         help="base | S (weights and key/value cache resident) | P (FX packing) | all")
+    parser.add_argument("--rule", choices=RULES, default="optimal",
+                        help="config selection: optimal | fastest | smallest (per kernel class)")
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
     args = parser.parse_args()
@@ -143,6 +148,7 @@ def main():
         cache_path=args.cache, max_benchmarks=args.max_benchmarks,
         stationary=stationary, packing=packing, concat=not args.no_concat, keep_packed=args.keep_packed,
         prefetch=not args.no_prefetch,
+        fastest_only=args.rule == "fastest", smallest_only=args.rule == "smallest",
     )
     memory = compiled.session.memory
     print(f"kv_bytes_per_fpga={memory.kv_bytes} bytes_per_fpga={memory.bytes_per_unit} "

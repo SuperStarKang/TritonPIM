@@ -6,7 +6,8 @@ compile_model tunes one layer and compiles every layer with its configs: P-1 if 
 fits, otherwise the first slots keep one layer each and the rest share the last slot.
 --qk-heads/--pv-heads/--kv as
 layer/benchmark_layer.py. --seq is the prompt length in tokens. --variant turns weight
-residency and FX packing on or off (experiment_common.VARIANTS; all = both on).
+residency and FX packing on or off (experiment_common.VARIANTS; all = both on). --rule picks the
+config selection (experiment_common.RULES): optimal (default), fastest or smallest per kernel class.
 
 Besides report.json, <report-dir>/forward_breakdown.csv has one row per request (iter 0 is the
 first request), warm_mean and warm_median (per column) of the later requests, with
@@ -33,8 +34,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
-    SLOTS, VARIANTS, add_device_arguments, compile_session, memory_record, print_request, request_breakdown,
-    kernel_records, kernel_rows, write_csv,
+    RULES, SLOTS, VARIANTS, add_device_arguments, compile_session, memory_record, print_request,
+    request_breakdown, kernel_records, kernel_rows, write_csv,
 )
 from llama_workloads import (
     KV_MODES, SEQUENCE, LlamaAimxLayer, load_llama, position_embeddings, prompt_ids, reference_layer,
@@ -58,6 +59,8 @@ def main():
     parser.add_argument("--kv", choices=KV_MODES, default="share")
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
                         help="base | S (weights resident) | P (FX packing) | all")
+    parser.add_argument("--rule", choices=RULES, default="optimal",
+                        help="config selection: optimal | fastest | smallest (per kernel class)")
     parser.add_argument("--repeat", type=int, default=3, help="requests after the first")
     parser.add_argument("--report-dir", type=Path, default=None)
     parser.add_argument("--no-prefetch", action="store_true",
@@ -98,7 +101,7 @@ def main():
         stationary, packing = VARIANTS[args.variant]
         session, config_report = compile_session(
             blocks, (torch.zeros(1, args.seq, model.config.hidden_size),), args,
-            stationary=stationary, packing=packing, prefetch=not args.no_prefetch)
+            stationary=stationary, packing=packing, prefetch=not args.no_prefetch, rule=args.rule)
         compile_ms = (time.perf_counter_ns() - start) / 1e6
         # plan이 필요한 weight를 직접 참조한다. packing으로 대체된 원본(q/k/v, gate/up)을 해제한다.
         del blocks

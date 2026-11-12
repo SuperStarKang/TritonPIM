@@ -34,6 +34,9 @@ SLOT_GROUPS = {
 #   stationary  weight를 slot에 남기고 KV cache를 장치에 둔다
 #   packing     FX packing (①②③)과 같은 모양 GEMM의 instance 묶음
 VARIANTS = {"base": (False, False), "S": (True, False), "P": (False, True), "all": (True, True)}
+# config 선택 규칙 (compile_model). optimal은 기본 선택(capacity 안에서 E와 weight upload를 함께 본 최소 시간),
+# fastest는 kernel class마다 실행 시간이 가장 짧은 config, smallest는 weight + state bytes가 가장 작은 config만 둔다.
+RULES = ("optimal", "fastest", "smallest")
 
 
 def analytical_config(problem, spec, space):
@@ -44,8 +47,10 @@ def analytical_config(problem, spec, space):
     raise ValueError(f"({problem.M},{problem.N},{problem.K}): no heuristic seed passes the constraints")
 
 
-def compile_session(layers, example_inputs, args, *, stationary=True, packing=True, prefetch=True):
-    """compile_model on the experiment's FPGAs: the unopened session and its config report."""
+def compile_session(layers, example_inputs, args, *, stationary=True, packing=True, prefetch=True, rule="optimal"):
+    """compile_model on the experiment's FPGAs: the unopened session and its config report.
+
+    rule is one of RULES."""
     compiled = compile_model(
         {"prefill": (layers, example_inputs)}, target="aimx", units=args.fpgas,
         # config 선택에서 prefill을 3회 실행하는 것으로 보고 E와 U의 비중을 정한다
@@ -53,6 +58,7 @@ def compile_session(layers, example_inputs, args, *, stationary=True, packing=Tr
         runtime_options={"base_fpga": args.base_fpga},
         cache_path=args.cache, max_benchmarks=args.max_benchmarks,
         stationary=stationary, packing=packing, prefetch=prefetch,
+        fastest_only=rule == "fastest", smallest_only=rule == "smallest",
     )
     return compiled.session, compiled.report
 
