@@ -207,15 +207,18 @@ class GroupLoader:
     request time. prefetch False packs every group when it is entered, with nothing in the
     background. keep holds every packed group instead of releasing it, so a group entered
     again is only pushed; its host images stay until close (the phase's weight bytes).
+    record(lane, start_ns, end_ns, **fields) takes the start and end (perf_counter_ns) of
+    every pack and push for the timeline (PIMSession.record).
     """
 
-    def __init__(self, order, pack, push, release, prefetch=True, keep=False):
+    def __init__(self, order, pack, push, release, record, prefetch=True, keep=False):
         self.order = order
         # 마지막 phase의 첫 group. 마지막 phase의 마지막 group 다음에 다시 들어간다.
         self.repeat_from = next(key for key in order if key[0] == order[-1][0])
         self.pack = pack
         self.push = push
         self.release = release
+        self.record = record
         self.prefetch_next = prefetch
         self.keep = keep
         # keep이면 key -> pack한 group. 다시 들어가면 pack 없이 push만 한다.
@@ -230,13 +233,15 @@ class GroupLoader:
 
     def _start_prefetch(self, key):
         result = {}
+        phase, group = key
 
         def work():
             start = time.perf_counter_ns()
             result["packed"] = self.pack(key)
-            result["ms"] = (time.perf_counter_ns() - start) / 1e6
+            stop = time.perf_counter_ns()
+            result["ms"] = (stop - start) / 1e6
+            self.record("pack_background", start, stop, phase=phase, group=group)
 
-        phase, group = key
         thread = Thread(target=work, name=f"pim-pack-{phase}-group{group}")
         thread.start()
         self.prefetch = (key, thread, result)
@@ -253,17 +258,23 @@ class GroupLoader:
             return
         start = time.perf_counter_ns()
         packed = self.kept.get(key)
-        if packed is None and self.prefetch is not None:
+        # main thread의 pack 구간이 background pack을 기다린 것인지 타임라인에 남긴다
+        waited_background = packed is None and self.prefetch is not None
+        if waited_background:
             prefetched, packed = self._join_prefetch()
             if prefetched != key:
                 self.release(packed)
                 packed = None
         if packed is None:
             packed = self.pack(key)
-        pack_ms = (time.perf_counter_ns() - start) / 1e6
-        start = time.perf_counter_ns()
+        packed_at = time.perf_counter_ns()
         self.push(packed)
-        upload_ms = (time.perf_counter_ns() - start) / 1e6
+        pushed_at = time.perf_counter_ns()
+        pack_ms = (packed_at - start) / 1e6
+        upload_ms = (pushed_at - packed_at) / 1e6
+        self.record("pack_main", start, packed_at, phase=key[0], group=key[1],
+                    waited_background=waited_background)
+        self.record("upload", packed_at, pushed_at, phase=key[0], group=key[1])
         if self.keep:
             self.kept[key] = packed
         else:
@@ -373,6 +384,11 @@ class PIMSession:
         self.kv_pending = {}
         # (kernel 이름, (M, N, K)) -> 호출 수와 ms 항목. 같은 이름·shape의 layer들이 합쳐진다.
         self.kernel_times = {}
+        # "group": layer group에 들어갈 때 그 group의 weight를 올린다. "kernel": kernel을 실행하기
+        # 직전에 그 kernel의 weight만 pack해서 올린다 (compile의 weight_upload).
+        self.weight_upload = "group"
+        # 타임라인: pack, 업로드, program 적재마다 {"lane", "start_ns", "end_ns", ...} (record)
+        self.timeline = []
         # release한 모델까지 합친 통계. kv_push_ms는 대기 위치를 반영하고 보낸 시간이다.
         # weight_bytes와 kv_bytes는 pim_device_push가 보낸 bytes(unit 합), weight_pushes는 group 업로드
         # 수, resource_opens/closes는 장치를 열고 닫은 수다.
@@ -419,7 +435,7 @@ class PIMSession:
         return self
 
     def compile(self, phases, *, kv_inputs=None, packing=True, stationary=True, keep_packed=False,
-                prefetch=True):
+                prefetch=True, max_slots=None, even_groups=False, weight_upload="group"):
         """Compile time: prepare the Torch blocks of every phase without allocating device resources.
 
         phases maps each phase name, in execution order, to (layers, example_inputs,
@@ -433,14 +449,24 @@ class PIMSession:
         and the cache must stay on the host (no kv_inputs). keep_packed keeps the host image
         of every layer group once packed, so a group entered again is only uploaded
         (GroupLoader keep). prefetch False packs every layer group when it is entered instead
-        of while the previous group computes (GroupLoader prefetch). The session keeps the
+        of while the previous group computes (GroupLoader prefetch). max_slots bounds the slots
+        of every phase (layers per group, plan_memory); even_groups gives every group of a phase
+        the same number of layers (plan_memory). weight_upload "kernel" (stationary False
+        only) uploads no group when a layer is entered: every kernel packs and uploads its own
+        weights right before it runs (run_kernel). The session keeps the
         compiled plans; entering it allocates the units, checks their count against the spec
         and binds the compiled kernels.
         """
         if self.state != "new" or self.device is not None:
             raise RuntimeError("compile a PIMSession once, before opening it")
+        if weight_upload not in ("group", "kernel"):
+            raise ValueError(f"weight_upload must be 'group' or 'kernel', not {weight_upload!r}")
+        if weight_upload == "kernel" and stationary:
+            raise ValueError("weight_upload='kernel' uploads every kernel's weights before it runs; "
+                             "it needs stationary=False")
+        self.weight_upload = weight_upload
         self.device = create_device(self.spec, self)
-        self._build(phases, kv_inputs, packing, stationary, keep_packed, prefetch)
+        self._build(phases, kv_inputs, packing, stationary, keep_packed, prefetch, max_slots, even_groups)
         self.state = "compiled"
         return self.plans
 
@@ -452,11 +478,11 @@ class PIMSession:
         kv_inputs is as in compile().
         """
         self._check_owner()
-        self._build(phases, kv_inputs, True, True, False, True)
+        self._build(phases, kv_inputs, True, True, False, True, None, False)
         self._bind()
         return self.plans
 
-    def _build(self, phases, kv_inputs, packing, stationary, keep_packed, prefetch):
+    def _build(self, phases, kv_inputs, packing, stationary, keep_packed, prefetch, max_slots, even_groups):
         """Export, configure, compile and place the layers of every phase; no device access."""
         if not stationary and kv_inputs is not None:
             raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
@@ -496,7 +522,7 @@ class PIMSession:
             UnitResources(profile.num_units, profile.banks_per_unit * profile.bank_capacity_limit_bytes),
             {phase: self.requirements(plans) for phase, plans in self.plans.items()},
             shared_slot=not stationary, kv_row_bytes=self.device.kv_rows(all_plans),
-            kv_placements=self.device.kv_placements(all_plans))
+            kv_placements=self.device.kv_placements(all_plans), max_slots=max_slots, even_groups=even_groups)
         self._place(keep_packed, prefetch)
 
     def requirements(self, plans):
@@ -536,7 +562,7 @@ class PIMSession:
             }
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
         self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group, self._drop_group,
-                                  prefetch=prefetch and not memory.shared_slot, keep=keep_packed)
+                                  self.record, prefetch=prefetch and not memory.shared_slot, keep=keep_packed)
         self.chunks = self._chunks()
 
     def _chunks(self):
@@ -608,7 +634,9 @@ class PIMSession:
     def _load_phase(self, phase):
         # phase 영역은 offset 0부터 겹쳐 쓰므로, phase가 바뀌면 target이 그 phase를 준비한다.
         # host 열을 채운 state 항목(AiMX descriptor chain)은 target이 _push_state로 보낸다.
+        start = time.perf_counter_ns()
         self.device.enter_phase(phase, self._push_state)
+        self.record("program_load", start, time.perf_counter_ns(), phase=phase)
         self.loaded_phase = phase
 
     def _push_state(self, entries):
@@ -633,8 +661,40 @@ class PIMSession:
         return outputs
 
     def enter_layer(self, plan):
-        """Upload the layer's group when it changes (the pack usually finished during the previous group)."""
-        self.loader.enter((plan.phase, self.memory.phases[plan.phase].group_of_layer[plan.index]))
+        """Upload the layer's group when it changes (the pack usually finished during the previous group).
+
+        With weight_upload "kernel" nothing is uploaded here; run_kernel uploads every kernel's weights."""
+        if self.weight_upload == "group":
+            self.loader.enter((plan.phase, self.memory.phases[plan.phase].group_of_layer[plan.index]))
+
+    def record(self, lane, start_ns, end_ns, **fields):
+        """One timeline event: start and end in perf_counter_ns (CLOCK_MONOTONIC on Linux, the same
+        clock on every thread). A background pack thread appends too; list.append is atomic."""
+        self.timeline.append({"lane": lane, "start_ns": start_ns, "end_ns": end_ns, **fields})
+
+    def _upload_kernel(self, kernel):
+        """weight_upload "kernel": pack the kernel's weight entries on the host, upload and free them."""
+        weights = [entry for entry in kernel.entries if entry.kind == WEIGHT]
+        if not weights:
+            return
+        key = (weights[0].phase, weights[0].group)
+        # 이 kernel의 weight 항목만 담는 table 구간. 같은 layer의 다른 kernel 항목은 구간 밖에 있다.
+        offset_start = min(entry.offset for entry in weights)
+        offset_stop = max(entry.offset + entry.bytes for entry in weights)
+        start = time.perf_counter_ns()
+        piece = (offset_start, offset_stop, self.device.pack(key, offset_start, offset_stop))
+        packed_at = time.perf_counter_ns()
+        self._push_piece(key, piece)
+        pushed_at = time.perf_counter_ns()
+        self._drop_piece(key, piece)
+        self.totals["pack_wall_ms"] += (packed_at - start) / 1e6
+        self.totals["upload_wall_ms"] += (pushed_at - packed_at) / 1e6
+        self.totals["weight_uploads"] += 1
+        self.totals["weight_pushes"] += 1
+        layer = weights[0].layer
+        self.record("pack_main", start, packed_at, phase=key[0], group=key[1], layer=layer, kernel=kernel.name,
+                    waited_background=False)
+        self.record("upload", packed_at, pushed_at, phase=key[0], group=key[1], layer=layer, kernel=kernel.name)
 
     def _weight_entries(self, key, start, stop):
         """The WEIGHT entries of layer group key in the table range [start, stop), by offset."""
@@ -771,6 +831,8 @@ class PIMSession:
             push_ms = (time.perf_counter_ns() - start) / 1e6
             self.totals["kv_push_ms"] += push_ms
             times["kv_push_ms"] += push_ms
+        if self.weight_upload == "kernel":
+            self._upload_kernel(kernel)
         for name, milliseconds in self.device.run(kernel, matrices, output).items():
             times[name] = times.get(name, 0.0) + milliseconds
         times["calls"] += 1

@@ -214,10 +214,14 @@ class MemoryTable:
     hosts: dict = field(default_factory=dict)
 
 
-def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot, kv_placements):
+def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot, kv_placements, max_slots,
+                even_groups):
     """Slots, groups and operand offsets of one phase area that starts at base.
 
     shared_slot puts every layer in one slot (groups = layers) even when all would fit.
+    max_slots, if given, bounds the slot count (layers per group) below what fits.
+    even_groups lowers a slot count below the layer count to the largest divisor of the
+    layer count, so every group holds the same number of layers.
     The state of a kernel that reads the key/value cache never shares a slot: every layer
     keeps its own (kv_kernel_state_bytes), whatever the slot count."""
     layers = sorted({requirement.layer for requirement in requirements})
@@ -237,7 +241,8 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot,
     scratch = input_bytes + output_bytes
     # slot 수와 상관없이 늘 놓이는 bytes
     fixed = sum(kv_kernel_state_bytes) + scratch
-    if not shared_slot and sum(layer_weight.values()) + sum(layer_state.values()) + fixed <= capacity_bytes:
+    if (not shared_slot and (max_slots is None or max_slots >= len(layers))
+            and sum(layer_weight.values()) + sum(layer_state.values()) + fixed <= capacity_bytes):
         slot_weight_bytes = tuple(layer_weight[layer] for layer in layers)
         slot_state_bytes = tuple(layer_state[layer] for layer in layers)
     else:
@@ -257,6 +262,11 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot,
                 f"{phase}: one layer does not fit one unit: it needs {layer_bytes} bytes, "
                 f"scratch {scratch} and cache-kernel state {sum(kv_kernel_state_bytes)}, "
                 f"the phase area has {capacity_bytes}")
+        if max_slots is not None:
+            slots = min(slots, max_slots)
+        if even_groups:
+            # 32 layer에 10 slot이 들어가면 8 slot (group 4개, group마다 8 layer)
+            slots = max(count for count in range(1, min(slots, len(layers)) + 1) if len(layers) % count == 0)
         if shared_slot:
             slots = 1
         slot_weight_bytes = (layer_weight[layers[0]],) * slots
@@ -305,11 +315,14 @@ def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot,
                        kv_state_end + scratch - base)
 
 
-def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None, kv_placements=None):
+def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None, kv_placements=None,
+                max_slots=None, even_groups=False):
     """The memory table that fits one unit.
 
     requirements maps each phase, in execution order, to its kernel requirements.
     shared_slot gives every phase one slot that all its layers take in turn.
+    max_slots, if given, bounds the slots of every phase (layers per group) below what fits.
+    even_groups makes every group of a phase hold the same number of layers (_plan_phase).
     The key/value cache regions are those the KEY/VALUE kernel operands read; a
     model without them has no cache on the device. The phases before the first one
     that reads the cache may use the whole unit. Every kernel is assumed to occupy
@@ -370,7 +383,7 @@ def plan_memory(resources, requirements, *, shared_slot=False, kv_row_bytes=None
     # 모든 phase가 offset 0부터 같은 영역을 번갈아 쓴다. cache를 처음 읽는 phase부터는 cache 아래에서 끝난다.
     phases = {phase: _plan_phase(phase, phase_requirements, 0,
                                  kv_base if index >= first_reader else resources.capacity_bytes, entries,
-                                 shared_slot, kv_placements)
+                                 shared_slot, kv_placements, max_slots, even_groups)
               for index, (phase, phase_requirements) in enumerate(requirements.items())}
     # cache 전 phase는 자기 영역만, 그 뒤 phase는 cache와 함께 담긴다.
     held = [layout.bytes + (kv_bytes if index >= first_reader else 0)
