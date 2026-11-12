@@ -16,7 +16,12 @@ two CSV files in <report-dir>, laid out like PIM-LLM's export_run_llm_breakdown.
   gemm.csv               one row per PIM partition, the mean of the warm requests
 --variant turns weight residency (S) and FX packing (P) on or off (VARIANTS); all keeps
 both, as without it. --config-source analytical gives every kernel class the config of
-analytical_configs.py, measured once instead of tuned.
+analytical_configs.py, measured once instead of tuned. --fastest-only selects the
+shortest-execution measured config of every class, --smallest-only the one with the fewest
+weight bytes, --layers-per-group bounds the layers of one weight group, --even-groups gives
+every weight group the same number of layers, and --weight-upload kernel uploads every
+kernel's weights right before it runs. timeline.json holds every request's events (CPU and PIM calls, weight pack and upload)
+with their start and end on one clock.
 """
 
 import argparse
@@ -108,11 +113,14 @@ class PartitionTimer:
 
     A kernel library resets pim_timing_ms when its host function is entered, so the
     forward hook reads it right after the call. Partitions keep their submodule name,
-    which is the same in every layer, so the totals sum over the layers.
+    which is the same in every layer, so the totals sum over the layers. events keeps
+    every call with its layer and its start and end (perf_counter_ns) for the timeline;
+    a PIM call also keeps its native stage times, which have no start of their own.
     """
 
     def __init__(self, plans):
         self.partitions = {}
+        self.events = []
         for plan in plans:
             for name, module in plan.graph.named_children():
                 kernels = [child for child in module.modules() if isinstance(child, PIMKernel)]
@@ -122,16 +130,21 @@ class PartitionTimer:
                 timing = None if kernel is None else (
                     (ctypes.c_double * len(NATIVE_STAGES)).in_dll(kernel.library, "pim_timing_ms"))
                 module.register_forward_pre_hook(self.start)
-                module.register_forward_hook(partial(self.stop, name, kernel, timing))
+                module.register_forward_hook(partial(self.stop, plan.index, name, kernel, timing))
 
     def reset(self):
         self.partitions = {}
+        self.events = []
 
     def start(self, module, args):
         self.started = time.perf_counter_ns()
 
-    def stop(self, name, kernel, timing, module, args, output):
-        elapsed = (time.perf_counter_ns() - self.started) / 1e6
+    def stop(self, layer, name, kernel, timing, module, args, output):
+        stopped = time.perf_counter_ns()
+        elapsed = (stopped - self.started) / 1e6
+        event = {"lane": "cpu" if kernel is None else "gemm", "layer": layer, "partition": name,
+                 "start_ns": self.started, "end_ns": stopped}
+        self.events.append(event)
         if name not in self.partitions:
             self.partitions[name] = {"where": "CPU", "calls": 0, "wall_ms": 0.0}
             if kernel is not None:
@@ -142,8 +155,11 @@ class PartitionTimer:
         record["calls"] += 1
         record["wall_ms"] += elapsed
         if kernel is not None:
-            for stage_name, value in zip(NATIVE_STAGES, timing, strict=True):
+            native = dict(zip(NATIVE_STAGES, timing, strict=True))
+            for stage_name, value in native.items():
                 record["native_ms"][stage_name] += value
+            event.update(kernel=kernel.name, mnk=list(kernel.shape), instances=kernel.instance_count,
+                         native_ms=native)
 
 
 def run_request(session, model, tokenizer, prompt, seq, timer):
@@ -160,17 +176,31 @@ def run_request(session, model, tokenizer, prompt, seq, timer):
     # layer 시간에는 그 layer 진입 때의 weight push(enter_layer)도 들어간다
     layer_ms = []
     layer_start = embedded_at
+    events = [{"lane": "host", "name": "tokenize", "start_ns": start, "end_ns": tokenized_at},
+              {"lane": "host", "name": "embedding", "start_ns": tokenized_at, "end_ns": embedded_at}]
 
     def after_layer(index, outputs):
         nonlocal layer_start
         now = time.perf_counter_ns()
         layer_ms.append((now - layer_start) / 1e6)
+        events.append({"lane": "layer", "layer": index, "start_ns": layer_start, "end_ns": now})
         layer_start = now
 
     hidden, cache = session.run_model("prefill", hidden, (), after_layer=after_layer)
     head_start = time.perf_counter_ns()
     token_id = model.lm_head(model.model.norm(hidden[:, -1, :])).argmax(dim=-1).item()
     token_ready = time.perf_counter_ns()
+    events.append({"lane": "host", "name": "head", "start_ns": head_start, "end_ns": token_ready})
+    # session의 pack·업로드 중 이 요청과 겹치는 것. 앞 요청 끝에 시작한 background pack은 시작이 음수가 된다.
+    events += [event for event in session.timeline if event["end_ns"] > start and event["start_ns"] < token_ready]
+    events += timer.events
+    # 시각은 요청 시작(tokenize 전)으로부터의 ms로 바꾼다
+    timeline = []
+    for event in events:
+        fields = {name: value for name, value in event.items() if name not in ("start_ns", "end_ns")}
+        timeline.append({**fields, "start_ms": (event["start_ns"] - start) / 1e6,
+                         "end_ms": (event["end_ns"] - start) / 1e6})
+    timeline.sort(key=lambda event: event["start_ms"])
     after = session.stats()
     transfers = {name: after[name] - before[name] for name in before}
 
@@ -218,6 +248,8 @@ def run_request(session, model, tokenizer, prompt, seq, timer):
         "breakdown": breakdown,
         "transfers": transfers,
         "partitions": partitions,
+        # report.json 대신 timeline.json에 쓴다 (run_llama)
+        "timeline": timeline,
     }
 
 
@@ -249,6 +281,8 @@ def run_llama(args, inductor_overrides, runtime_options):
         stationary=stationary, packing=packing, repeats={"prefill": args.prefill_repeats},
         prefetch=not args.no_prefetch,
         configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
+        fastest_only=args.fastest_only, smallest_only=args.smallest_only, max_slots=args.layers_per_group,
+        even_groups=args.even_groups, weight_upload=args.weight_upload,
     )
     compile_ms = (time.perf_counter_ns() - compile_start) / 1e6
     phase_names, phase_seconds = torch._dynamo.utils.compile_times(repr="csv", aggregate=True)
@@ -261,6 +295,7 @@ def run_llama(args, inductor_overrides, runtime_options):
         plans = session.plans["prefill"]
         timer = PartitionTimer(plans)
         requests = []
+        timelines = []
         # 측정 중에 재컴파일이 일어나면 TTFT에 컴파일이 섞이므로 오류를 낸다
         with torch._dynamo.config.patch(error_on_recompile=True):
             for index in range(args.repeat):
@@ -268,6 +303,8 @@ def run_llama(args, inductor_overrides, runtime_options):
                       flush=True)
                 requests.append(run_request(session, model, tokenizer, prompt, args.seq, timer))
                 request = requests[-1]
+                timelines.append({"request": index, "ttft_ms": request["ttft_ms"],
+                                  "events": request.pop("timeline")})
                 print(f"request={index} TTFT_ms={request['ttft_ms']:.3f} "
                       f"first_token_id={request['token_id']} text={request['token_text']!r}", flush=True)
                 print("  " + " ".join(f"{name}={value:.3f}" for name, value in request["breakdown"].items()),
@@ -296,6 +333,9 @@ def run_llama(args, inductor_overrides, runtime_options):
         "inductor_overrides": inductor_overrides, "runtime_options": options, "units": args.units,
         "variant": args.variant, "stationary": stationary, "packing": packing,
         "config_source": args.config_source,
+        "fastest_only": args.fastest_only, "smallest_only": args.smallest_only,
+        "layers_per_group": args.layers_per_group, "even_groups": args.even_groups,
+        "weight_upload": args.weight_upload, "prefetch": not args.no_prefetch,
         "omp_num_threads": os.getenv("OMP_NUM_THREADS", ""),
         "torch_threads": torch.get_num_threads(),
         "versions": {"torch": torch.__version__, "triton": triton.__version__},
@@ -323,8 +363,23 @@ def run_llama(args, inductor_overrides, runtime_options):
             for index, request in enumerate(requests)]
     write_csv(args.report_dir / "forward_breakdown.csv", rows + [mean_row("warm_mean", rows[1:])])
     write_csv(args.report_dir / "gemm.csv", gemm_rows([request["partitions"] for request in requests[1:]]))
+    (args.report_dir / "timeline.json").write_text(json.dumps({
+        "clock": "time.perf_counter_ns (CLOCK_MONOTONIC), every thread",
+        "origin": "start_ms and end_ms count from the request start, before tokenization",
+        "lanes": {
+            "host": "tokenize, embedding, head (main thread)",
+            "layer": "one decoder layer, from the end of the previous layer (weight upload at layer entry inside)",
+            "cpu": "one CPU partition call (main thread)",
+            "gemm": "one PIM partition call (main thread); native_ms holds its stage times, which have no "
+                    "start of their own; with weight_upload kernel the call also holds the kernel's pack and upload",
+            "pack_main": "weight pack on the main thread, or the wait for the background pack (waited_background)",
+            "pack_background": "weight pack of the next group on the background thread",
+            "upload": "weight upload to MRAM (main thread)",
+        },
+        "requests": timelines,
+    }, indent=1, allow_nan=False) + "\n", encoding="utf-8")
     print(f"Execution report saved to {(args.report_dir / 'report.json').resolve()} "
-          f"(+ forward_breakdown.csv, gemm.csv)", flush=True)
+          f"(+ forward_breakdown.csv, gemm.csv, timeline.json)", flush=True)
 
 
 def main(description, inductor_overrides, runtime_options):
@@ -351,7 +406,21 @@ def main(description, inductor_overrides, runtime_options):
     parser.add_argument("--prefill-repeats", type=int, default=1)
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
+    parser.add_argument("--fastest-only", action="store_true",
+                        help="select only the shortest-execution measured config of every kernel class")
+    parser.add_argument("--smallest-only", action="store_true",
+                        help="select only the measured config with the fewest weight bytes of every kernel class")
+    parser.add_argument("--layers-per-group", type=int, default=None,
+                        help="bound the layers of one weight group (slots) below what fits one bank")
+    parser.add_argument("--even-groups", action="store_true",
+                        help="lower the layers of one weight group to the largest divisor of the layer count "
+                             "that fits, so every group holds as many layers")
+    parser.add_argument("--weight-upload", choices=("group", "kernel"), default="group",
+                        help="group: upload a layer group when it is entered; kernel: pack and upload every "
+                             "kernel's weights right before it runs (needs --variant base or P)")
     args = parser.parse_args()
+    if args.fastest_only and args.smallest_only:
+        parser.error("--fastest-only and --smallest-only each pick one config per class; pass one")
     if args.repeat < 2:
         parser.error("--repeat must be at least 2: one cold and one warm request")
 

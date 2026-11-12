@@ -26,6 +26,10 @@ Compile and resource open/close are excluded. --units sets the DPU count (2048 a
 (upmem_workloads.VARIANTS); without S the cache stays on the host and every decode step
 sends it as an operand, and all keeps both, as without it. --config-source analytical gives
 every kernel class the config of analytical_configs.py, measured once instead of tuned.
+--decode-rule picks the decode configs only (the prefill keeps the default selection): optimal
+is the default selection, fastest the shortest-execution measured config of every decode class,
+smallest the one with the fewest weight bytes. --even-groups gives every weight group of a
+phase the same number of layers.
 
   ../cmd.sh benchmark_model_llama_generate.py --checkpoint <dir> --prompt-file prompt.txt \\
       --report-dir <dir> --local-capacity-limit-bytes <bytes>
@@ -114,6 +118,11 @@ def main():
                         help="autotune: measured search per kernel class; analytical: analytical_configs.py")
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
+    parser.add_argument("--decode-rule", choices=("optimal", "fastest", "smallest"), default="optimal",
+                        help="how the decode configs are picked; the prefill keeps the default selection")
+    parser.add_argument("--even-groups", action="store_true",
+                        help="lower the layers of one weight group to the largest divisor of the layer count "
+                             "that fits, so every group holds as many layers")
     args = parser.parse_args()
     stationary, packing = VARIANTS[args.variant]
     logging.basicConfig(level=logging.INFO)
@@ -158,6 +167,8 @@ def main():
             max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
             stationary=stationary, packing=packing, prefetch=not args.no_prefetch,
             configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
+            fastest_only=args.decode_rule == "fastest", smallest_only=args.decode_rule == "smallest",
+            rule_phases=("decode",), even_groups=args.even_groups,
         )
         compile_report = compiled.report
         memory = compiled.session.memory
@@ -274,7 +285,7 @@ def main():
         "kv": args.kv, "prompt_tokens": args.prompt_tokens, "max_new_tokens": args.max_new_tokens,
         "run_steps": run_steps, "cache_positions": capacity, "kv_tail": tail,
         "units": args.units, "variant": args.variant, "stationary": stationary, "packing": packing,
-        "config_source": args.config_source,
+        "config_source": args.config_source, "decode_rule": args.decode_rule, "even_groups": args.even_groups,
         "kv_cache_location": "device (scales on the host)" if stationary else "host", "kv_cache_dtype": "int8",
         "device_kv_bytes": memory.kv_bytes,
         "first_step_kv_push_ms": decode_kv_push_ms[0],
