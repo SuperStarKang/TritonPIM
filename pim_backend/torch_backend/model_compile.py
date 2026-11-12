@@ -563,18 +563,35 @@ def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, 
               f"{kernel_class.count * (request_ms(fastest) - request_ms(chosen)):+.2f} ms per layer", flush=True)
 
 
-def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, concat):
+def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, concat, fastest_only,
+                 smallest_only):
     """Packing and one config per class for the layers of one phase.
 
     capacity_bytes is what one unit has for the phase area (below the key/value cache
     once a phase reads it);
     one request runs the phase repeats times. concat False keeps every class of
-    concatenated weights (fx_packing rule (2)) separated.
+    concatenated weights (fx_packing rule (2)) separated. fastest_only keeps, for every
+    class, only the measured candidate with the shortest execution time (the report's
+    fastest), so the selection decides only the packing and the memory plan. smallest_only
+    keeps the measured candidate with the fewest weight and state bytes (then the fewest
+    input and output bytes, then the shortest execution time).
     """
+    if fastest_only and smallest_only:
+        raise ValueError("fastest_only and smallest_only each keep one candidate per class; pass one")
     start = time.perf_counter_ns()
     classes = tuned["classes"]
     members = tuned["members"]
     candidates = tuned["candidates"]
+    if fastest_only:
+        selectable = {key: [min(measured, key=lambda candidate: candidate.execution_ms)]
+                      for key, measured in candidates.items()}
+    elif smallest_only:
+        selectable = {key: [min(measured, key=lambda candidate: (
+                          candidate.footprint.weight + candidate.footprint.state,
+                          candidate.footprint.input + candidate.footprint.output, candidate.execution_ms))]
+                      for key, measured in candidates.items()}
+    else:
+        selectable = candidates
     assignment = dict(tuned["assignment"])
     packed_classes = [kernel_class for kernel_class in classes if kernel_class.origin is not None]
     # concat False면 weight를 이어 붙인 class(규칙 ②, 축 n)는 나눈 쪽만 고른다.
@@ -592,7 +609,7 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
                          else [kernel_class]):
                 parts.setdefault(part.key, []).append(part)
         counts = {key: sum(part.count for part in group) for key, group in parts.items()}
-        selection = select_configs(counts, candidates, capacity_bytes,
+        selection = select_configs(counts, selectable, capacity_bytes,
                                    layers=layers, repeats=repeats, stationary=stationary)
         packing.append({"separated": [key.label() for key in separated],
                         "layer_ms": None if selection is None else selection[0],
@@ -627,7 +644,8 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
 def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtime_options=None,
                   cache_path=DEFAULT_CACHE_PATH, max_benchmarks=20, max_generations=10,
                   warmup=1, repeat=3, seed=0, packing=True, stationary=True, concat=True,
-                  keep_packed=False, prefetch=True, configs=None):
+                  keep_packed=False, prefetch=True, configs=None, fastest_only=False, smallest_only=False,
+                  rule_phases=None, max_slots=None, even_groups=False, weight_upload="group"):
     """Compile time of a model whose layers share one structure in every phase; the session runs it.
 
     phases maps each phase name, in execution order, to (layers, example_inputs). kv_inputs
@@ -658,6 +676,12 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     previous phase) computes (PIMSession.compile). configs maps a
     kernel class label (KernelKey.label) to the config of that class: step 2 then measures
     that config once instead of tuning, and a class missing from it raises KeyError.
+    fastest_only gives step 4 only the shortest-execution candidate of every class, smallest_only
+    only the candidate with the fewest weight bytes (select_phase); rule_phases, if given, names the
+    phases they apply to (the others keep every candidate). max_slots bounds the slots of
+    every phase, the layers of one group, and even_groups gives every group the same number of
+    layers (plan_memory). weight_upload "kernel" (stationary False only) uploads every kernel's
+    weights right before it runs instead of a group at layer entry (PIMSession.compile).
     """
     if not stationary and kv_inputs is not None:
         raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
@@ -679,9 +703,13 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
                       for index, phase in enumerate(phases)}
     print(f"[model compile] key/value cache bound {kv_bytes} bytes per unit; phase areas "
           f"{capacity_bytes}", flush=True)
+    if rule_phases is not None and not set(rule_phases) <= set(phases):
+        raise ValueError(f"rule_phases {rule_phases} are not all phases of {list(phases)}")
+    ruled = set(phases) if rule_phases is None else set(rule_phases)
     choices = {phase: select_phase(phase, tuned[phase], capacity_bytes[phase], layers=len(tuple(layers)),
                                    repeats=1 if repeats is None else repeats[phase], stationary=stationary,
-                                   concat=concat)
+                                   concat=concat, fastest_only=fastest_only and phase in ruled,
+                                   smallest_only=smallest_only and phase in ruled)
                for phase, (layers, _) in phases.items()}
 
     def configure_with(choice):
@@ -698,7 +726,8 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     torch._dynamo.reset()
     session.compile({phase: (layers, example_inputs, configure_with(choices[phase]))
                      for phase, (layers, example_inputs) in phases.items()}, kv_inputs=kv_inputs,
-                    packing=packing, stationary=stationary, keep_packed=keep_packed, prefetch=prefetch)
+                    packing=packing, stationary=stationary, keep_packed=keep_packed, prefetch=prefetch,
+                    max_slots=max_slots, even_groups=even_groups, weight_upload=weight_upload)
     for phase, plans in session.plans.items():
         classes = choices[phase]["classes"]
         # packing 판단을 반영한 layer가 측정한 class와 같은 kernel들로 나뉘었는지 확인한다.
@@ -761,6 +790,9 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
         "packing": packing, "stationary": stationary, "concat": concat, "keep_packed": keep_packed,
         "prefetch": prefetch,
         "fixed_configs": configs is not None,
+        "fastest_only": fastest_only, "smallest_only": smallest_only,
+        "rule_phases": None if rule_phases is None else list(rule_phases), "max_slots": max_slots,
+        "even_groups": even_groups, "weight_upload": weight_upload,
         "memory": {"kv_bytes": memory.kv_bytes, "kv_base": memory.kv_base, "kv_bytes_bound": kv_bytes,
                    "phase_capacity_bytes": capacity_bytes,
                    "kv_regions": [{"layer": entry.layer, "kind": entry.kind, "offset": entry.offset,
