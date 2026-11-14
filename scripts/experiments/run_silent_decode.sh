@@ -21,7 +21,8 @@
 #       base-fpga 0과 variant all은 이름에 넣지 않는다.
 #   step_breakdown.csv(mean_after_first 행의 step_ms), gemm.csv, attention.csv, log.txt
 #   (autotune_cache.json은 s<seq>/에 있다)
-# --keep-packed의 Llama-2는 BF16으로 저장한 checkpoint 사본($MODELS_DIR/Llama-2-7b-hf-bf16)이 있어야 한다.
+# --keep-packed의 Llama-2는 원본 checkpoint를 읽는다. RAM이 30 GB인 서버에서는 checkpoint를 고르는 곳의
+# 주석을 풀어 BF16 사본($MODELS_DIR/Llama-2-7b-hf-bf16)을 읽게 한다.
 # 예:
 #   run_silent_decode.sh --fpgas 4,8 --seq 128,256,512,1024
 #   run_silent_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed     -> decode/<model>/f1_fpga1_keep/s1024
@@ -83,11 +84,12 @@ for fpgas in ${fpgas_list//,/ }; do
       qwen3) checkpoint=Qwen3-8B ;;
       *) echo "model must be llama2, llama3 or qwen3: $model" >&2; exit 1 ;;
     esac
-    # 보관한 image와 checkpoint가 host RAM(30 GB)에 함께 있어야 한다. FP16 checkpoint(Llama-2)는 BF16으로
-    # 바꿀 때 메모리로 복사되므로 BF16 사본을 읽는다. BF16 checkpoint는 파일 mmap이라 밀려날 수 있다.
-    if [ -n "$keep_packed" ] && [ $model = llama2 ]; then
-      checkpoint=Llama-2-7b-hf-bf16
-    fi
+    # 보관한 image와 checkpoint가 host RAM에 함께 있어야 한다. FP16 checkpoint(Llama-2)는 BF16으로
+    # 바꿀 때 메모리로 복사된다. RAM이 30 GB인 서버에서 --keep-packed를 쓰면 아래 주석을 풀어 BF16 사본을
+    # 읽는다(BF16 checkpoint는 파일 mmap이라 밀려날 수 있다). 지금은 RAM이 충분한 서버용으로 원본을 읽는다.
+    # if [ -n "$keep_packed" ] && [ $model = llama2 ]; then
+    #   checkpoint=Llama-2-7b-hf-bf16
+    # fi
     for seq in ${seqs//,/ }; do
       for variant in ${variants//,/ }; do
         name=f$fpgas

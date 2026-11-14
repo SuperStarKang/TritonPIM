@@ -94,8 +94,9 @@ FPGA 개수 × 모델 × 길이 × 구성을 차례로 돈다. 옵션 전체와 
 ./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 1 --base-fpga 1 --steps 4 --keep-packed
 ```
 
-`--keep-packed`의 Llama-2는 BF16으로 저장한 checkpoint 사본(`$MODELS_DIR/Llama-2-7b-hf-bf16`)을 읽는다
-(보관한 image와 checkpoint가 host RAM에 함께 있어야 한다).
+`--keep-packed`의 Llama-2는 원본 checkpoint를 읽는다(보관한 image와 checkpoint가 host RAM에 함께 있어야 한다).
+RAM이 30 GB인 서버에서는 `run_silent_decode.sh`에서 checkpoint를 고르는 곳의 주석을 풀어
+BF16으로 저장한 사본(`$MODELS_DIR/Llama-2-7b-hf-bf16`)을 읽게 한다.
 
 autotune cache가 결과 폴더에 저장되므로, 같은 폴더로 다시 돌리면 탐색 없이 측정만 한다. 수렴 곡선을 다시 얻거나 새로 튜닝하려면 폴더를 지우고 실행한다.
 
