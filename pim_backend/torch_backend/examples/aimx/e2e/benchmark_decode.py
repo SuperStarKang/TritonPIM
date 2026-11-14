@@ -35,8 +35,10 @@ Every step of the free run is split as a UPMEM benchmark_model_llama_generate.py
 sends the prompt cache and checks the cache layout once), step_ms in PIM-LLM's items h2d
 (weight pack + push, runs waiting for a background pack, desc_h2d, h2d, h2d_const), pim (invoke), d2h and
 cpu (the rest, the cache push included as on UPMEM), their shares, then every breakdown item as detail_* (they add up to
-step_ms). gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have
-one row per PIM kernel, summed over the layers and averaged over the steps after the first.
+step_ms), then the parts of detail_weight_upload_ms outside that sum: weight_concat_ms (torch.cat),
+weight_pack_ms (packing or waiting for a background pack) and weight_push_ms (uploading).
+gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have one row per PIM kernel,
+summed over the layers and averaged over the steps after the first.
 
   python benchmark_decode.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
       --prompt-tokens 1024 --new-tokens 33 --layers 4 --report-dir decode_report
@@ -246,7 +248,10 @@ def main():
         rows.append({"step": index, "position": args.prompt_tokens + index, "step_ms": ms, "layers_ms": layers_ms,
                      **items, **{"detail_" + name: value for name, value in detail.items()},
                      # detail_weight_upload_ms 안의 torch.cat 시간이라 detail 합에는 따로 더하지 않는다
-                     "weight_concat_ms": counter["concat_ms"]})
+                     "weight_concat_ms": counter["concat_ms"],
+                     # detail_weight_upload_ms를 pack(기다린 시간 포함)과 push로 나눈 값이라 detail 합에는 더하지 않는다
+                     "weight_pack_ms": counter["pack_wall_ms"],
+                     "weight_push_ms": counter["upload_wall_ms"]})
     names = [name for name in rows[0] if name not in ("step", "position")]
     rows.append({"step": "mean_after_first", "position": "",
                  **{name: statistics.mean(row[name] for row in rows[1:]) for name in names}})
