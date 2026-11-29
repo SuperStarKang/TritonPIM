@@ -1,14 +1,16 @@
 # UPMEM analytical config: 수식과 도출
 
 측정 없이 kernel class마다 config 하나를 정하는 규칙이다. autotuning과 같은 e2e를 config 출처만
-바꿔 비교하려고 만들었다(`--config-source analytical`).
+바꿔 비교하려고 만들었다(`--config-source analytical`). 대상은 weight GEMM, attention activation
+GEMM(prefill), decode weight GEMV다. decode에서 장치의 key/value cache를 읽는 GEMV(cache GEMV)는
+대상이 아니다. 그 config는 target의 cache 규칙이 정하고 compile_model이 탐색 경로로 측정한다(7.5절).
 
 | 항목 | 값 |
 |---|---|
 | 모델 | Llama-2-7B, Llama-3-8B, W8A8 (int8 × int8 → int32) |
-| phase | prefill 1024 token, decode (cache 1024 + 128 = 1152 위치) |
+| phase | prefill 1024 token, decode (prompt 1024 + 생성 128 token → cache capacity 2048 위치, 7.5절) |
 | 장치 | DPU 2048개, tasklet 16, WRAM Block Group 한도 46,680 B, MRAM 62,914,560 B (60 MiB) |
-| 코드 | [analytical_configs.py](../pim_backend/torch_backend/examples/upmem/analytical_configs.py) (`KernelKey.label()` → `PIMConfig`), `compile_model(configs=)` |
+| 코드 | [analytical_configs.py](../pim_backend/torch_backend/examples/upmem/analytical_configs.py) (`KernelKey.label()` → `PIMConfig`, cache GEMV entry 없음), `compile_model(configs=)` |
 
 ---
 
@@ -17,12 +19,23 @@
 **내용**
 
 문제의 축 크기와 config의 네 계층을 아래 기호로 쓴다. GEMV(decode의 M=1 GEMM)는 출력 feature를 M,
-축소 축을 K로 두는 matvec이고 n축 값은 모두 1이다.
+축소 축을 K로 두는 matvec 문제(`PIMProblem.matvec`)이고 n축 값은 모두 1이다. 문제와 config의 의미는
+이것 하나지만, 50aae02부터 device 계산 leaf는 compile된 행렬의 연속 축에 따라 갈린다. 축소 축이 연속이면
+`linalg.matvec`(행렬 `[M, K]`), 출력 축이 연속이면 `linalg.vecmat`(행렬 `[K, M]`)이다. Llama 예제의 decode
+weight GEMV는 모두 vecmat이고, cache GEMV는 QK가 matvec, SV가 vecmat이다.
 
 **근거**
 
 - [types.py](../pim_backend/autotuner/types.py) `PIMConfig`, `pim_hierarchy`.
 - [execution.py](../pim_backend/torch_backend/execution.py) `gemm_problem`: m = 1인 GEMM은 matvec(n, k)가 된다.
+- [lowering.py](../pim_backend/torch_backend/lowering.py) `generate_pim_gemv_template`: 행렬의 출력 축
+  stride가 1이고 k 축 stride가 1이 아니면 vecmat이다.
+- [llama_workloads.py](../pim_backend/torch_backend/examples/upmem/e2e/llama_workloads.py)
+  `CheckpointInt8Linear`: weight를 `[K, N]` 연속으로 저장한다. decode의 `x[1, K] @ W[K, N]`에서 행렬의 연속 축은
+  출력 축 N이다. packing으로 이어 붙인 weight(`ConcatenatedWeight`)도 `PIMKernel.prepare`가 연속 `[K, N]`
+  배치로 compile한다.
+- `PIMKernel.prepare`: 전치 cache operand(QK의 K^T)는 cache window `[위치, head_dim]`의 전치 view로 compile하므로
+  연속 축이 축소 축(head_dim)이다 → matvec. SV의 V window `[위치, head_dim]`은 출력 축(head_dim)이 연속 → vecmat.
 
 **예시**
 
@@ -44,16 +57,19 @@
 
 **내용**
 
-config는 아래 계층 산술을 거쳐 round 수와 slot 크기가 정해진다. 그다음 정적 제약(V1~V8)을 모두
+config는 아래 계층 산술을 거쳐 round 수와 slot 크기가 정해진다. 그다음 정적 제약(V1~V9)을 모두
 통과해야 한다. analytical config는 측정 전에 `ConstraintEngine.check`에 model-kernel 제약을 더해
-검사하고, 통과하지 못하면 이유를 담아 예외를 낸다.
+검사하고(V1~V7, V9), 통과하지 못하면 이유를 담아 `ValueError`를 낸다. V8은 layer를 compile할 때
+검사한다(2.1절).
 
 **근거**
 
 - [constraints.py](../pim_backend/autotuner/constraints.py) `ConstraintEngine.check` (V1~V5).
-- [model_policy.py](../pim_backend/torch_backend/model_policy.py) `kernel_constraint` (V6, V7).
-- [execution.py](../pim_backend/torch_backend/execution.py) `select_layer_config` (V8).
+- [model_policy.py](../pim_backend/torch_backend/model_policy.py) `kernel_constraint` (V6, V7, V9).
+- [execution.py](../pim_backend/torch_backend/execution.py) `select_layer_config` (V8, 그리고 V9를 한 번 더).
 - [model.py](../pim_backend/autotuner/model.py) `UPMEMModel.group_reason`: tasklet은 출력 m 행을 똑같이 나눈다.
+- [model.py](../pim_backend/autotuner/model.py) `UPMEMModel.resident_operand_reason`: cache GEMV의 config가
+  `resident_operand_config`와 같아야 한다(V9, 7.5절).
 
 **예시**
 
@@ -72,9 +88,45 @@ E_a      = B_a · G_a · T_a
 | V3 | WRAM: matmul a_m·a_k + a_k·a_n + 4·a_m·a_n ≤ 46,680, GEMV a_m·a_k + a_k + 4·a_m ≤ 46,680 |
 | V4 | MRAM: kernel 하나의 A + B + C slot ≤ 62,914,560 |
 | V5 | U ≤ 2048 |
-| V6 | weight·kv kernel은 Π rounds = 1, activation kernel은 Π rounds ≤ 4 |
-| V7 | kv kernel은 I·U ≤ 2048 |
-| V8 | batch round = ⌈I / ⌊2048 / U⌋⌉ (kv kernel은 1이어야 함) |
+| V6 | weight·cache kernel(label `weight`, `kv`)은 Π rounds = 1, activation kernel은 Π rounds ≤ 4 |
+| V7 | cache kernel은 I·U ≤ 2048 |
+| V8 | 함께 도는 instance 수 = min(I, ⌊2048 / U⌋), batch round = ⌈I / 함께 도는 instance 수⌉. weight kernel은 I = 1이고 Π rounds = 1, cache kernel은 Π rounds = 1이고 batch round = 1 |
+| V9 | cache kernel의 config = `UPMEMModel.resident_operand_config` (`resident_operand_reason`, 7.5절) |
+
+### 2.1 compile_model에서의 검사와 측정
+
+**내용**
+
+`--config-source analytical`이면 예제가 `ANALYTICAL_CONFIGS`를 `compile_model(configs=...)`로
+넘긴다. compile_model은 weight·activation class마다 그 label의 config를 고정 config로 쓴다. 탐색하지
+않고 한 번 측정해 실행 시간, 업로드 시간, footprint를 얻으며, 이 값으로 packing과 memory plan을 고르는
+과정(`select_phase`)은 autotune과 같다. cache GEMV class는 configs를 보지 않고 탐색한다(7.5절).
+
+**근거**
+
+- 예제: `upmem_workloads.py`(prefill, `run_upmem.py`가 부름), `e2e/benchmark_model_llama_generate.py`
+  (prefill + decode). 둘 다 `configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None`.
+- [model_compile.py](../pim_backend/torch_backend/model_compile.py) `tune_phase`:
+  `fixed=None if configs is None or kernel_class.key.has_kv else configs[kernel_class.key.label()]`.
+- `tune_kernel_class`의 fixed 경로: `ConstraintEngine.check`(model-kernel 제약 포함) → 거부면
+  `ValueError` → cache에 그 config 기록이 없으면 한 번 측정해 저장 → 후보는 그 config 하나.
+- `select_layer_config`는 `PIMSession.compile` → `PIMKernel.prepare`에서 compile spec(DPU 수 =
+  `compile_model`의 `units`)으로 불린다. 장치를 열기 전이다.
+
+**예시**
+
+```text
+시점: compile_model, 장치를 열기 전 (측정은 class마다 별도 프로세스가 장치를 연다)
+ 1 tune_phase         phase마다 첫 layer → kernel class (packed class는 member class 먼저)
+ 2 class마다          cache GEMV class → tune_kernel_class(fixed=None): 탐색 (7.5절)
+                      그 밖            → fixed = ANALYTICAL_CONFIGS[label]
+                                         label이 없으면 KeyError (예: prefill seq ≠ 1024)
+                                         V1~V7 위반이면 ValueError
+                                         cache에 기록이 없으면 1회 측정 (실행 시간, 업로드 시간, footprint)
+ 3 kv_bytes_bound     cache GEMV 측정 후보의 cache bytes로 decode의 cache 영역 예약
+ 4 select_phase       class마다 후보 하나(고정 config) → pack/separate 조합과 memory plan만 고른다
+ 5 PIMSession.compile layer마다 select_layer_config가 V1~V5, V8, V9를 다시 검사 → 위반이면 ValueError
+```
 
 ---
 
@@ -106,7 +158,7 @@ P 상한: P_a ≤ 2^(ν₂(X_a) − 4)     (e_a = X_a / P_a가 16의 배수)
 |---|---|---|
 | 1024 | 2¹⁰ | 64 |
 | 4096 | 2¹² | 256 |
-| 1152 (decode 위치) | 2⁷·9 | 8 |
+| 2048 (decode cache capacity, 7.5절) | 2¹¹ | 128 |
 | 6144 | 2¹¹·3 | 128 |
 | 11008 | 2⁸·43 | 16 |
 | 11264 | 2¹⁰·11 | 64 |
@@ -179,12 +231,19 @@ A_slot = E_m·E_k      B_slot = E_k·E_n      C_slot = 4·E_m·E_n          (int
 weight GEMM     weight = B_slot = K·N / (P_n·P_k) = K·N·P_m / 2048,   input = A_slot,   output = C_slot
 activation GEMM input  = A_slot + B_slot,                               output = C_slot
 GEMV weight     weight = A_slot = M·K / 2048                            (P_n = 1이라 복제 없음)
-kv GEMV         kv     = cache operand slot
+cache GEMV      kv     = cache operand의 Execution Tile = 4,096 B (QK, SV 각각, 7.5절)
 
 scratch  S = max(input) + max(output)                    (phase 안의 모든 kernel)
 prefill  L · Σ_c n_c·weight_c + S ≤ 62,914,560           (n_c: layer 하나에 있는 class c의 kernel 수)
-decode   L · Σ_c n_c·weight_c + S ≤ 62,914,560 − KV,    KV = L · Σ_c n_c·kv_c
+decode   L · Σ_c n_c·weight_c + S ≤ 62,914,560 − KV,    KV = L · Σ_c n_c·kv_c = 32 · (4,096 + 4,096) = 262,144
 ```
+
+compile_model은 decode 선택 전에 KV를 `kv_bytes_bound`로 예약한다. cache class마다
+`⌈L / kv_layers_per_area⌉ × n_c × 측정 후보 중 최대 kv bytes`를 더하며, UPMEM의 `kv_layers_per_area`는
+1이다. cache를 처음 읽는 phase(decode)부터 phase 영역은 62,914,560 − KV이고, 그 앞 phase(prefill)는
+62,914,560 전부를 쓴다(`compile_model`). cache GEMV의 측정 후보는 하나뿐이므로(7.5절) 예약값과 실제
+배치값이 같다. 2026-11-07 실행 보고(`TritonPIM/results/upmem/token_sweep/llama3/d2048/s128_n1024/report.json`)의
+`kv_bytes`, `kv_bytes_bound`가 모두 262,144다.
 
 | 모델 | layer당 weight (P_m = 1, DPU당) | 32 layer, P_m = 1 | 평균 P_m 상한 |
 |---|---|---|---|
@@ -359,26 +418,56 @@ J(P_k) = 2048·K / P_k + (2·P_k − 1)·4M,      P_k* = √(256·K / M)
 | L3 gate/up member (14336, 4096) | 8.6 | P_m ≤ 128 → P_k ≥ 16 | (128, 1, 16) | (112, 256) | 2,301,952 |
 | L3 down (4096, 14336) | 29.9 | P_k ≤ 128 | (64, 1, 32) | (64, 448) | 1,949,696 |
 
-### 7.5 decode kv GEMV (cache 상주, head 32개)
+### 7.5 decode cache GEMV (cache 상주, head 32개): analytical 대상이 아님
 
 **내용**
 
-head당 U = 64, 1 round, padding 0을 동시에 만족하는 P는 하나뿐이다.
+장치의 cache를 읽는 두 GEMV(QK: query × K^T, SV: 확률 × V)는 5660fb9부터 `ANALYTICAL_CONFIGS`에 entry가
+없다. compile_model은 `configs`를 주어도 이 두 class를 탐색하고, 탐색의 initial 후보에
+`UPMEMModel.resident_operand_config`를 넣는다. V9가 그 밖의 후보를 모두 거부하므로 측정 후보도, 선택도 그
+config 하나다. 이 config는 cache 배치 규칙에서 나온다. head 하나에 DPU 64개를 두고 위치 p를 그 head의 DPU
+(p mod 64)에 한 행씩(폭 1) 놓으므로, DPU 하나가 맡는 위치들이 Execution Tile 하나이고 round는 1이다
+([KV cache 공통 규칙](KVCache_Common.md) §7).
 
 **근거**
 
-- QK (M = 1152 위치, K = 128): P_m ≤ 8 (1152 = 2⁷·9), P_k ≤ 8 (128 / 16) → P_m·P_k = 64이면 (8, 8)뿐이다.
-- PV (M = 128, K = 1152): P_m ≤ 8, P_k ≤ 8 → (8, 8)뿐이다.
+- [analytical_configs.py](../pim_backend/torch_backend/examples/upmem/analytical_configs.py) docstring:
+  cache GEMV는 target의 cache 규칙(`UPMEMModel.resident_operand_config`)을 따르고 entry를 두지 않는다.
+- [model_compile.py](../pim_backend/torch_backend/model_compile.py) `tune_phase`(cache class는 `fixed=None`),
+  `tune_kernel_class`(cache class의 initial에 `resident_operand_config`).
+- [model.py](../pim_backend/autotuner/model.py) `UPMEMModel.kv_flush_positions`, `kv_capacity_unit`,
+  `resident_operand_config`(`KV_GROUP = 16`), `resident_operand_reason`.
+- [llama_generation.py](../pim_backend/torch_backend/examples/upmem/e2e/llama_generation.py) `kv_plan`:
+  instance는 query head(`num_attention_heads` = 32)이고, capacity는 prompt + 생성 token 수를
+  `kv_capacity_unit`의 배수로 올린 값이다. `LlamaDecodeLayer`는 query head마다 GEMV 하나를 내고(GQA도
+  query head h가 KV head h // group을 읽음), fx_packing은 GEMV 수(32)가 DPU 수 이하인 UPMEM에서 이들을
+  묶지 않는다.
+- 실행 보고(2026-11-07, `TritonPIM/results/upmem/token_sweep/llama3/d2048/s128_n1024/report.json`): 두 cache class 모두
+  `measured` 1, `selected.config`가 아래 표와 같고 `footprint.kv` 4,096, `memory.kv_bytes` 262,144다.
 
 **예시**
 
-| class | P | e | kv slot (B/DPU) | J (B, 32 head) |
-|---|---|---|---|---|
-| kv (1,1152,128)×32 | (8, 1, 8) | (144, 16) | 2,304 | 32·(8·128 + 15·4608) = 2,244,608 |
-| kv (1,128,1152)×32 | (8, 1, 8) | (16, 144) | 2,304 | 32·(8·1152 + 15·512) = 540,672 |
+```text
+instance I            = query head 32개 (Llama-2, Llama-3 모두)
+head당 DPU U          = kv_flush_positions(32) = 2048 / 32 = 64
+capacity 단위         = kv_capacity_unit(32)   = KV_GROUP 16 × 64 = 1024
+capacity              = ⌈(1024 + 128) / 1024⌉ × 1024 = 2048
+                        (1152처럼 1024의 배수가 아닌 위치 수를 주면 resident_operand_config가 ValueError)
+DPU당 위치            = 2048 / 64 = 32 = Group 16 위치 × Tile 2
+```
 
-KV = 32 layer × (2,304 + 2,304) = 147,456 B/DPU이다. decode weight는 Llama-2 3,194,880 B, Llama-3
-3,407,872 B/DPU라서 용량의 6% 아래다.
+| class (label) | 문제 | config `PIMConfig(B, G, T, P)` | a | E | WRAM (V3) | cache B/DPU |
+|---|---|---|---|---|---|---|
+| QK `kv aten._int_mm.default (1, 2048, 128) x32 int8` | matvec, M = 2048 위치, K = 128, 전치 cache | (8,1,16, 2,1,8, 2,1,1, 64,1,1) | (16, 1, 128) | (32, 1, 128) | 16·128 + 128 + 4·16 = 2,240 | 32·128 = 4,096 |
+| SV `kv aten._int_mm.default (1, 128, 2048) x32 int8` | matvec(device leaf는 vecmat), M = 128, K = 2048 위치 | (8,1,16, 16,1,1, 1,1,2, 1,1,64) | (128, 1, 16) | (128, 1, 32) | 128·16 + 16 + 4·128 = 2,576 | 128·32 = 4,096 |
+
+두 config 모두 V1(QK: G_k = 8 ≤ ⌈128/16⌉, P_m = 64 = tiles_m; SV: G_m = 16 ≤ ⌈128/8⌉, P_k = 64 = tiles_k),
+V2(a_m = 16, 128), V6(round 1), V7(I·U = 32·64 = 2048)을 만족한다.
+
+KV = 32 layer × (4,096 + 4,096) = 262,144 B/DPU이다. decode weight는 Llama-2 3,194,880 B, Llama-3
+3,407,872 B/DPU라서 KV와 더해도 용량의 6% 아래다((3,407,872 + 262,144) / 62,914,560 ≈ 5.8%).
+capacity가 바뀌면 Tile과 cache bytes만 바뀐다. 예: 생성 2048 token이면 capacity 3072, Tile 3, cache
+6,144 B/DPU, KV 393,216 B/DPU.
 
 ---
 
@@ -414,13 +503,11 @@ prefill:
 | L3 (1024,14336,4096) member | (8,2,4) | (1,7,32) | (16,64,2) | 14,336 | 458,752 |
 | L3 (1024,4096,14336) down | (8,8,4) | (1,2,28) | (16,16,8) | 45,056 | 458,752 |
 
-decode (label의 shape은 (1, M, K)):
+decode (label의 shape은 (1, M, K)). cache GEMV 두 class는 analytical entry가 없어 이 표에 없다(7.5절):
 
 | label (shape) | G | T | P | WRAM B |
 |---|---|---|---|---|
 | (1,4096,4096) o·q member | (4,1,4) | (1,1,4) | (128,1,16) | 2,240 |
-| kv (1,1152,128)×32 | (2,1,1) | (9,1,1) | (8,1,8) | 336 |
-| kv (1,128,1152)×32 | (2,1,1) | (1,1,9) | (8,1,8) | 336 |
 | L2 (1,12288,4096) qkv | (2,1,4) | (3,1,8) | (256,1,8) | 1,152 |
 | L2 (1,22528,4096) gate/up | (2,1,4) | (11,1,4) | (128,1,16) | 1,152 |
 | L2 (1,11264,4096) member | (2,1,4) | (11,1,2) | (64,1,32) | 1,152 |
@@ -449,8 +536,12 @@ decode (label의 shape은 (1, M, K)):
   수 % 이하라고 가정했다. GEMV는 반복당 barrier 비용 비중이 더 크다.
 - warm 요청에는 weight 업로드가 들어가지 않는다. cold 업로드는 2048·L·Σweight/DPU로, Llama-2 prefill이 약
   127.8 GB다. P_m 복제만큼 커진다.
-- kv cache 배치와 write_kv 경로의 비용은 모델에 넣지 않았다.
-- 표는 seq 1024, NEW_TOKENS 128, DPU 2048에서만 맞다. 다른 값은 class label이 달라 `KeyError`가 난다.
+- kv cache 배치와 write_kv 경로의 비용은 모델에 넣지 않았다. cache GEMV의 전송(J)도 6절 식으로 따지지
+  않는다. 그 config는 cache 배치 규칙이 정한다(7.5절).
+- 적용 범위(label 대응): prefill label은 seq를 담는다. seq가 1024가 아니면 그 label이 `ANALYTICAL_CONFIGS`에
+  없어 `tune_phase`에서 `KeyError`가 난다. decode weight GEMV label `(1, M, K)`는 seq와 생성 token 수에
+  관계없다. cache GEMV는 entry를 보지 않으므로 capacity가 바뀌어도 오류가 나지 않는다. label에는 DPU 수가
+  없으므로 DPU 수가 달라도 label은 맞는다. 이때의 동작은 9.1절이다.
 
 **예시**
 
@@ -461,3 +552,26 @@ decode (label의 shape은 (1, M, K)):
 | 3 | WRAM 재사용 | max a_m·a_n/(a_m + a_n) s.t. V3 |
 | 4 | 32 layer 상주 | L·Σ weight + S ≤ 62,914,560 (− KV) |
 | 5 | 전송 최소 | min Σ (H2D + D2H + RED), P_m은 열거, P_k는 √ 근처 |
+
+### 9.1 미구현과 알려진 결함
+
+**내용**
+
+코드를 읽어 확인한 동작이다. 실행해 확인하지는 않았다.
+
+**근거**
+
+- [constraints.py](../pim_backend/autotuner/constraints.py) `ConstraintEngine.check`: `p_m·p_n·p_k > num_units`면
+  거부.
+- [model_compile.py](../pim_backend/torch_backend/model_compile.py) `tune_kernel_class`: fixed config 검사
+  실패는 `ValueError`, fixed 측정은 `PIMConfigCache.store`로 complete entry를 만든다.
+- [cache.py](../pim_backend/autotuner/cache.py) `store`, `lookup_result`; [search.py](../pim_backend/autotuner/search.py)
+  `tune`(complete entry가 있으면 탐색하지 않음).
+
+**예시**
+
+| 경우 | 동작 |
+|---|---|
+| DPU < 2048 (`--units`) | weight config의 P 곱 2048이 DPU 수를 넘어, 처음 검사하는 weight class에서 `ValueError`("violates the model-kernel constraints") |
+| DPU > 2048 | 검사를 통과하고 weight·activation kernel은 config가 쓰는 2048개 DPU만 쓴다. cache GEMV는 `kv_plan`과 `resident_operand_config`가 실제 DPU 수로 다시 정한다 |
+| analytical 실행 뒤 같은 cache 파일로 autotune | analytical의 fixed 측정이 그 class entry를 complete로 만들고 best를 그 config로 덮는다. 같은 `--cache`로 autotune을 실행하면 그 class는 `tune`이 cache hit으로 끝나 탐색하지 않는다 ([AutoTuner 설계](AutoTuner_Design.md) 13절) |

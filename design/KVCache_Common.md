@@ -39,8 +39,10 @@ cache 배치는 세 조건을 함께 만족해야 한다.
 Silent-PIM FPGA 8장이다.
 
 **근거**
-- 채널을 계산 unit으로 쓰는 Silent-PIM 설계는 [AiMX 채널 unit](AiMX_ChannelUnits.md)에 있고 보류 상태다.
-  이 문서의 Silent-PIM은 지금 동작하는 FPGA 단위 경로다.
+- Silent-PIM의 계산 unit과 전송 단위는 FPGA다. 채널을 계산 unit으로 쓰는 설계는 2026-11-03에 폐기했다.
+  FPGA 하나의 채널 16 × bank 16 × lane 16 = lane 4096개가 descriptor 하나를 함께 실행하고, 입력 A(vecA)는
+  broadcast로 16채널 모두에 같은 값으로 복제되므로 채널마다 다른 연산(다른 입력, 다른 head)을 줄 수 없다.
+  서로 다른 입력은 batch 행으로만 줄 수 있다(§8). 채널 unit 설계 문서 `AiMX_ChannelUnits.md`는 작업 트리에서 삭제되었다.
 
 **예시**
 
@@ -53,8 +55,9 @@ Silent-PIM FPGA 8장이다.
 | head group | head 하나의 cache 행렬을 나눠 갖는 계산 unit들 | DPU 64개 (2048 ÷ 32) | FPGA 1장 (FPGA가 이어진 KV head를 통째로 가진다) |
 | lane | Silent-PIM에서 출력 원소 하나를 맡는 MAC 칸 | 해당 없음 | FPGA당 4096개 |
 | 폭 | 위치 방향으로 한 번에 연속해서 쓸 수 있는 최소 위치 수 | K 1, V 1 (위치 하나 = 연속 128 B) | K: Block Group 하나의 token 수, V 1 |
-| flush | host에 모아 둔 새 위치들의 K, V를 장치로 보내는 일 | | |
-| flush 위치 수 (`tail`) | 한 번에 보내는 위치 수 | 64 | `512 ÷ FPGA당 KV head 수` (FPGA 8장, Llama-2: 128) |
+| 대기열 | `PIMSession.write_kv`가 받은 (cache, 위치 범위)를 보관하는 `kv_pending`. 받을 때는 보내지 않는다 | | |
+| flush | host에 모아 둔 새 위치들을 `write_kv`로 대기열에 넣고, 다음 cache kernel 실행 직전에 Session이 장치로 보내는 일 | | |
+| flush 위치 수 (`tail`) | 한 번에 보내는 위치 수 | 64. Session이 배수만 받는다(`UPMEMDevice.kv_flush_positions`) | `512 ÷ FPGA당 KV head 수` (FPGA 8장, Llama-2: 128). 예제가 정하는 전송 주기이고 Session은 배수를 검사하지 않는다(`AiMXDevice.kv_flush_positions = None`) |
 | S (확률) | softmax 결과 `p_h[위치]`, SV의 입력 | INT8 | BF16 |
 
 ## 3. 계산 형태
@@ -106,7 +109,8 @@ SV:  pim.scatter(p_h, 위치 축 분할)  → linalg.vecmat(p_h, V[위치, featu
    단위로 돌아가며 배정하고, 한 전송 단위 안의 계산 unit 사이에서는 연속 구간으로 배정한다.
 3. memory table: cache 영역의 행은 unit 안 offset이다. 같은 행은 모든 unit에서 같은 offset이다.
 4. host 열: 행마다 unit별 host 주소를 둔다. 장치 안 순서가 host 순서와 같으면 host cache의 줄을
-   직접 가리키고, 다르면 staging(장치 순서로 다시 놓은 host 사본)을 가리킨다.
+   직접 가리키고(UPMEM), 다르면 staging(장치 순서로 다시 놓은 host 사본)을 가리킨다. Silent-PIM의 staging은
+   region host shadow다(open 때 `AiMXDevice.bind`가 host 열을 정하고, 보낼 때마다 `prepare_kv`가 그 자리를 채운다).
 
 kernel이 보는 행렬의 위치 순서는 target이 정한다. 돌아가며 배정하면 한 unit의 위치가 띄엄띄엄이므로,
 kernel의 행 순서를 "unit 우선"으로 다시 놓아 한 unit의 위치가 tile 하나가 되게 한다. 그러면 cache
@@ -143,19 +147,35 @@ flush 위치 수는 모든 전송 단위가 같은 양을 연속으로 쓸 수 �
 
 **flush 위치 수 = 폭 × head 하나의 위치가 걸쳐 있는 전송 단위 수**
 
-- prefill이 끝나면 prompt 위치 중 flush 위치 수의 배수까지를 한 번에 보내고, 나머지는 host에 둔다.
-- decode에서는 host에 남은 위치가 flush 위치 수가 될 때마다 그 위치들을 보낸다.
-- host에 남은 위치는 CPU가 attention을 계산한다. 최대 (flush 위치 수 − 1)개다.
-- capacity는 target의 capacity 단위(`kv_capacity_unit`)의 배수로 올린다. 올린 위치는 mask가 가린다.
+flush는 두 단계다. 예제가 보낼 위치를 정해 `write_kv`로 대기열에 넣고(아무것도 보내지 않음), Session이
+다음 cache kernel(cache를 읽는 kernel)이 실행되기 직전에 대기열 전체를 보낸다
+([ModelRuntime 설계](ModelRuntime_Design.md) "Key/value cache").
+
+- prefill: UPMEM 예제는 prefill layer 하나가 끝날 때마다(`run_model`의 `after_layer`) 그 layer의 prompt 위치 중
+  flush 위치 수의 배수까지를 대기열에 넣는다. 나머지는 host에 둔다. 대기열은 첫 decode step의 첫 cache kernel
+  (layer 0 QK) 직전에, decode phase 진입과 layer 0 group의 weight 업로드 뒤에 한 번에 간다.
+  Silent-PIM 예제는 prefill을 CPU에서 하고(`prefill_caches`), Session을 연 직후 모든 layer의 prompt 위치 전부를
+  대기열에 넣는다. 이 대기열도 첫 decode step의 첫 cache kernel 직전에 간다.
+- decode: 예제는 step이 끝난 뒤(모든 layer 실행 뒤) 새 위치의 K, V를 host cache에 쓴다. host에 남은 위치가
+  flush 위치 수가 되면 모든 layer의 그 위치들을 대기열에 넣고, 다음 step의 첫 cache kernel 직전에 간다.
+- host에 남은 위치(tail)와 새 token 자신은 CPU가 attention을 계산한다. tail은 최대 (flush 위치 수 − 1)개다.
+- Session 검사: UPMEM은 `start`, `stop`이 flush 위치 수의 배수가 아니면 `write_kv`가 `ValueError`를 낸다.
+  Silent-PIM은 검사하지 않는다.
+- capacity는 target의 capacity 단위(`kv_capacity_unit`)의 배수로 올린다. 올린 위치는 mask로 제외한다.
   UPMEM은 DPU당 위치 수가 Group 16의 배수여야 하므로 16 × head당 DPU 수, Silent-PIM은 flush 위치 수다.
 - Silent-PIM은 prompt 위치를 나머지 없이 모두 보낸다. Group 하나를 다 채우기 전에 보내면 그 Group을 host
   값으로 통째로 다시 쓰므로, flush 위치 수는 저장 배치가 강제하는 값이 아니라 전송 주기다.
 
 **근거**
-- decode는 장치 쪽 유효 위치를 `arange(capacity) < flushed`로 가린다
+- decode는 장치 쪽 유효 위치를 `arange(capacity) < flushed` mask로 정한다
   (`pim_backend/torch_backend/examples/upmem/e2e/llama_generation.py` `decode_inputs`).
 - host에 남은 위치 수는 decode graph의 tail 크기로 compile 시점에 정해진다
   (`examples/upmem/e2e/llama_generation.py` `kv_plan`, `examples/aimx/llama_decode.py` `flush_tokens`).
+- 대기열에 넣는 시점: `examples/upmem/e2e/llama_generation.py` `generate`(`write_prefill`, step 뒤 `store`),
+  `examples/upmem/e2e/benchmark_model_llama_generate.py` `store`; `examples/aimx/llama_decode.py` `generate`,
+  `examples/aimx/e2e/benchmark_decode.py`(open 직후 prompt 전체).
+- 보내는 시점: `pim_backend/backend/runtime.py` `PIMSession.write_kv`(대기열), `PIMSession.run_kernel`(`kernel.kv`가 있고
+  대기열이 있으면 모든 layer의 대기 범위 → `device.prepare_kv` → `kv_row` 항목 `_push`).
 
 **예시**
 
@@ -170,36 +190,56 @@ flush 위치 수는 모든 전송 단위가 같은 양을 연속으로 쓸 수 �
 | Silent-PIM FPGA 8장, Llama-3 (FPGA당 KV head 1개) | 512 | 1 | 512 | 511 |
 
 ```text
-UPMEM, prompt 1000, tail 16
-  prefill이 보내는 위치   [0, 992)     992 = (1000 ÷ 16, 내림) × 16
-  처음 host에 남는 위치   [992, 1000)  8개
-  decode                  host에 16개가 모일 때마다 보냄
+UPMEM 512 DPU, prompt 1000, tail 16
+  prefill layer마다 대기열에 넣는 위치   [0, 992)     992 = (1000 ÷ 16, 내림) × 16
+  처음 host에 남는 위치                 [992, 1000)  8개
+  전송                                  첫 decode step의 layer 0 QK 직전, 32 layer × K, V 한 번에
+  decode                                host에 16개가 모인 step 끝에 대기열, 다음 step layer 0 QK 직전에 전송
+                                        (위치 1007의 step이 끝나면 1007 + 1 − 992 = 16 → [992, 1008) 대기열,
+                                         위치 1008의 step에서 전송)
 ```
 
 ## 6. 실행 흐름
 
 **내용**
-decode step 하나, layer 하나의 attention은 두 target에서 같은 순서로 실행된다. 아래 그림은 UPMEM이고,
-Silent-PIM은 head의 모든 위치가 FPGA 한 장에 있어 SV의 host 합이 없다(§8).
+decode step 하나의 attention은 두 target에서 같은 순서로 실행된다. 모든 단계는 요청 thread가 한다.
+새 token의 K, V는 그 step 안에서는 host cache에 쓰지 않고, CPU가 tail 위치와 함께 attention 계산에 바로 넣는다. host cache는
+step이 끝난 뒤 예제가 쓰고, flush 위치 수가 차면 대기열에 넣는다. 대기열은 다음 step의 첫 cache kernel 직전에
+간다. 아래 그림은 UPMEM이고, Silent-PIM은 head의 모든 위치가 FPGA 한 장에 있어 SV의 host 합이 없다(§8).
 
 **근거**
 - QK는 각 unit이 자기 위치의 score를 feature 128개에 걸쳐 끝까지 더하므로 host reduction이 없다.
-  SV는 축소 축(위치)이 unit들에 나뉠 때만 unit별 부분합을 host가 더한다.
+  SV는 축소 축(위치)이 unit들에 나뉠 때만 unit별 부분합을 host가 더한다(생성 host 코드의 unstage가 누산,
+  `lib/Target/UPMEM/UPMEMToHost.cpp` `emitUnstage`).
+- decode layer: `examples/upmem/e2e/llama_workloads.py` `LlamaDecodeLayer.forward`(tail 위치 `tail_rows`의 host cache와
+  새 token의 key, value를 `torch.cat`해 CPU에서 score와 기여를 계산, cache는 읽기만 하고 새 key, value를 출력으로 돌려줌),
+  `examples/aimx/llama_decode.py` `LlamaAimxDecodeLayer`(같은 구조).
+- host cache 쓰기와 대기열: `examples/upmem/e2e/llama_generation.py` `generate`, `examples/aimx/llama_decode.py` `generate`.
+- score와 `p` 순서: `torch_backend/model.py` `PIMKernel.forward`(`kv_row_positions`, `kv_position_rows`).
 
 **예시**
 
 ```text
-host                                  head h의 head group
-q_h, k_new, v_new (weight GEMV)
-host cache[위치]에 k_new, v_new 기록
-          ── QK: q_h broadcast ──▶    unit마다 score[자기 위치] = K[자기 위치] · q_h
+decode step 하나 (위치 p의 token), UPMEM 예제          시점·주체: 요청, 요청 thread, PIMSession과 예제
+요청 thread                                              head h의 head group (장치)
+run_model("decode")
+ layer 0 진입: group weight 업로드 (바뀔 때만)
+  q_h, k_new, v_new                ← weight GEMV kernel
+  QK kernel 직전: 대기열이 있으면 모든 layer의 대기 줄 전송 ──▶  cache 영역 (kv_row 항목)
+          ── QK: q_h broadcast ──▶                       unit마다 score[자기 위치] = K[자기 위치] · q_h
           ◀── score gather ───────
-score를 위치 순서로 맞춤 + host에 남은 위치의 score
-softmax → p_h
-          ── SV: p_h[자기 위치] ──▶   unit마다 부분합 = p_h[자기 위치] · V[자기 위치]
-          ◀── 부분합 gather ──────
-부분합을 더함 + host에 남은 위치의 기여 → out_h
-host에 남은 위치가 tail개가 되면 flush
+  score를 위치 순서로 (kv_position_rows)
+  CPU: tail 위치 [flushed, p)의 score (host cache) + 새 token score (k_new)
+  softmax (장치 위치는 flushed 미만만 유효) → p_h, 장치 몫은 kernel 행 순서로 (kv_row_positions)
+          ── SV: p_h[자기 위치] ──▶                      unit마다 부분합 = p_h[자기 위치] · V[자기 위치]
+          ◀── 부분합 gather, 생성 host가 합 ──
+  CPU: + tail 위치와 새 token(v_new)의 기여 → out_h
+  O, MLP                           ← weight GEMV kernel
+ layer 1 ~ 31: 같은 순서 (대기열은 이미 비어 있음)
+step 끝 (예제 generate)
+  모든 layer의 host cache[위치 p] ← k_new, v_new
+  p + 1 − flushed = flush 위치 수 → 모든 layer write_kv([flushed, p + 1)) → 대기열, flushed = p + 1
+다음 step의 layer 0 QK 직전에 그 위치들이 장치로 간다
 ```
 
 ## 7. UPMEM 대응
@@ -217,18 +257,26 @@ host 열은 K, V 모두 host cache의 줄을 직접 가리키고 staging이 없�
   2048 DPU에서는 1024 단위다(prompt 1024 + 출력 128 → capacity 2048).
 - config는 `UPMEMModel.resident_operand_config`가 정하고 round는 1이다:
   QK `(8,1,16, 2,1,8, R/16,1,1, 64,1,1)`, SV `(8,1,16, 16,1,1, 1,1,R/16, 1,1,64)` (R = DPU당 위치 수).
+- cache 영역은 capacity에서 아래로 layer 0 K, layer 0 V, layer 1 K … 순서로 놓인다(`residency.py` `plan_memory`).
+- host 열: `UPMEMDevice._kv_hosts`가 논리 DPU 번호(`upmem_bind_instances`가 정한 `kernel.physical_mapping`)로
+  위치 = 줄 × head당 DPU 수 + (논리 DPU 번호 mod head당 DPU 수)를 정한다. 쓰지 않는 DPU는 0이다.
+- 전송: `UPMEMDevice.prepare_kv`가 줄 번호 `range(start ÷ 64, stop ÷ 64)`를 돌려주고 Session이 그 `kv_row` 항목을
+  offset 순서로 보낸다. MRAM에서 이어지는 줄은 SG 전송 하나다(`upmem_runtime.c` `pim_device_push`).
 
-**예시** — DPU 5, head 0, capacity 2048 (DPU당 위치 32개)
+**예시** — head 0의 head group 안 5번 DPU(논리 DPU 번호 5), capacity 2048 (DPU당 위치 32개), MRAM 용량 60 MiB
 
 ```text
-DPU 5 MRAM cache 영역 (행렬 우선 배치)
-[layer0 K: 32줄 × 128 B][layer0 V: 32줄 × 128 B][layer1 K] … [layer31 V]   = 64 × 4 KB
+MRAM cache 영역 (행렬 우선 배치, 주소가 커지는 순서)
+[layer31 V: 32줄 × 128 B][layer31 K] … [layer1 V][layer1 K][layer0 V][layer0 K]   = 64 × 4 KB
+ ^ kv_base = 62,914,560 − 64 × 4096 = 62,652,416                     ^ 62,910,464 ~ 62,914,560
  줄 j = 위치 j × 64 + 5의 feature 0 ~ 127 (host cache 한 줄과 같은 순서)
 
-memory table 행 (layer, K 또는 V, 순번 j) → offset = 그 행렬 시작 + j × 128
-host 열: DPU d → host cache[layer][K 또는 V][head(d)][위치 j × 64 + d]
+memory table 행 ("kv_row", layer, K 또는 V, 순번 j) → offset = 그 행렬 시작 + j × 128, 모든 DPU 같은 offset
+host 열: 논리 DPU d (= instance × 64 + head 안 번호) → host cache[layer][K 또는 V][head(d)][위치 j × 64 + d mod 64]
+         (UPMEMDevice._kv_hosts, 그 kernel의 첫 prepare_kv 때와 host cache 주소가 바뀔 때 채움)
 
-flush (64 step마다): DPU마다 행렬 64개 × 1줄 = 8 KB, 모든 DPU 같은 offset
+flush (64 step마다): step 끝에 대기열 → 다음 step layer 0 QK 직전에 전송
+                     DPU마다 행렬 64개 × 1줄 = 8 KB, 모든 DPU 같은 offset
                      scatter-gather 호출 64번 (행렬마다 1번), 2048 DPU 합 16 MiB, 0 없음
 QK: q_0 (128 B) → DPU 0 ~ 63 broadcast,  DPU 5가 score 32개 완성 → host가 위치 순서로 맞춤
 SV: p_0[위치 5, 69, …] (32 B) → DPU 5,  DPU 5가 부분합[128] → host가 DPU 64개의 부분합을 더함
@@ -246,8 +294,11 @@ SV: p_0[위치 5, 69, …] (32 B) → DPU 5,  DPU 5가 부분합[128] → host�
   Group n은 512, Tile n은 `h × C ÷ 512`다.
 - layer 공유: layer 하나가 B 행의 Group n열을 쓴다. `4096 ÷ Group n`개 layer가 한 메모리 영역의 행을 나눠 쓰고,
   layer i는 그 행의 열 `(i mod 공유 수) × Group n`부터 읽는다. 모든 FPGA의 배치가 같다.
-- 전송: 새 token을 FPGA별 host 버퍼에 쓴 뒤 그 token이 든 B 행을 8 KB 단위로 보낸다. 같은 영역을 쓰는 layer들의
-  행은 offset이 같으므로 한 번만 보낸다. V는 token마다 1행, Kᵀ는 token이 든 Group마다 head_dim행이다.
+- 전송: `write_kv`가 위치 범위를 대기열에 넣고, 다음 cache kernel 직전에 `AiMXDevice.prepare_kv`가 stub pack
+  (`upload=2`, 위치 범위 `kv_lo/kv_hi`, 열 Group 범위 `kv_col_lo/kv_col_hi`)으로 그 위치를 FPGA별 region host shadow의
+  제자리에 쓰고, 그 위치가 든 B 행 번호를 돌려준다. Session이 그 `("kv_row", layer, kind, 행)` 항목을 8 KB 단위로 보낸다.
+  `kv_row` 항목의 host 열은 open 때 `AiMXDevice.bind`가 shadow 안 그 행 자리로 정해 둔다. 같은 영역을 쓰는 layer들의
+  행은 offset이 같으므로 한 번만 보낸다. V는 token마다 1행, Kᵀ는 token이 든 Group마다 head_dim행이다(Group 전체를 다시 씀).
 - batch: Group n으로 정해진다. Kᵀ는 언제나 8이다(`AiMXModel.kernel_target`).
 - 출력 C: Group을 한 행에 옆으로 이어 저장한다. 행 stride는 8 KB 그대로다.
 
@@ -260,7 +311,10 @@ SV: p_0[위치 5, 69, …] (32 B) → DPU 5,  DPU 5가 부분합[128] → host�
   ([Silent-PIM 설계](Silent-PIM_Design.md) §5.4). Kᵀ의 출력 행마다 자기 head 열만 쓰므로 유효 lane은 V와 같은 방식으로 줄어든다.
 - FPGA 1 실측(Llama-2, 32 layer, C = 1152): 이전 코드와 token이 같고 logits 오차도 소수 넷째 자리까지 같다. QK는
   호출당 2.35 ms에서 6.19 ms로 늘었다. FPGA 8장은 계산값이고 측정하지 않았다.
-- 채널 unit lowering은 보류 상태다([AiMX 채널 unit](AiMX_ChannelUnits.md)).
+- 채널 unit lowering은 폐기했다. 채널 16개가 descriptor 하나를 함께 실행하고 A가 모든 채널에 broadcast되므로
+  채널마다 다른 head를 계산할 수 없다(§2).
+- `AiMXDevice.bind`는 cache kernel의 instance마다 FPGA 하나, batch round 1만 받는다(device 수 ≠ 1 또는 round ≠ 1이면
+  `ValueError`). head 하나를 FPGA 여러 장에 나누는 배치는 구현되어 있지 않다.
 
 **예시** — FPGA 8장, Llama-2, capacity 1152 (FPGA당 KV head 4개, layer 8개가 한 영역)
 
@@ -275,7 +329,8 @@ V 영역 (영역 4개 × 1280행 × 8 KB = 40 MiB, Group 256행 × 5)
 token 0    │ h0 ~ h3 512열 │   │ h0 ~ h3 512열 │ ...
 token 1    │ h0 ~ h3 512열 │   │ h0 ~ h3 512열 │ ...
 
-flush (128 step마다): Kᵀ 영역 4개 × 128행, V 영역 4개 × 128행 = 8 MiB, FPGA 8장이 동시에
+flush (128 step마다, step 끝 대기열 → 다음 step 첫 cache kernel 직전):
+                      Kᵀ 영역 4개 × 128행, V 영역 4개 × 128행 = 8 MiB, FPGA 8장이 동시에
 QK: A = 쿼리 head 4행 × 128 → 출력 Group 9개 (8행 × 512열), 행 r은 자기 head의 token 열만 쓴다
 SV: A = 쿼리 head 4행 × C   → 출력 8행 × 512열, 행 r은 자기 head의 원소 열만 쓴다
 ```
@@ -302,10 +357,13 @@ SV: A = 쿼리 head 4행 × C   → 출력 8행 × 512열, 행 r은 자기 head�
 | 위치 배정 | DPU 사이 폭 1 순환 | FPGA 한 장에 head 전체 |
 | QK 입력 `q_h` | DPU 64개에 broadcast | A의 행으로 쌓음 |
 | SV 입력 `p_h` | DPU마다 자기 위치 몫 | A의 행으로 쌓음 |
-| K 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = feature, 열 = Group × head × token / FPGA별 host 버퍼 |
-| V 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = 위치, 열 = head × feature / FPGA별 host 버퍼 |
+| K 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = feature, 열 = Group × head × token / FPGA별 region host shadow 행 |
+| V 장치 배치 / host 열 | 행 = 위치 / host cache 줄 | 행 = 위치, 열 = head × feature / FPGA별 region host shadow 행 |
+| host 열을 채우는 때 | 그 kernel의 첫 `prepare_kv`, host cache 주소가 바뀔 때 (`_kv_hosts`) | open 때 `bind` (값은 `prepare_kv`의 stub pack이 shadow에 씀) |
 | 영역 공유 | 없음 (layer마다) | layer 여러 개가 B 행을 나눠 씀 |
 | flush 위치 수 / 한 번의 양 | 64 / 16 MiB (INT8) | 128 / FPGA당 8 MiB (BF16, FPGA 8장, Llama-2) |
+| Session의 flush 배수 검사 | 있음 (`kv_flush_positions` = 64) | 없음 (`kv_flush_positions` = None) |
+| 전송 시점 | `write_kv`는 대기열만, 다음 cache kernel 직전 | 같음 |
 | host reduction | QK 없음, SV 64개 합 | 없음 |
 | host 순서 맞춤 | score, `p`를 순환 순서로 | 출력 행마다 자기 head 열 선택 |
 | GQA | instance = query head, KV 사본이 group 수만큼 | query 행을 더 쌓음 (같은 KV head를 읽는 행) |
@@ -318,22 +376,45 @@ SV: A = 쿼리 head 4행 × C   → 출력 8행 × 512열, 행 r은 자기 head�
 **근거**
 - vector-matrix는 Common IR 변경이므로 1단계에서 AiMX lowering도 같은 op를 받아야 Silent-PIM의 지금
   경로가 유지된다.
+- 2단계의 전송 시간은 5660fb9의 `UPMEMDevice.write_kv` 경로(이전 코드 기준)에서 잰 값이다. 지금 `prepare_kv`
+  경로도 같은 `kv_row` 항목을 같은 offset 순서로 보낸다(코드 판독). 다시 재지 않았다.
+- 4단계: `UPMEMDevice.prepare_kv`와 Session의 대기열 전송(`PIMSession.run_kernel`)은 코드에 있다(b7d1582). 이 경로로
+  UPMEM decode를 실행했는지는 기록이 없다.
 
 **예시**
 
 | 단계 | 내용 | 대상 | 상태 |
 |---|---|---|---|
 | 1 | vector-matrix: template, Common IR 형성, UPMEM·AiMX lowering (problem·config 의미는 matvec과 같아 autotuner는 그대로) | 공통 | 완료 (UPMEM 2048 DPU token 일치 확인) |
-| 2 | UPMEM cache: 회전 제거, 폭 1 순환 배정, unit 우선 행 순서, 행 단위 memory table, flush | UPMEM | 완료 (llama2 2048 DPU 17·70 step token 일치, 첫 step 전송 183.5 ms, flush 한 번 43.1 ms) |
+| 2 | UPMEM cache: 회전 제거, 폭 1 순환 배정, unit 우선 행 순서, 행 단위 memory table, flush | UPMEM | 완료 (llama2 2048 DPU 17·70 step token 일치, 첫 step 전송 183.5 ms, flush 한 번 43.1 ms; 이전 코드 기준) |
 | 3 | flush 위치 수와 capacity 단위를 target hook으로(`kv_flush_positions`, `kv_capacity_unit`), 예제의 tail·capacity·prompt 나머지 | 공통 | 완료 (UPMEM 예제, tail 64, capacity 2048) |
-| 4 | Device `write_kv`를 없애고 전송을 Session으로 통일(`prepare_kv`, `kv_row` 항목) | 공통 | AiMX 완료, UPMEM 실행 확인 전 |
+| 4 | Device `write_kv`를 없애고 전송을 Session으로 통일(`prepare_kv`, `kv_row` 항목, 대기열) | 공통 | AiMX 완료. UPMEM은 코드 구현됨, 실행 여부 미확인 |
 | 5 | Silent-PIM 행 채우기: layer 공유, Kᵀ 실제 tensor, batch 규칙, B 행 Group k 크기, C를 한 행에 이어 저장 | Silent-PIM | 완료 (FPGA 1, Llama-2 32 layer token 일치) |
-| 6 | Silent-PIM 채널 unit | Silent-PIM | 보류 |
+| 6 | Silent-PIM 채널 unit | Silent-PIM | 폐기 (채널마다 다른 연산 불가, §2) |
 
 | 확인할 것 | 대상 |
 |---|---|
-| flush 한 번(scatter-gather 호출 64번, 16 MiB) 43.1 ms의 나머지 구성 | UPMEM |
-| `write_kv` 공통화 뒤 decode token 일치 (`scripts/experiments/run_upmem_decode.sh`) | UPMEM |
+| flush 한 번(scatter-gather 호출 64번, 16 MiB) 43.1 ms의 나머지 구성 (이전 코드 기준 측정) | UPMEM |
+| `prepare_kv` 경로의 decode token 일치 (`scripts/experiments/run_upmem_decode.sh`) | UPMEM |
 | FPGA 8장 step mean 실측. 계산값은 약 170~173 ms, 이전 코드 실측은 175.2 ms | Silent-PIM |
 | 쓰지 않은 B 행이 NaN, Inf bit일 때 A = 0 MAC의 출력. 유한한 값만 시험했다 | Silent-PIM |
 | V 폭이 512열보다 좁은 경우의 공유. 시작 주소 256 B, 512 B 시험이 먼저 필요하다 | Silent-PIM |
+
+## 11. 미구현과 알려진 결함
+
+**내용**
+코드가 이 문서의 규칙과 다르거나 실행으로 확인하지 않은 부분이다. 본문은 코드의 실제 동작을 적었다.
+
+**근거**
+- 각 항목의 근거는 표에 적었다.
+
+**예시**
+
+| 항목 | 실제 동작 | 상태 |
+|---|---|---|
+| UPMEM 전송 경로 | `write_kv` 대기열 → `prepare_kv` → `kv_row` 항목 `_push` (`runtime.py` `PIMSession.run_kernel`, `upmem_device.py` `prepare_kv`) | 구현됨, 실행 미확인 |
+| 전송 시점 | flush 위치 수가 찬 순간이 아니라 다음 cache kernel 직전에 간다. 그래서 prefill 위치는 첫 decode step 안에서, decode 위치는 다음 step 안에서 전송 시간이 생긴다 (`kv_push_ms`) | 코드 동작 |
+| Silent-PIM flush 배수 | Session이 검사하지 않는다(`AiMXDevice.kv_flush_positions = None`). 예제의 `flush_tokens`가 전송 주기를 정한다 | 코드 동작 |
+| UPMEM 전송 내용 | host 열이 host cache를 직접 가리키므로, `write_kv`와 전송 사이에 호출자가 그 위치를 바꾸면 바뀐 값이 간다 (`PIMSession.write_kv` docstring: 전송 때까지 위치를 유지해야 함) | 코드 동작 |
+| head 하나를 FPGA 여러 장에 | `AiMXDevice.bind`가 cache kernel의 device 수 ≠ 1을 거부한다 | 미구현 |
+| 채널 unit | 폐기 (§2) | 폐기 |
