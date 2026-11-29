@@ -6,7 +6,8 @@
 #
 #   --units N[,N...]       DPU 개수 (필수)
 #   --seq S[,S...]         prompt token 수 (1024)
-#   --models M[,M...]      llama2, llama3 (llama2,llama3)
+#   --models M[,M...]      llama2, llama3, qwen3 (llama2,llama3). qwen3은 Qwen3-8B 36 layer이고 --config-source
+#                          analytical에 그 shape가 없으므로 autotune으로만 돈다
 #   --variant V[,V...]     weight 상주(S)·FX packing(P) 구성 base, S, P, all (all, upmem_workloads.VARIANTS)
 #   --repeat R             첫 요청 뒤 요청 수 (3)
 #   --prefill-repeats R    config 선택에서 weight 업로드 한 번을 나눠 쓰는 prefill 실행 수 (1)
@@ -71,13 +72,16 @@ export OMP_DYNAMIC=false
 UPMEM=$ROOT/triton_shared/pim_backend/torch_backend/examples/upmem
 # WRAM 중 Block Group buffer에 쓰는 bytes. 나머지는 tasklet stack이다 (UPMEM_Experiments.md §1).
 LOCAL_CAPACITY_LIMIT_BYTES=46680
+# e2e/prompt.txt를 두 번 이어 붙인 prompt(2937 token 이상)라 --seq 2048도 돈다. 앞 1024 token은 e2e/prompt.txt와 같다.
+PROMPT=$ROOT/results/upmem/token_sweep/prompt.txt
 
 for units in ${units_list//,/ }; do
   for model in ${models//,/ }; do
     case $model in
       llama2) checkpoint=Llama-2-7b-hf ;;
       llama3) checkpoint=Meta-Llama-3-8B ;;
-      *) echo "model must be llama2 or llama3: $model" >&2; exit 1 ;;
+      qwen3) checkpoint=Qwen3-8B ;;
+      *) echo "model must be llama2, llama3 or qwen3: $model" >&2; exit 1 ;;
     esac
     for seq in ${seqs//,/ }; do
       for variant in ${variants//,/ }; do
@@ -93,7 +97,7 @@ for units in ${units_list//,/ }; do
         $UPMEM/cmd.sh $UPMEM/run_upmem.py llama --units $units --seq $seq --repeat $((repeat + 1)) \
           --variant $variant --prefill-repeats $prefill_repeats --max-benchmarks $max_benchmarks \
           --config-source $config_source $no_prefetch \
-          --checkpoint $MODELS_DIR/$checkpoint --prompt-file $UPMEM/e2e/prompt.txt \
+          --checkpoint $MODELS_DIR/$checkpoint --prompt-file $PROMPT \
           --local-capacity-limit-bytes $LOCAL_CAPACITY_LIMIT_BYTES \
           --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
       done

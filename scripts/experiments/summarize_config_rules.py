@@ -12,7 +12,7 @@ import statistics
 import sys
 from pathlib import Path
 
-RULES = ("optimal", "fastest", "smallest")
+RULES = ("optimal", "fastest", "smallest", "fully")
 # 시간 항목: 요청 하나의 breakdown, transfers에서
 PARTS = {
     "pim": lambda breakdown, transfers: breakdown["kernel_ms"],

@@ -17,8 +17,10 @@
 #   --rules R[,R...]    optimal, fastest, smallest (optimal,fastest,smallest)
 #   --new-tokens T      생성 token 수 (128). config 선택의 decode 반복 수와 cache 크기도 이 값으로 정한다
 #   --run-steps S       실제로 실행하는 decode step 수 (33)
+#   --keep-packed       weight group을 한 번만 pack해 두고 다시 들어갈 때는 push만 한다. 결과와 cache는
+#                       decode_rules_prepack/에 쓰고, 시작 cache는 config_rules_prepack/에서 복사한다
 #
-# 결과: $ROOT/results/upmem/decode_rules/
+# 결과: $ROOT/results/upmem/decode_rules/ (--keep-packed면 decode_rules_prepack/)
 #   summary.csv                                         모델 × DPU 개수 × 규칙마다 한 행
 #   <model>/d<N>/s1024_n<T>/autotune_cache.json         그 DPU 개수의 튜닝 측정값 (세 규칙이 함께 씀)
 #   <model>/d<N>/s1024_n<T>/<rule>/                     report.json, step_breakdown.csv, gemm.csv, log.txt
@@ -39,7 +41,7 @@ if [ "$DECODE_RULES_CLEAN_ENV" != 1 ]; then
 fi
 
 usage() {
-  echo "usage: $0 [--models M[,M...]] [--units N[,N...]] [--rules R[,R...]] [--new-tokens T] [--run-steps S]" >&2
+  echo "usage: $0 [--models M[,M...]] [--units N[,N...]] [--rules R[,R...]] [--new-tokens T] [--run-steps S] [--keep-packed]" >&2
   exit 1
 }
 models=llama3
@@ -47,8 +49,10 @@ units_list=2048,1024,512
 rules=optimal,fastest,smallest
 new_tokens=128
 run_steps=33
+keep_packed=
 while [ $# -gt 0 ]; do
   case $1 in
+    --keep-packed) keep_packed=--keep-packed; shift; continue ;;
     --models) models=${2:?$1 needs a value} ;;
     --units) units_list=${2:?$1 needs a value} ;;
     --rules) rules=${2:?$1 needs a value} ;;
@@ -78,7 +82,7 @@ done
 [ -d "$HOME/.local/lib/upmem-override" ] || { echo "$0: $HOME/.local/lib/upmem-override가 없다" >&2; exit 1; }
 
 UPMEM=$ROOT/triton_shared/pim_backend/torch_backend/examples/upmem
-RESULTS=$ROOT/results/upmem/decode_rules
+RESULTS=$ROOT/results/upmem/decode_rules${keep_packed:+_prepack}
 PROMPT_TOKENS=1024
 # WRAM 중 Block Group buffer에 쓰는 bytes. 나머지는 tasklet stack과 metadata다 (UPMEM_Experiments.md §1).
 LOCAL_CAPACITY_LIMIT_BYTES=46680
@@ -105,7 +109,7 @@ for model in ${models//,/ }; do
     mkdir -p "$base"
     # prefill 측정값은 같은 DPU 개수의 config_rules cache에서 가져온다 (decode class는 그 cache에 없다)
     if [ ! -f "$base/autotune_cache.json" ]; then
-      source_cache=$ROOT/results/upmem/config_rules/$model/d$units/s$PROMPT_TOKENS/autotune_cache.json
+      source_cache=$ROOT/results/upmem/config_rules${keep_packed:+_prepack}/$model/d$units/s$PROMPT_TOKENS/autotune_cache.json
       [ -f "$source_cache" ] || { echo "$0: $source_cache가 없다 (run_upmem_config_rules.sh를 먼저 실행)" >&2; exit 1; }
       cp "$source_cache" "$base/autotune_cache.json"
     fi
@@ -120,7 +124,7 @@ for model in ${models//,/ }; do
       python "$UPMEM/e2e/benchmark_model_llama_generate.py" \
         --checkpoint "$MODELS_DIR/$checkpoint" --prompt-file "$UPMEM/e2e/prompt.txt" --report-dir "$out" \
         --units "$units" --prompt-tokens $PROMPT_TOKENS --max-new-tokens "$new_tokens" --run-steps "$run_steps" \
-        --variant all --even-groups --decode-rule "$rule" \
+        --variant all --even-groups --decode-rule "$rule" $keep_packed \
         --local-capacity-limit-bytes $LOCAL_CAPACITY_LIMIT_BYTES \
         --cache "$base/autotune_cache.json" 2>&1 | tee "$out/log.txt"
     done

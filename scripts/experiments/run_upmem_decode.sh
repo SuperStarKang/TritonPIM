@@ -6,7 +6,8 @@
 #
 #   --units N[,N...]       DPU 개수 (필수)
 #   --seq S[,S...]         prompt token 수 (1024)
-#   --models M[,M...]      llama2, llama3 (llama2,llama3)
+#   --models M[,M...]      llama2, llama3, qwen3 (llama2,llama3). qwen3은 Qwen3-8B 36 layer이고 --config-source
+#                          analytical에 그 shape가 없으므로 autotune으로만 돈다
 #   --variant V[,V...]     weight·KV cache 상주(S)·FX packing(P) 구성 base, S, P, all (all, upmem_workloads.VARIANTS).
 #                          S가 없으면 cache는 host에 남고 decode step마다 operand로 보낸다
 #   --new-tokens T         prefill의 token을 포함해 생성할 token 수 (128). cache capacity와 config 선택이 이 값을 따른다
@@ -79,7 +80,8 @@ for units in ${units_list//,/ }; do
     case $model in
       llama2) checkpoint=Llama-2-7b-hf ;;
       llama3) checkpoint=Meta-Llama-3-8B ;;
-      *) echo "model must be llama2 or llama3: $model" >&2; exit 1 ;;
+      qwen3) checkpoint=Qwen3-8B ;;
+      *) echo "model must be llama2, llama3 or qwen3: $model" >&2; exit 1 ;;
     esac
     for seq in ${seqs//,/ }; do
       for variant in ${variants//,/ }; do

@@ -118,6 +118,8 @@ def main():
                         help="autotune: measured search per kernel class; analytical: analytical_configs.py")
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
+    parser.add_argument("--keep-packed", action="store_true",
+                        help="pack every weight group once and keep it; a group entered again is only pushed")
     parser.add_argument("--decode-rule", choices=("optimal", "fastest", "smallest"), default="optimal",
                         help="how the decode configs are picked; the prefill keeps the default selection")
     parser.add_argument("--even-groups", action="store_true",
@@ -165,7 +167,7 @@ def main():
             runtime_options=runtime_options,
             cache_path=args.cache,
             max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
-            stationary=stationary, packing=packing, prefetch=not args.no_prefetch,
+            stationary=stationary, packing=packing, prefetch=not args.no_prefetch, keep_packed=args.keep_packed,
             configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
             fastest_only=args.decode_rule == "fastest", smallest_only=args.decode_rule == "smallest",
             rule_phases=("decode",), even_groups=args.even_groups,

@@ -18,9 +18,11 @@ two CSV files in <report-dir>, laid out like PIM-LLM's export_run_llm_breakdown.
 both, as without it. --config-source analytical gives every kernel class the config of
 analytical_configs.py, measured once instead of tuned. --fastest-only selects the
 shortest-execution measured config of every class, --smallest-only the one with the fewest
-weight bytes, --layers-per-group bounds the layers of one weight group, --even-groups gives
-every weight group the same number of layers, and --weight-upload kernel uploads every
-kernel's weights right before it runs. timeline.json holds every request's events (CPU and PIM calls, weight pack and upload)
+weight bytes, --fully-resident the configs with the shortest execution time that keep every
+layer resident in one DPU, --layers-per-group bounds the layers of one weight group,
+--even-groups gives every weight group the same number of layers, --weight-upload kernel uploads every
+kernel's weights right before it runs, and --keep-packed packs every weight group once (in the cold request)
+and keeps it, so a warm request only pushes the groups. timeline.json holds every request's events (CPU and PIM calls, weight pack and upload)
 with their start and end on one clock.
 """
 
@@ -279,9 +281,10 @@ def run_llama(args, inductor_overrides, runtime_options):
         runtime_options=options, cache_path=args.cache,
         max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
         stationary=stationary, packing=packing, repeats={"prefill": args.prefill_repeats},
-        prefetch=not args.no_prefetch,
+        prefetch=not args.no_prefetch, keep_packed=args.keep_packed,
         configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
-        fastest_only=args.fastest_only, smallest_only=args.smallest_only, max_slots=args.layers_per_group,
+        fastest_only=args.fastest_only, smallest_only=args.smallest_only, fully_resident=args.fully_resident,
+        max_slots=args.layers_per_group,
         even_groups=args.even_groups, weight_upload=args.weight_upload,
     )
     compile_ms = (time.perf_counter_ns() - compile_start) / 1e6
@@ -334,8 +337,9 @@ def run_llama(args, inductor_overrides, runtime_options):
         "variant": args.variant, "stationary": stationary, "packing": packing,
         "config_source": args.config_source,
         "fastest_only": args.fastest_only, "smallest_only": args.smallest_only,
+        "fully_resident": args.fully_resident,
         "layers_per_group": args.layers_per_group, "even_groups": args.even_groups,
-        "weight_upload": args.weight_upload, "prefetch": not args.no_prefetch,
+        "weight_upload": args.weight_upload, "prefetch": not args.no_prefetch, "keep_packed": args.keep_packed,
         "omp_num_threads": os.getenv("OMP_NUM_THREADS", ""),
         "torch_threads": torch.get_num_threads(),
         "versions": {"torch": torch.__version__, "triton": triton.__version__},
@@ -406,10 +410,15 @@ def main(description, inductor_overrides, runtime_options):
     parser.add_argument("--prefill-repeats", type=int, default=1)
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
+    parser.add_argument("--keep-packed", action="store_true",
+                        help="pack every weight group once (cold request) and keep it; warm requests only push")
     parser.add_argument("--fastest-only", action="store_true",
                         help="select only the shortest-execution measured config of every kernel class")
     parser.add_argument("--smallest-only", action="store_true",
                         help="select only the measured config with the fewest weight bytes of every kernel class")
+    parser.add_argument("--fully-resident", action="store_true",
+                        help="select the configs with the shortest execution time that keep every layer's "
+                             "weights resident in one DPU (no layer group is reloaded)")
     parser.add_argument("--layers-per-group", type=int, default=None,
                         help="bound the layers of one weight group (slots) below what fits one bank")
     parser.add_argument("--even-groups", action="store_true",
@@ -419,8 +428,8 @@ def main(description, inductor_overrides, runtime_options):
                         help="group: upload a layer group when it is entered; kernel: pack and upload every "
                              "kernel's weights right before it runs (needs --variant base or P)")
     args = parser.parse_args()
-    if args.fastest_only and args.smallest_only:
-        parser.error("--fastest-only and --smallest-only each pick one config per class; pass one")
+    if args.fastest_only + args.smallest_only + args.fully_resident > 1:
+        parser.error("--fastest-only, --smallest-only and --fully-resident each select another way; pass one")
     if args.repeat < 2:
         parser.error("--repeat must be at least 2: one cold and one warm request")
 

@@ -1,24 +1,28 @@
 #!/bin/bash
-# UPMEM Llama prefill(1024 token)을 config 선택 규칙 세 가지로 DPU 개수마다 재고 summary.csv로 모은다.
+# UPMEM Llama prefill(1024 token)을 config 선택 규칙 네 가지로 DPU 개수마다 재고 summary.csv로 모은다.
 #   optimal   기본 선택: kernel class마다 시간과 bank 사용량을 함께 보고, 32 layer 상주와 group 교체 중
 #             요청 시간이 짧은 쪽 (prefill 반복 3회 기준)
 #   fastest   kernel class마다 측정한 config 중 실행 시간이 가장 짧은 것 (--fastest-only)
 #   smallest  kernel class마다 측정한 config 중 weight bytes가 가장 작은 것 (--smallest-only)
-# 세 규칙 모두 고른 config가 bank에 다 들어가면 32 layer를 상주시키고, 아니면 layer group을 교체한다.
+#   fully     32 layer가 모두 bank에 상주하는 조합 중 실행 시간 합이 가장 짧은 것, upload는 보지 않는다
+#             (--fully-resident). 어떤 조합도 32 layer가 들어가지 않으면(Llama-3 256 DPU) 오류로 멈춘다
+# optimal·fastest·smallest는 고른 config가 bank에 다 들어가면 32 layer를 상주시키고, 아니면 layer group을 교체한다.
 # 교체할 때는 다음 group의 pack을 background에서 하고(upload는 겹치지 않음), group마다 layer 수가 같다
 # (--even-groups: 들어가는 수 이하인 layer 수의 약수 중 가장 큰 값).
 # DPU 개수마다 autotuning을 처음부터 한다. 첫 측정이 빈 cache를 채우고, 나머지 규칙은 같은 cache를 읽으므로
-# 세 규칙이 같은 측정값에서 고른다. cache가 이미 있으면 이어서 쓴다(중단한 뒤 다시 실행할 때).
+# 모든 규칙이 같은 측정값에서 고른다. cache가 이미 있으면 이어서 쓴다(중단한 뒤 다시 실행할 때).
 # root 계정으로 실행한다. sudo와 cmd.sh를 거치지 않고, root의 환경변수는 물려받지 않는다.
 #
-#   --models M[,M...]   llama2, llama3 (llama3)
+#   --models M[,M...]   llama2, llama3, qwen3 (llama3)
 #   --units N[,N...]    DPU 개수 (2048,1024,512)
-#   --rules R[,R...]    optimal, fastest, smallest (optimal,fastest,smallest)
+#   --rules R[,R...]    optimal, fastest, smallest, fully (optimal,fastest,smallest)
 #   --repeat R          첫 요청(cold) 뒤 warm 요청 수 (3)
+#   --keep-packed       weight group을 cold 요청에서 한 번만 pack해 두고, warm 요청은 push만 한다.
+#                       결과와 cache는 config_rules_prepack/에 따로 쓴다
 #
-# 결과: $ROOT/results/upmem/config_rules/
+# 결과: $ROOT/results/upmem/config_rules/ (--keep-packed면 config_rules_prepack/)
 #   summary.csv                                    모델 × DPU 개수 × 규칙마다 한 행
-#   <model>/d<N>/s1024/autotune_cache.json         그 DPU 개수의 튜닝 측정값 (세 규칙이 함께 씀)
+#   <model>/d<N>/s1024/autotune_cache.json         그 DPU 개수의 튜닝 측정값 (모든 규칙이 함께 씀)
 #   <model>/d<N>/s1024/<rule>/                     report.json, timeline.json, forward_breakdown.csv, gemm.csv, log.txt
 # 예:
 #   bash run_upmem_config_rules.sh
@@ -37,15 +41,17 @@ if [ "$CONFIG_RULES_CLEAN_ENV" != 1 ]; then
 fi
 
 usage() {
-  echo "usage: $0 [--models M[,M...]] [--units N[,N...]] [--rules R[,R...]] [--repeat R]" >&2
+  echo "usage: $0 [--models M[,M...]] [--units N[,N...]] [--rules R[,R...]] [--repeat R] [--keep-packed]" >&2
   exit 1
 }
 models=llama3
 units_list=2048,1024,512
 rules=optimal,fastest,smallest
 repeat=3
+keep_packed=
 while [ $# -gt 0 ]; do
   case $1 in
+    --keep-packed) keep_packed=--keep-packed; shift; continue ;;
     --models) models=${2:?$1 needs a value} ;;
     --units) units_list=${2:?$1 needs a value} ;;
     --rules) rules=${2:?$1 needs a value} ;;
@@ -74,7 +80,7 @@ done
 [ -d "$HOME/.local/lib/upmem-override" ] || { echo "$0: $HOME/.local/lib/upmem-override가 없다" >&2; exit 1; }
 
 UPMEM=$ROOT/triton_shared/pim_backend/torch_backend/examples/upmem
-RESULTS=$ROOT/results/upmem/config_rules
+RESULTS=$ROOT/results/upmem/config_rules${keep_packed:+_prepack}
 SEQ=1024
 # WRAM 중 Block Group buffer에 쓰는 bytes. 나머지는 tasklet stack과 metadata다 (UPMEM_Experiments.md §1).
 LOCAL_CAPACITY_LIMIT_BYTES=46680
@@ -96,7 +102,8 @@ for model in ${models//,/ }; do
   case $model in
     llama2) checkpoint=Llama-2-7b-hf ;;
     llama3) checkpoint=Meta-Llama-3-8B ;;
-    *) echo "model must be llama2 or llama3: $model" >&2; exit 1 ;;
+    qwen3) checkpoint=Qwen3-8B ;;
+    *) echo "model must be llama2, llama3 or qwen3: $model" >&2; exit 1 ;;
   esac
   for units in ${units_list//,/ }; do
     base=$RESULTS/$model/d$units/s$SEQ
@@ -106,13 +113,14 @@ for model in ${models//,/ }; do
         optimal) options="" ;;
         fastest) options="--fastest-only" ;;
         smallest) options="--smallest-only" ;;
-        *) echo "rule must be optimal, fastest or smallest: $rule" >&2; exit 1 ;;
+        fully) options="--fully-resident" ;;
+        *) echo "rule must be optimal, fastest, smallest or fully: $rule" >&2; exit 1 ;;
       esac
       out=$base/$rule
       mkdir -p "$out"
       echo "=== $model d$units $rule ($(date '+%m-%d %H:%M:%S'))"
       python "$UPMEM/run_upmem.py" llama --units "$units" --seq $SEQ --repeat $((repeat + 1)) \
-        --prefill-repeats $PREFILL_REPEATS --variant all --even-groups $options \
+        --prefill-repeats $PREFILL_REPEATS --variant all --even-groups $options $keep_packed \
         --checkpoint "$MODELS_DIR/$checkpoint" --prompt-file "$UPMEM/e2e/prompt.txt" \
         --local-capacity-limit-bytes $LOCAL_CAPACITY_LIMIT_BYTES \
         --cache "$base/autotune_cache.json" --report-dir "$out" 2>&1 | tee "$out/log.txt"
