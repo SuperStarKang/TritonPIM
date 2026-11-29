@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 static void *model_allocate(size_t bytes) {
     void *memory = calloc(1, bytes);
@@ -18,8 +17,8 @@ struct upmem_model_kernel *upmem_model_create(
     uint32_t kind, uint32_t instances, uint32_t batch_size, const uint32_t *partitions,
     const uint32_t *device_mapping, const uint32_t *roles,
     const uint32_t *addresses, const uint32_t *sizes,
-    const uint64_t *pool_bytes, uint32_t pool_count, uint32_t metadata_bytes,
-    uint32_t argument_count) {
+    const uint64_t *pool_bytes, const uint32_t *pool_bindings, uint32_t pool_count,
+    uint32_t metadata_bytes, uint32_t argument_count) {
     struct upmem_model_kernel *kernel = model_allocate(sizeof(*kernel));
     kernel->kind = kind;
     kernel->set = upmem_session_devices();
@@ -50,36 +49,53 @@ struct upmem_model_kernel *upmem_model_create(
         if (sizes[binding] > spare_bytes)
             spare_bytes = sizes[binding];
     kernel->spare = model_allocate(spare_bytes);
-    // pool은 쓰는 동안에만 잡는다 (upmem_model_pools_acquire).
     kernel->pool_count = pool_count;
     kernel->pools = model_allocate(pool_count * sizeof(void *));
     kernel->pool_bytes = model_allocate(pool_count * sizeof(uint64_t));
-    for (uint32_t pool = 0; pool < pool_count; ++pool)
+    kernel->pool_bindings = model_allocate(pool_count * sizeof(uint32_t));
+    for (uint32_t pool = 0; pool < pool_count; ++pool) {
         kernel->pool_bytes[pool] = batch_size * pool_bytes[pool];
+        kernel->pool_bindings[pool] = pool_bindings[pool];
+    }
     return kernel;
 }
 
-void upmem_model_pools_acquire(struct upmem_model_kernel *kernel) {
-    // mmap은 0 page를 주고 건드린 page만 host memory를 쓴다. stage가 쓰지 않는 pool은 비용이 없다.
-    for (uint32_t pool = 0; pool < kernel->pool_count; ++pool) {
-        if (kernel->pools[pool] != NULL || kernel->pool_bytes[pool] == 0)
-            continue;
-        void *memory = mmap(NULL, kernel->pool_bytes[pool], PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (memory == MAP_FAILED) {
-            fprintf(stderr, "UPMEM model pool allocation failed\n");
-            abort();
-        }
-        kernel->pools[pool] = memory;
-    }
+static int model_pool_weight(struct upmem_model_kernel *kernel, uint32_t pool) {
+    return kernel->roles[kernel->pool_bindings[pool]] == UPMEM_RESIDENT_WEIGHT;
 }
 
-void upmem_model_pools_release(struct upmem_model_kernel *kernel) {
+// scratch나 weight 버퍼 안에서 pool이 차지하는 bytes. pool마다 page 경계에서 시작한다.
+static uint64_t model_pool_span(struct upmem_model_kernel *kernel, uint32_t pool) {
+    return (kernel->pool_bytes[pool] + 4095) & ~(uint64_t)4095;
+}
+
+static uint64_t model_pools_bytes(struct upmem_model_kernel *kernel, int weight) {
+    uint64_t bytes = 0;
+    for (uint32_t pool = 0; pool < kernel->pool_count; ++pool)
+        if (model_pool_weight(kernel, pool) == weight)
+            bytes += model_pool_span(kernel, pool);
+    return bytes;
+}
+
+uint64_t upmem_model_scratch_bytes(struct upmem_model_kernel *kernel) {
+    return model_pools_bytes(kernel, 0);
+}
+
+uint64_t upmem_model_weight_bytes(struct upmem_model_kernel *kernel) {
+    return model_pools_bytes(kernel, 1);
+}
+
+void upmem_model_pools_acquire(struct upmem_model_kernel *kernel, void *scratch, void *weights) {
+    uint64_t scratch_offset = 0;
+    uint64_t weight_offset = 0;
     for (uint32_t pool = 0; pool < kernel->pool_count; ++pool) {
-        if (kernel->pools[pool] == NULL)
-            continue;
-        munmap(kernel->pools[pool], kernel->pool_bytes[pool]);
-        kernel->pools[pool] = NULL;
+        if (!model_pool_weight(kernel, pool)) {
+            kernel->pools[pool] = (unsigned char *)scratch + scratch_offset;
+            scratch_offset += model_pool_span(kernel, pool);
+        } else if (weights != NULL) {
+            kernel->pools[pool] = (unsigned char *)weights + weight_offset;
+            weight_offset += model_pool_span(kernel, pool);
+        }
     }
 }
 
@@ -193,11 +209,11 @@ void upmem_model_mapping(struct upmem_model_kernel *kernel, uint32_t *mapping) {
 }
 
 void upmem_model_close(struct upmem_model_kernel *kernel) {
-    upmem_model_pools_release(kernel);
     for (uint32_t binding = 0; binding < 3; ++binding)
         free(kernel->pointers[binding]);
     free(kernel->pools);
     free(kernel->pool_bytes);
+    free(kernel->pool_bindings);
     free(kernel->metadata);
     free(kernel->spare);
     free(kernel->mapping);

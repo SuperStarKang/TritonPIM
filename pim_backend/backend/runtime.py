@@ -23,7 +23,7 @@ import time
 from typing import Protocol
 
 from .residency import (
-    INPUT, OUTPUT, STATE, WEIGHT, KernelRequirement, OperandRequirement, UnitResources, plan_memory,
+    INPUT, OUTPUT, STATE, WEIGHT, HostCopy, KernelRequirement, OperandRequirement, UnitResources, plan_memory,
 )
 
 
@@ -73,10 +73,15 @@ class Device(Protocol):
                                    (UPMEM loads the phase program; AiMX, kernel by kernel, builds
                                    its descriptor chains on the host, fills their host column,
                                    calls send(entries) and gives their host pages back)
+      scratch_bytes()              open, after bind: bytes of the host scratch that every kernel
+                                   lays its inputs out in and gathers its outputs into (0 if the
+                                   target has none); the session keeps it in the memory table
       pack(key, start, stop)       lay the weights of layer group key in the table range
-                                   [start, stop) out on the host and fill their host column;
+                                   [start, stop) out in host memory it allocates; returns
+                                   (handle, {entry: host column}) and writes no table column;
                                    touches no device (it may run while kernels compute)
-      drop(packed)                 release what pack laid out
+      drop(handle)                 free the host memory of one pack; only the memory table calls
+                                   it, when no row points into that memory any more
       prepare_kv(kernel, cache, start, stop)
                                    make the host column of the kv_row entries that hold cache
                                    positions [start, stop) point at those bytes; returns the
@@ -98,8 +103,9 @@ class Device(Protocol):
     def place(self, kernel): ...
     def bind(self, plan, kernel): ...
     def enter_phase(self, phase, send): ...
+    def scratch_bytes(self) -> int: ...
     def pack(self, key, start, stop): ...
-    def drop(self, packed): ...
+    def drop(self, handle): ...
     def prepare_kv(self, kernel, cache, start, stop): ...
     def run(self, kernel, matrices, output) -> dict: ...
     def free(self): ...
@@ -193,25 +199,32 @@ def group_order(memory):
 class GroupLoader:
     """Upload the weights of one layer group when the group is entered, for one request.
 
-    order lists the (phase, group) keys in the order a request enters them. pack(key)
-    lays a group's weights out in host memory and returns them; it never touches the
-    device, so it runs on a background thread while the previous group computes
-    (computation and transfers to one device cannot overlap). push(packed) uploads them
-    and release(packed) frees the host memory. Entering a key takes its packed weights
-    (waiting for the background pack, or packing now), pushes and releases them, then
-    starts packing the next key of order; the last group of a phase is followed by the
-    first group of the next phase, whose push then overwrites the previous phase. The
-    last phase runs again and again (one decode step per generated token), so its last
-    group is followed by its own first group. The first key has nothing to hide behind,
-    so its pack and push are also accumulated apart (group0_*), to be subtracted from a
-    request time. prefetch False packs every group when it is entered, with nothing in the
-    background. keep holds every packed group instead of releasing it, so a group entered
-    again is only pushed; its host images stay until close (the phase's weight bytes).
-    record(lane, start_ns, end_ns, **fields) takes the start and end (perf_counter_ns) of
-    every pack and push for the timeline (PIMSession.record).
+    The loader keeps no state of the weights: which rows are on the device and which have a
+    host copy is in the memory table, which the loader reads and the session updates. The
+    loader decides only the order and the time. order lists the (phase, group) keys in the
+    order a request enters them. rows(key) are a group's weight rows and packable(key) the
+    rows one pack lays out together ([] when push packs the group region by region).
+    pack(key, rows) lays rows that the table marks packing out in host memory; it never
+    touches the device, so it runs on a background thread while the previous group computes
+    (computation and transfers to one device cannot overlap). push(key) uploads the group and
+    release(key) frees its host copy. Entering a key whose rows are on the device does
+    nothing; otherwise it takes the host copy (waiting in the table for the background pack,
+    or packing now), pushes and releases it, then starts packing the next key of order; the
+    last group of a phase is followed by the first group of the next phase, whose push then
+    overwrites the previous phase. The last phase runs again and again (one decode step per
+    generated token), so its last group is followed by its own first group. The first key
+    has nothing to hide behind, so its pack and push are also accumulated apart (group0_*),
+    to be subtracted from a request time. prefetch False packs every group when it is
+    entered, with nothing in the background. keep holds every host copy instead of releasing
+    it, so a group entered again is only pushed; its host copies stay until close (the
+    phase's weight bytes). record(lane, start_ns, end_ns, **fields) takes the start and end
+    (perf_counter_ns) of every pack and push for the timeline (PIMSession.record).
     """
 
-    def __init__(self, order, pack, push, release, record, prefetch=True, keep=False):
+    def __init__(self, memory, rows, packable, order, pack, push, release, record, prefetch=True, keep=False):
+        self.memory = memory
+        self.rows = rows
+        self.packable = packable
         self.order = order
         # 마지막 phase의 첫 group. 마지막 phase의 마지막 group 다음에 다시 들어간다.
         self.repeat_from = next(key for key in order if key[0] == order[-1][0])
@@ -221,76 +234,76 @@ class GroupLoader:
         self.record = record
         self.prefetch_next = prefetch
         self.keep = keep
-        # keep이면 key -> pack한 group. 다시 들어가면 pack 없이 push만 한다.
-        self.kept = {}
-        self.loaded = None
-        # 다음 group을 pack하는 background 작업: (group, thread, 결과)
+        # 다음 group을 pack하는 background 작업: (group, 그 행들, thread, 결과). pack 상태는 memory table에 있다.
         self.prefetch = None
         # weight_uploads는 group 업로드 횟수다. pack_wall_ms는 요청 경로에서 pack에 쓴 시간
         # (직접 pack하거나 background pack을 기다린 시간), background_pack_ms는 실행과 겹쳐 돈
         # pack 시간, upload_wall_ms는 push 시간이다.
         self.totals = dict.fromkeys(GROUP_LOAD_STATS, 0)
 
-    def _start_prefetch(self, key):
+    def _start_prefetch(self, key, rows):
         result = {}
         phase, group = key
+        # thread를 띄우기 전에 표에 먼저 배치 중으로 적어, 같은 행을 두 번 pack하지 않는다.
+        self.memory.begin_pack(rows)
 
         def work():
             start = time.perf_counter_ns()
-            result["packed"] = self.pack(key)
+            self.pack(key, rows)
             stop = time.perf_counter_ns()
             result["ms"] = (stop - start) / 1e6
             self.record("pack_background", start, stop, phase=phase, group=group)
 
         thread = Thread(target=work, name=f"pim-pack-{phase}-group{group}")
         thread.start()
-        self.prefetch = (key, thread, result)
+        self.prefetch = (key, rows, thread, result)
 
     def _join_prefetch(self):
-        key, thread, result = self.prefetch
+        """Wait in the table until the background pack laid its rows out; returns its key."""
+        key, rows, thread, result = self.prefetch
+        self.memory.wait_packed(rows, thread.is_alive)
         thread.join()
         self.prefetch = None
         self.totals["background_pack_ms"] += result["ms"]
-        return key, result["packed"]
+        return key
 
     def enter(self, key):
-        if key == self.loaded:
+        if self.memory.on_device(self.rows(key)):
             return
         start = time.perf_counter_ns()
-        packed = self.kept.get(key)
-        # main thread의 pack 구간이 background pack을 기다린 것인지 타임라인에 남긴다
-        waited_background = packed is None and self.prefetch is not None
+        rows = self.packable(key)
+        # main thread의 pack 구간이 background pack을 기다린 것인지 타임라인에 남긴다. 이 group을 미리 pack하는
+        # 중이면 늘 기다리고, 다른 group을 pack하는 중이면 이 group에 보관 중인 host 사본이 없을 때만 기다린다.
+        waited_background = self.prefetch is not None and (
+            self.prefetch[0] == key or not (rows and self.memory.packed(rows)))
         if waited_background:
-            prefetched, packed = self._join_prefetch()
+            prefetched = self._join_prefetch()
             if prefetched != key:
-                self.release(packed)
-                packed = None
-        if packed is None:
-            packed = self.pack(key)
+                self.release(prefetched)
+        if rows and not self.memory.packed(rows):
+            self.memory.begin_pack(rows)
+            self.pack(key, rows)
         packed_at = time.perf_counter_ns()
-        self.push(packed)
+        self.push(key)
         pushed_at = time.perf_counter_ns()
         pack_ms = (packed_at - start) / 1e6
         upload_ms = (pushed_at - packed_at) / 1e6
         self.record("pack_main", start, packed_at, phase=key[0], group=key[1],
                     waited_background=waited_background)
         self.record("upload", packed_at, pushed_at, phase=key[0], group=key[1])
-        if self.keep:
-            self.kept[key] = packed
-        else:
+        if not self.keep:
             # host 사본은 해제한다. 같은 group에 다시 들어가면 다시 pack한다.
-            self.release(packed)
+            self.release(key)
         self.totals["pack_wall_ms"] += pack_ms
         self.totals["upload_wall_ms"] += upload_ms
         self.totals["weight_uploads"] += 1
         if key == self.order[0]:
             self.totals["group0_pack_ms"] += pack_ms
             self.totals["group0_upload_ms"] += upload_ms
-        self.loaded = key
         if not self.prefetch_next:
             return
         # 이 group이 실행되는 동안 실행 순서의 다음 group을 host에서 미리 pack한다.
-        # 보관 중인 group은 pack하지 않는다.
+        # host 사본이 이미 있거나 pack할 행이 없는 group은 pack하지 않는다.
         position = self.order.index(key)
         if position + 1 < len(self.order):
             following = self.order[position + 1]
@@ -298,17 +311,17 @@ class GroupLoader:
             following = self.repeat_from
         else:
             return
-        if following not in self.kept:
-            self._start_prefetch(following)
+        following_rows = self.packable(following)
+        if following_rows and not self.memory.packed(following_rows):
+            self._start_prefetch(following, following_rows)
 
     def close(self):
-        """Finish a background pack and free what it packed and what it keeps; call before
+        """Finish a background pack and free every host copy of the order's groups; call before
         freeing its kernels."""
         if self.prefetch is not None:
-            self.release(self._join_prefetch()[1])
-        for packed in self.kept.values():
-            self.release(packed)
-        self.kept.clear()
+            self._join_prefetch()
+        for key in self.order:
+            self.release(key)
 
 
 class CompileInvocation:
@@ -371,6 +384,8 @@ class PIMSession:
         self.memory = None
         # (phase, group) -> 그 group의 layer plan들 (실행 순서)
         self.plans_of_group = {}
+        # (phase, group) -> 그 group의 weight 행 (offset 순서)
+        self.group_rows = {}
         # table을 자른 region들의 (시작 offset, bytes)와 (region 번호, unit) -> Region
         self.chunks = []
         self.regions = {}
@@ -560,9 +575,11 @@ class PIMSession:
                 "scratch_bytes": layout.scratch_bytes,
                 "bytes_per_unit": memory.bytes_per_unit,
             }
+        self.group_rows = {key: self._weight_entries(key, 0, memory.capacity_bytes) for key in group_order(memory)}
         # 상주가 없는 배치(shared_slot)는 layer마다 그 자리에서 pack하고 올린다.
-        self.loader = GroupLoader(group_order(memory), self._pack_group, self._push_group, self._drop_group,
-                                  self.record, prefetch=prefetch and not memory.shared_slot, keep=keep_packed)
+        self.loader = GroupLoader(memory, self._group_rows, self._packable, group_order(memory), self._pack,
+                                  self._push_group, self._release_group, self.record,
+                                  prefetch=prefetch and not memory.shared_slot, keep=keep_packed)
         self.chunks = self._chunks()
 
     def _chunks(self):
@@ -619,6 +636,9 @@ class PIMSession:
         for plan in self._all_plans():
             for kernel in plan.kernels:
                 self.device.bind(plan, kernel)
+        scratch_bytes = self.device.scratch_bytes()
+        if scratch_bytes:
+            self.memory.scratch = (library.pim_device_image_create(scratch_bytes), scratch_bytes)
         self._load_phase(next(iter(self.memory.phases)))
 
     def region(self, entry, unit):
@@ -634,13 +654,17 @@ class PIMSession:
     def _load_phase(self, phase):
         # phase 영역은 offset 0부터 겹쳐 쓰므로, phase가 바뀌면 target이 그 phase를 준비한다.
         # host 열을 채운 state 항목(AiMX descriptor chain)은 target이 _push_state로 보낸다.
+        # 그 영역에 있던 다른 phase의 행은 memory table에서 장치에 없는 것으로 바뀐다.
         start = time.perf_counter_ns()
+        self.memory.enter_phase(phase)
         self.device.enter_phase(phase, self._push_state)
         self.record("program_load", start, time.perf_counter_ns(), phase=phase)
         self.loaded_phase = phase
 
     def _push_state(self, entries):
+        self.memory.begin_push(entries)
         self.totals["state_bytes"] += self._push([(entry, 0, entry.bytes) for entry in entries])
+        self.memory.finish_push(entries)
 
     def run_model(self, phase, *inputs, after_layer=None):
         """Chain the prepared blocks of one phase; tuple outputs become the next block's inputs.
@@ -679,14 +703,15 @@ class PIMSession:
             return
         key = (weights[0].phase, weights[0].group)
         # 이 kernel의 weight 항목만 담는 table 구간. 같은 layer의 다른 kernel 항목은 구간 밖에 있다.
-        offset_start = min(entry.offset for entry in weights)
-        offset_stop = max(entry.offset + entry.bytes for entry in weights)
+        rows = self._weight_entries(key, min(entry.offset for entry in weights),
+                                    max(entry.offset + entry.bytes for entry in weights))
         start = time.perf_counter_ns()
-        piece = (offset_start, offset_stop, self.device.pack(key, offset_start, offset_stop))
+        self.memory.begin_pack(rows)
+        self._pack(key, rows)
         packed_at = time.perf_counter_ns()
-        self._push_piece(key, piece)
+        self._push_weights(rows)
         pushed_at = time.perf_counter_ns()
-        self._drop_piece(key, piece)
+        self.memory.release(rows)
         self.totals["pack_wall_ms"] += (packed_at - start) / 1e6
         self.totals["upload_wall_ms"] += (pushed_at - packed_at) / 1e6
         self.totals["weight_uploads"] += 1
@@ -703,59 +728,62 @@ class PIMSession:
                        if entry.kind == WEIGHT and entry.phase == phase and entry.group == group
                        and start <= entry.offset < stop}, key=lambda entry: entry.offset)
 
-    def _pack_group(self, key):
-        """GroupLoader pack: lay a group's weights out on the host and fill their host column.
+    def _group_rows(self, key):
+        """GroupLoader rows: every weight row of a layer group; _place gathers them once, since the
+        loader asks on every layer."""
+        return self.group_rows[key]
 
-        It may run on a background thread while kernels compute; it never touches the device.
+    def _packable(self, key):
+        """GroupLoader packable: the weight rows of a group that one pack lays out together.
+
         A phase's only group that spans several regions holds every layer's weights, so
         _push_group packs it one region at a time instead and the host holds one region of
-        it, not the whole phase. A group within one region is packed whole.
+        it, not the whole phase ([] here). A group within one region is packed whole.
         """
-        entries = self._weight_entries(key, 0, self.memory.capacity_bytes)
-        if not entries:
-            return key, []
-        start, stop = entries[0].offset, entries[-1].offset + entries[-1].bytes
-        if (self.memory.phases[key[0]].groups == 1
-                and not any(chunk <= start and stop <= chunk + size for chunk, size in self.chunks)):
-            return key, None
-        return key, [(start, stop, self.device.pack(key, start, stop))]
+        rows = self._group_rows(key)
+        if (rows and self.memory.phases[key[0]].groups == 1
+                and not any(chunk <= rows[0].offset and rows[-1].offset + rows[-1].bytes <= chunk + size
+                            for chunk, size in self.chunks)):
+            return []
+        return rows
 
-    def _push_group(self, packed):
-        """GroupLoader push: send a group's weight entries with their host column."""
-        key, pieces = packed
-        if pieces is None:
-            # 유일한 group: region마다 pack → push → 해제. weight 항목은 region을 넘지 않는다.
-            pushed = False
-            for chunk_start, size in self.chunks:
-                if not self._weight_entries(key, chunk_start, chunk_start + size):
-                    continue
-                piece = (chunk_start, chunk_start + size, self.device.pack(key, chunk_start, chunk_start + size))
-                self._push_piece(key, piece)
-                self._drop_piece(key, piece)
-                pushed = True
+    def _pack(self, key, rows):
+        """GroupLoader pack: lay rows that the table marks packing out on the host, then give the
+        table their host column and the host memory that holds them (the table frees it).
+
+        It may run on a background thread while kernels compute; it never touches the device.
+        """
+        handle, columns = self.device.pack(key, rows[0].offset, rows[-1].offset + rows[-1].bytes)
+        self.memory.finish_pack(rows, columns, HostCopy(handle, self.device.drop))
+
+    def _push_group(self, key):
+        """GroupLoader push: send a group's weight rows with their host column."""
+        rows = self._packable(key)
+        if rows:
+            self._push_weights(rows)
         else:
-            for piece in pieces:
-                self._push_piece(key, piece)
-            pushed = bool(pieces)
-        if pushed:
-            self.totals["weight_pushes"] += 1
+            # 유일한 group: region마다 pack → push → 해제. weight 항목은 region을 넘지 않는다.
+            for chunk_start, size in self.chunks:
+                piece = self._weight_entries(key, chunk_start, chunk_start + size)
+                if not piece:
+                    continue
+                self.memory.begin_pack(piece)
+                handle, columns = self.device.pack(key, chunk_start, chunk_start + size)
+                self.memory.finish_pack(piece, columns, HostCopy(handle, self.device.drop))
+                self._push_weights(piece)
+                self.memory.release(piece)
+        self.totals["weight_pushes"] += 1
 
-    def _push_piece(self, key, piece):
-        start, stop, _ = piece
-        self.totals["weight_bytes"] += self._push(
-            [(entry, 0, self.operand_bytes[entry]) for entry in self._weight_entries(key, start, stop)])
+    def _push_weights(self, rows):
+        self.memory.begin_push(rows)
+        self.totals["weight_bytes"] += self._push([(entry, 0, self.operand_bytes[entry]) for entry in rows])
+        self.memory.finish_push(rows)
 
-    def _drop_group(self, packed):
-        """GroupLoader release: free the host layout of a pushed (or prefetched, unused) group."""
-        key, pieces = packed
-        for piece in pieces or ():
-            self._drop_piece(key, piece)
-
-    def _drop_piece(self, key, piece):
-        start, stop, device_packed = piece
-        self.device.drop(device_packed)
-        for entry in self._weight_entries(key, start, stop):
-            del self.memory.hosts[entry]
+    def _release_group(self, key):
+        """GroupLoader release: free the host copy of a group (pushed, kept or prefetched and unused)."""
+        rows = self._packable(key)
+        if rows and self.memory.packed(rows):
+            self.memory.release(rows)
 
     def _push(self, rows):
         """Send rows (entry, start, bytes): bytes [start, start + bytes) of a memory-table entry on
@@ -833,8 +861,10 @@ class PIMSession:
             times["kv_push_ms"] += push_ms
         if self.weight_upload == "kernel":
             self._upload_kernel(kernel)
+        self.memory.use_scratch(kernel.name)
         for name, milliseconds in self.device.run(kernel, matrices, output).items():
             times[name] = times.get(name, 0.0) + milliseconds
+        self.memory.leave_scratch()
         times["calls"] += 1
 
     def release(self):
@@ -843,11 +873,14 @@ class PIMSession:
         self._free_model()
 
     def _free_model(self):
-        # background pack이 kernel의 host 자원을 쓰고 있을 수 있으므로 loader를 먼저 닫는다.
+        # background pack이 kernel의 host 자원을 쓰고 있을 수 있으므로 loader를 먼저 닫는다. 닫으면 memory
+        # table이 남은 host 사본을 모두 해제한다.
         if self.loader is not None:
             self.loader.close()
             for name, value in self.loader.totals.items():
                 self.totals[name] += value
+        if self.memory is not None and self.memory.scratch is not None:
+            self.device.library.pim_device_image_destroy(*self.memory.scratch)
         self.device.free()
         # context가 region 안의 buffer를 가리키므로 kernel을 먼저 해제한다.
         for region in self.regions.values():
@@ -855,6 +888,7 @@ class PIMSession:
         self.plans = {}
         self.memory = None
         self.plans_of_group = {}
+        self.group_rows = {}
         self.operand_bytes = {}
         self.chunks = []
         self.regions = {}

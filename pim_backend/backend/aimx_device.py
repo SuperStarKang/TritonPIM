@@ -332,7 +332,8 @@ class AiMXDevice:
         The stub lays a weight out in the job's image (one per FPGA, laid out like the range),
         or, for a stage shared over devices, once in a pool that every FPGA of the stage points
         at. Pack calls write host memory only, so this may run while other kernels compute.
-        Returns (images {FPGA: image}, image bytes, [(pool, bytes)]) for drop.
+        Returns ((images {FPGA: image}, image bytes, [(pool, bytes)]), {entry: host column}); the
+        memory table frees the first part with drop.
         """
         import torch
 
@@ -346,7 +347,7 @@ class AiMXDevice:
         images = {fpga: self.library.pim_device_image_create(stop - start)
                   for fpga in sorted({fpga for kernel in weights for fpga in kernel.fpgas})}
         pools = []
-        hosts = self.session.memory.hosts
+        columns = {}
         for kernel, entries in weights.items():
             jobs, slots = len(kernel.fpgas), len(kernel.operands)
             # stub은 weight buffer(VA v)를 host + (v - pack_va)에 쓴다. pack_va를 그 FPGA에서
@@ -380,10 +381,14 @@ class AiMXDevice:
                 for job, fpga in enumerate(kernel.fpgas):
                     column[fpga - self.base_fpga] = (shared[job * slots + slot]
                                                      or images[fpga] + entry.offset - start)
-                hosts[entry] = column
+                columns[entry] = column
         # 이 thread의 host 조립 buffer를 돌려준다. 다른 thread는 계속 kernel을 실행하고 있을 수 있다.
         self.library.aimx_host_cache_clear_thread()
-        return images, stop - start, pools
+        return (images, stop - start, pools), columns
+
+    def scratch_bytes(self):
+        """The stub stages inputs and outputs itself; the memory table holds no host scratch."""
+        return 0
 
     def drop(self, packed):
         images, bytes, pools = packed

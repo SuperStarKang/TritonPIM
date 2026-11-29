@@ -12,9 +12,11 @@ kernel loads nothing. Every DPU has the same MRAM layout, so a region is the tab
 itself at MRAM_BASE + offset and needs no allocation. Programs live in IRAM, so the MRAM
 table holds no state.
 
-pack lays a group's weights out in the kernels' host pools; the host column of a weight
-entry points every DPU at its pool block, so DPUs that hold the same weights share one
-block.
+pack lays a group's weights out in host images it allocates with the Device ABI, one per
+kernel, and hands them to the memory table, which frees them (drop) when no row points into
+them; the host column of a weight entry points every DPU at its block, so DPUs that hold the
+same weights share one block. Kernel inputs and outputs are laid out in the memory table's
+host scratch, one buffer for every kernel. The native kernel allocates no host memory.
 
 The key/value cache (kv_rows, design/KVCache_Common.md §7): an instance of a cache kernel
 takes the DPUs of its head group, and position p is on DPU p mod (DPUs per head) as row
@@ -95,13 +97,14 @@ class UPMEMDevice:
         signatures = {
             "upmem_runtime_load": ([ctypes.c_char_p], ctypes.c_int),
             "upmem_model_create": ([uint, uint, uint, uints, uints, uints, uints, uints,
-                                    ctypes.POINTER(ctypes.c_uint64), uint, uint, uint], pointer),
+                                    ctypes.POINTER(ctypes.c_uint64), uints, uint, uint, uint], pointer),
             "upmem_model_arguments": ([pointer, ctypes.POINTER(pointer), uint], None),
             "upmem_model_stats": ([pointer, ctypes.POINTER(TransferStats)], None),
             "upmem_model_mapping": ([pointer, uints], None),
             "upmem_model_close": ([pointer], None),
-            "upmem_model_pools_acquire": ([pointer], None),
-            "upmem_model_pools_release": ([pointer], None),
+            "upmem_model_scratch_bytes": ([pointer], ctypes.c_uint64),
+            "upmem_model_weight_bytes": ([pointer], ctypes.c_uint64),
+            "upmem_model_pools_acquire": ([pointer, pointer, pointer], None),
             "upmem_model_unit_hosts": ([pointer, uint, pointer], None),
         }
         for name, (arguments, returns) in signatures.items():
@@ -208,6 +211,7 @@ class UPMEMDevice:
         uint = ctypes.c_uint32
         pool_count = uint.in_dll(kernel.library, "pim_model_pool_count").value
         pool_bytes = (ctypes.c_uint64 * pool_count).in_dll(kernel.library, "pim_model_pool_bytes")
+        pool_bindings = (uint * pool_count).in_dll(kernel.library, "pim_model_pool_bindings")
         mapping = (uint * 3).in_dll(kernel.library, "pim_model_device_mapping")
         metadata_bytes = uint.in_dll(kernel.library, "pim_model_metadata_bytes").value
         config = kernel.config
@@ -217,7 +221,7 @@ class UPMEMDevice:
             (uint * 3)(*(binding.role for binding in kernel.bindings)),
             (uint * 3)(*kernel.addresses),
             (uint * 3)(*(binding.size for binding in kernel.bindings)),
-            pool_bytes, pool_count, metadata_bytes, len(kernel.scalar_arguments),
+            pool_bytes, pool_bindings, pool_count, metadata_bytes, len(kernel.scalar_arguments),
         )
         self.kernels.append(kernel)
         kernel.arguments = (ctypes.c_void_p * (kernel.instance_count * len(kernel.scalar_arguments)))()
@@ -235,36 +239,42 @@ class UPMEMDevice:
         self.totals["program_loads"] += self.library.upmem_runtime_load(self.programs[phase].encode())
         self.totals["program_load_ms"] += (time.perf_counter_ns() - start) / 1e6
 
-    def pack(self, key, start, stop):
-        """Lay the weights of the group's kernels in the table range [start, stop) out in their pools
-        and fill the host column of their weight entries.
+    def scratch_bytes(self):
+        """Host scratch bytes: the largest input and output layout of a bound kernel."""
+        return max(self.library.upmem_model_scratch_bytes(kernel.handle) for kernel in self.kernels)
 
-        PACK calls only fill host pools (no DPU access), so this may run while DPUs compute.
-        Returns the kernels whose pools hold the layout, for drop.
+    def pack(self, key, start, stop):
+        """Lay the weights of the group's kernels in the table range [start, stop) out in one host
+        image per kernel (Device ABI) and read the host column of their weight entries.
+
+        PACK calls only fill host memory (no DPU access), so this may run while DPUs compute.
+        Returns ([(image, bytes)], {entry: host column}); the memory table frees the images (drop).
         """
         import torch
 
-        hosts = self.session.memory.hosts
-        kernels = []
+        images = []
+        columns = {}
         for plan in self.session.plans_of_group[key]:
             for kernel in plan.kernels:
                 weights = [(index, entry) for index, (binding, entry) in enumerate(zip(kernel.bindings, kernel.entries))
                            if binding.role == WEIGHT and start <= entry.offset < stop]
                 if not weights:
                     continue
-                self.library.upmem_model_pools_acquire(kernel.handle)
+                size = self.library.upmem_model_weight_bytes(kernel.handle)
+                image = self.library.pim_device_image_create(size)
+                images.append((image, size))
+                self.library.upmem_model_pools_acquire(kernel.handle, self.session.memory.scratch[0], image)
                 self._invoke(kernel, kernel.preparation_matrices, kernel.preparation_output,
                              upload_weights=PACK)
                 for index, entry in weights:
                     column = torch.zeros(self.num_units, dtype=torch.int64)
                     self.library.upmem_model_unit_hosts(kernel.handle, index, column.data_ptr())
-                    hosts[entry] = column
-                kernels.append(kernel)
-        return kernels
+                    columns[entry] = column
+        return images, columns
 
-    def drop(self, packed):
-        for kernel in packed:
-            self.library.upmem_model_pools_release(kernel.handle)
+    def drop(self, images):
+        for image, size in images:
+            self.library.pim_device_image_destroy(image, size)
 
     def _invoke(self, kernel, matrices, output, *, upload_weights=0):
         argument_count = len(kernel.scalar_arguments)
@@ -315,11 +325,10 @@ class UPMEMDevice:
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()
-        self.library.upmem_model_pools_acquire(kernel.handle)
+        # 입력·출력은 memory table의 host scratch에 놓는다. 실행은 weight를 배치하지 않으므로 weight 버퍼는 넘기지 않는다.
+        self.library.upmem_model_pools_acquire(kernel.handle, self.session.memory.scratch[0], None)
         self._invoke(kernel, matrices, output)
         invoke_ms = (time.perf_counter_ns() - start) / 1e6
-        # 이번 실행의 host pool(입력 배치, 출력 회수)을 놓는다. 다음 실행이 다시 잡는다.
-        self.library.upmem_model_pools_release(kernel.handle)
         self.totals["invoke_ms"] += invoke_ms
         return {"invoke_ms": invoke_ms}
 

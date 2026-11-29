@@ -31,9 +31,12 @@ struct upmem_model_kernel {
     uint32_t addresses[3];
     uint32_t sizes[3];
     void **pointers[3];
-    // host 조립 pool. upmem_model_pools_acquire가 잡고 release가 놓는다 (그 사이에만 kernel 호출 가능).
+    // host 조립 pool. 이 kernel은 host memory를 잡지 않는다: weight pool은 pack마다 memory table이 넘기는
+    // weight 버퍼 안의 자리, 입력·출력 pool은 모든 kernel이 함께 쓰는 host scratch 안의 자리다.
     void **pools;
     uint64_t *pool_bytes;
+    // pool을 쓰는 binding 번호 (생성 host의 pim_model_pool_bindings)
+    uint32_t *pool_bindings;
     uint32_t pool_count;
     void *metadata;
     uint32_t metadata_bytes;
@@ -48,8 +51,8 @@ struct upmem_model_kernel *upmem_model_create(
     uint32_t kind, uint32_t instances, uint32_t batch_size, const uint32_t *partitions,
     const uint32_t *device_mapping, const uint32_t *roles,
     const uint32_t *addresses, const uint32_t *sizes,
-    const uint64_t *pool_bytes, uint32_t pool_count, uint32_t metadata_bytes,
-    uint32_t argument_count);
+    const uint64_t *pool_bytes, const uint32_t *pool_bindings, uint32_t pool_count,
+    uint32_t metadata_bytes, uint32_t argument_count);
 void upmem_model_arguments(struct upmem_model_kernel *kernel, void **arguments,
                            uint32_t upload_weights);
 // 이번 호출에서 binding을 pack하는지: PACK이면 weight, 실행이면 입력. 상주 cache는 pack하지 않는다.
@@ -63,8 +66,13 @@ void upmem_model_launch(struct upmem_model_kernel *kernel);
 void upmem_model_stats(struct upmem_model_kernel *kernel,
                        struct upmem_resident_stats *stats);
 void upmem_model_mapping(struct upmem_model_kernel *kernel, uint32_t *mapping);
-void upmem_model_pools_acquire(struct upmem_model_kernel *kernel);
-void upmem_model_pools_release(struct upmem_model_kernel *kernel);
+// 이 kernel의 입력·출력 pool이 host scratch에서 차지하는 bytes (pool마다 page 단위로 올림)
+uint64_t upmem_model_scratch_bytes(struct upmem_model_kernel *kernel);
+// 이 kernel의 weight pool이 weight 버퍼에서 차지하는 bytes (pool마다 page 단위로 올림)
+uint64_t upmem_model_weight_bytes(struct upmem_model_kernel *kernel);
+// 입력·출력 pool을 scratch 안의 자리로, weights가 NULL이 아니면 weight pool을 그 안의 자리로 정한다.
+// kernel 호출 전에 부른다. 버퍼는 호출자(memory table)가 잡고 놓는다.
+void upmem_model_pools_acquire(struct upmem_model_kernel *kernel, void *scratch, void *weights);
 void upmem_model_close(struct upmem_model_kernel *kernel);
 
 #ifdef __cplusplus
