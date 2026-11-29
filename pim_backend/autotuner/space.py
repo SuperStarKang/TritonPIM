@@ -433,3 +433,23 @@ def structured_valid_configs(problem, target, spec, count, rng, engine):
         seen.add(config.key())
         configs.append(config)
     return configs
+
+
+def scheduled_valid_configs(problem, target, spec, engine):
+    """Every valid config whose Tiles cover the Block Group grid in one of
+    ``spec.initial_round_patterns`` (as seeds and structured configs do),
+    over every Block, Group and legal partition value.
+    """
+    legal = legal_partitions(problem, target, spec)
+    configs = {}
+    for blocks in product(*(axis_values(problem, spec, "block", axis) for axis in range(3))):
+        for groups in product(*(axis_values(problem, spec, "group", axis) for axis in range(3))):
+            total_groups = _execution_tiles(problem, blocks, groups, (1, 1, 1))
+            for partitions in legal:
+                for rounds in spec.initial_round_patterns:
+                    config = make_config(blocks, groups, tuple(
+                        ceil_div(total_groups[axis], partitions[axis] * rounds[axis])
+                        for axis in range(3)), partitions)
+                    if engine.valid(config):
+                        configs[config.key()] = config
+    return list(configs.values())

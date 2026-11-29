@@ -17,7 +17,7 @@ from .forest import RandomForestClassifier
 from .model import target_model
 from .space import axis_values, build_config_space, heuristic_seeds, make_config
 from .space import ladder_neighbors, legal_partitions, regroup
-from .space import structured_valid_configs
+from .space import scheduled_valid_configs, structured_valid_configs
 from .types import PIMBenchmarkResult, ceil_div, pim_hierarchy
 
 
@@ -260,15 +260,22 @@ def tune(problem, target, benchmark_fn, *, space=None, cache=None,
          budget=None, seed=0, search_copies=5,
          select_per_generation=8, good_quantile=0.1,
          diversity_weight=0.2, retune=False, verbose=False,
-         constraint=None, initial=(), secondary=None):
+         constraint=None, initial=(), secondary=None, random_only=False):
     """Measure initial candidates, then search with LFBO until the budget ends.
 
     The initial candidates are ``initial``, the parallelism-level seeds (up to
     half of the benchmark budget), similar cached configs, and structured
-    random configs (a quarter of the budget). LFBO uses the rest.
+    random configs (a quarter of the budget). LFBO uses the rest: it mutates
+    the fastest ``search_copies`` records, and the next ``search_copies`` by
+    time while those have no unmeasured valid neighbor. When no record has
+    one, the generation measures unmeasured ``scheduled_valid_configs`` in
+    random order; the search ends when none is left.
     ``secondary(record)`` is a second cost the caller weighs against time;
     when given, LFBO also labels the records on the (time, secondary) Pareto
     front good and mutates them besides the fastest ones.
+    ``random_only`` is the random-search baseline: it measures ``initial`` and
+    then ``scheduled_valid_configs`` in random order until the budget ends,
+    without seeds, cached configs or LFBO.
     """
     spec = space if space is not None else build_config_space(problem, target)
     budget = budget if budget is not None else SearchBudget()
@@ -371,16 +378,22 @@ def tune(problem, target, benchmark_fn, *, space=None, cache=None,
         return min(record.result.total_ms for record in ok)
 
     start_time = time.monotonic()
-    seeds = heuristic_seeds(problem, target, spec, engine)[:max(1, budget.max_benchmarks // 2)]
-    structured_configs = structured_valid_configs(
-        problem, target, spec, max(1, budget.max_benchmarks // 4), rng, engine)
-    warm = cache.lookup_similar(problem, target) if cache is not None else []
-    population = (
-        [(config, "initial") for config in initial]
-        + [(config, "seed") for config in seeds[:1]]
-        + [(config, "warm-cache") for config in warm]
-        + [(config, "seed") for config in seeds[1:]]
-        + [(config, "structured") for config in structured_configs])
+    if random_only:
+        # 비교용 무작위 탐색: seed, cache의 비슷한 config, LFBO 없이 유효 config를 무작위 순서로 잰다
+        candidates = scheduled_valid_configs(problem, target, spec, engine)
+        rng.shuffle(candidates)
+        population = [(config, "initial") for config in initial] + [(config, "random") for config in candidates]
+    else:
+        seeds = heuristic_seeds(problem, target, spec, engine)[:max(1, budget.max_benchmarks // 2)]
+        structured_configs = structured_valid_configs(
+            problem, target, spec, max(1, budget.max_benchmarks // 4), rng, engine)
+        warm = cache.lookup_similar(problem, target) if cache is not None else []
+        population = (
+            [(config, "initial") for config in initial]
+            + [(config, "seed") for config in seeds[:1]]
+            + [(config, "warm-cache") for config in warm]
+            + [(config, "seed") for config in seeds[1:]]
+            + [(config, "structured") for config in structured_configs])
 
     for config, origin in population:
         if config.key() in seen or not engine.valid(config):
@@ -392,7 +405,9 @@ def tune(problem, target, benchmark_fn, *, space=None, cache=None,
 
     generation = 0
     stale_generations = 0
-    while generation < budget.max_generations and not out_of_budget():
+    # LFBO가 고를 이웃이 없을 때 무작위 순서로 재는 유효 config. 처음 필요할 때 만든다.
+    unmeasured = None
+    while not random_only and generation < budget.max_generations and not out_of_budget():
         generation += 1
         labels = make_quantile_labels(records, good_quantile)
         front = [] if secondary is None else pareto_records(records, secondary)
@@ -408,48 +423,63 @@ def tune(problem, target, benchmark_fn, *, space=None, cache=None,
         forest = RandomForestClassifier(seed=rng.randrange(2 ** 31))
         forest.fit(X, np.asarray(labels))
 
-        copies = sorted(
+        ranked = sorted(
             (record for record in records if record.result.ok),
             key=lambda record: record.result.total_ms,
-        )[:search_copies]
+        )
+        copies = ranked[:search_copies]
         copies += [record for record in front
                    if all(record is not copy for copy in copies)]
-        candidates = []
-        for record in copies:
-            vector = np.asarray(
-                config_feature_vector(record.config, record.features),
-                dtype=float)
-            path = forest.sample_tree(rng).decision_path(vector)
-            fragments = []
-            for index in path:
-                for fragment in influenced_fragments(names[index]):
-                    if fragment not in fragments:
-                        fragments.append(fragment)
-            candidates.extend(semantic_mutate(
-                problem, target, record.config, fragments, spec, partitions))
-
+        next_copy = search_copies
         scored = []
         scored_keys = set()
-        for config in candidates:
-            key = config.key()
-            if key in seen or key in scored_keys or not engine.valid(config):
-                continue
-            scored_keys.add(key)
-            features = extract_features(problem, target, config)
-            probability = forest.predict_prob(
-                config_feature_vector(config, features))
-            scored.append(ScoredCandidate(config, features, probability))
+        # 상위 기록의 이웃을 모두 쟀으면 그다음 순위 기록 search_copies개의 이웃으로 내려간다
+        while copies and not scored:
+            for record in copies:
+                vector = np.asarray(
+                    config_feature_vector(record.config, record.features),
+                    dtype=float)
+                path = forest.sample_tree(rng).decision_path(vector)
+                fragments = []
+                for index in path:
+                    for fragment in influenced_fragments(names[index]):
+                        if fragment not in fragments:
+                            fragments.append(fragment)
+                for config in semantic_mutate(
+                        problem, target, record.config, fragments, spec, partitions):
+                    key = config.key()
+                    if key in seen or key in scored_keys or not engine.valid(config):
+                        continue
+                    scored_keys.add(key)
+                    features = extract_features(problem, target, config)
+                    probability = forest.predict_prob(
+                        config_feature_vector(config, features))
+                    scored.append(ScoredCandidate(config, features, probability))
+            copies = ranked[next_copy:next_copy + search_copies]
+            next_copy += search_copies
 
         selected = rank_with_diversity_penalty(
             scored, select_per_generation, diversity_weight)
+        origin = "LFBO"
         if not selected:
+            # 측정한 기록 모두의 이웃을 쟀으면 아직 재지 않은 유효 config를 무작위 순서로 잰다
+            if unmeasured is None:
+                unmeasured = scheduled_valid_configs(problem, target, spec, engine)
+                rng.shuffle(unmeasured)
+            selected = [ScoredCandidate(config, extract_features(problem, target, config), None)
+                        for config in [config for config in unmeasured
+                                       if config.key() not in seen][:select_per_generation]]
+            origin = "random"
+        if not selected:
+            if verbose:
+                print(f"[autotuner] no unmeasured valid config left after {len(records)} records")
             break
         previous_best = best_ms()
         for candidate in selected:
             if candidate.config.key() not in measured and out_of_budget():
                 continue
             seen.add(candidate.config.key())
-            measure(candidate.config, candidate.features, "LFBO")
+            measure(candidate.config, candidate.features, origin)
 
         new_best = best_ms()
         improvement = (previous_best - new_best) / previous_best
