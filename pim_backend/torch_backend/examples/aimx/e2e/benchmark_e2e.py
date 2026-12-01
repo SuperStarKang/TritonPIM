@@ -18,7 +18,8 @@ group0_load_ms (group 0's pack + push, inside h2d) and ttft_without_group0_load_
 run_upmem.py CSV: first_token_ms (embedding to the first token, without tokenization) in the
 items h2d (weight pack + push, runs waiting for a background pack, desc_h2d, h2d, h2d_const), pim (invoke), d2h
 and cpu (the rest), their
-shares, then every breakdown item as detail_* (they add up to ttft_ms). gemm.csv (weight GEMMs)
+shares, then every breakdown item as detail_* (they add up to ttft_ms), then the paper's parts as
+part_* (experiment_common.time_parts, the same names as UPMEM's; they add up to ttft_ms). gemm.csv (weight GEMMs)
 and attention.csv (QK^T and PV) have one row per PIM kernel, summed over the layers and averaged
 over the later requests (the first request with --repeat 0): calls, wall time and its native slots.
 
@@ -38,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
     RULES, SLOTS, VARIANTS, add_device_arguments, compile_session, memory_record, print_request,
-    request_breakdown, kernel_records, kernel_rows, write_csv,
+    request_breakdown, time_parts, kernel_records, kernel_rows, write_csv,
 )
 from llama_workloads import (
     KV_MODES, SEQUENCE, LlamaAimxLayer, load_llama, position_embeddings, prompt_ids, reference_layer,
@@ -156,6 +157,9 @@ def main():
                             logits.flatten().double(), reference_logits.flatten().double(), dim=0).item(),
                     }
                     call["per_layer_ms"] = call["layers_ms"] / args.layers
+                    call["parts"] = time_parts(call, call["phases"]["run"],
+                                               call["tokenization_ms"] + call["embedding_ms"] + call["lm_head_ms"]
+                                               + call["kinds"]["cpu_ms"])
                     call["ttft_without_group0_load_ms"] = ttft_ms - call["group0_load_ms"]
                     calls.append(call)
                     print_request(f"{phase}={step} ttft_ms={ttft_ms:.1f} "
@@ -231,7 +235,8 @@ def main():
                      "group0_load_ms": call["group0_load_ms"],
                      "ttft_without_group0_load_ms": call["ttft_without_group0_load_ms"],
                      "first_token_ms": first_token_ms, "layers_ms": call["layers_ms"], **items,
-                     **{"detail_" + name: value for name, value in detail.items()}})
+                     **{"detail_" + name: value for name, value in detail.items()},
+                     **{"part_" + name: value for name, value in call["parts"].items()}})
     if samples:
         names = [name for name in rows[0] if name not in ("iter", "phase", "seq")]
         sample_rows = rows[1:]

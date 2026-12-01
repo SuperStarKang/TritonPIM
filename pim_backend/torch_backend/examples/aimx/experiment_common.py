@@ -126,13 +126,37 @@ def slot_totals(records):
     return totals
 
 
+def time_parts(walls, run, host_op_ms):
+    """A request or a decode step in the paper's parts, the same names as UPMEM's part_* columns:
+    walls holds its session wall counters, run the slot sums of its PIM calls (slot_totals) and
+    host_op_ms the time outside the PIM calls, weight loads and cache pushes; they add up to the
+    request (step). AiMX has no split-K reduction slot."""
+    return {
+        "pim_kernel_ms": run["invoke"],
+        # run이 background pack을 기다린 시간도 weight 배치에 넣는다
+        "weight_layout_ms": walls["pack_wall_ms"] + walls["pack_wait_ms"],
+        "weight_h2d_ms": walls["upload_wall_ms"],
+        "input_layout_ms": run["layout_in"],
+        # descriptor DMA는 kernel 호출마다 입력과 함께 보낸다
+        "input_h2d_ms": run["desc_h2d"] + run["h2d"],
+        "kv_h2d_ms": walls["kv_push_ms"],
+        "d2h_ms": run["d2h"],
+        "output_layout_ms": run["layout_out"],
+        "host_op_ms": host_op_ms,
+        # 출력을 0으로 시작하는 상수 업로드(h2d_const)는 UPMEM의 buffer_init처럼 준비로 본다
+        "setup_ms": run["alloc"] + run["build"] + run["h2d_const"],
+        # run 호출의 native 칸 밖: ctypes 호출, lock, stub 안의 측정되지 않은 구간
+        "other_ms": walls["run_wall_ms"] - sum(run[name] for name in SLOTS),
+    }
+
+
 def request_breakdown(before, after, weight_kernels, layers_ms):
     """One request from two session.stats(): counters, PIM wall, slot sums and the weight/activation/CPU split."""
     breakdown = {key: {field: value - before["breakdown"][key][field]
                        for field, value in record.items() if field != "jobs"}
                  for key, record in after["breakdown"].items()}
     wall = {name: after[name] - before[name]
-            for name in ("pack_wall_ms", "upload_wall_ms", "pack_wait_ms", "run_wall_ms")}
+            for name in ("pack_wall_ms", "upload_wall_ms", "pack_wait_ms", "kv_push_ms", "run_wall_ms")}
     phases = {kind: slot_totals([record for key, record in breakdown.items() if key.startswith(kind + ":")])
               for kind in ("run",)}
     weight_run_ms = sum(record["wall_ms"] for key, record in breakdown.items()

@@ -39,7 +39,8 @@ cpu (the rest, the cache push included as on UPMEM), their shares, then every br
 step_ms), then the parts of detail_weight_upload_ms outside that sum: weight_concat_ms (torch.cat),
 weight_pack_ms (packing or waiting for a background pack), weight_push_ms (uploading) and
 entry_pack_ms, entry_upload_ms (the upload of a single weight group, the setup that the config
-selection leaves out). gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have
+selection leaves out), then the paper's parts as part_* (experiment_common.time_parts, the same
+names as UPMEM's; they add up to step_ms). gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have
 one row per PIM kernel, summed over the layers and averaged over the steps after the first.
 compile_report.json is compile_model's report: the selected configs and the estimated request time.
 
@@ -59,7 +60,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
-    RULES, SLOTS, VARIANTS, add_device_arguments, slot_totals, kernel_records, kernel_rows, write_csv,
+    RULES, SLOTS, VARIANTS, add_device_arguments, slot_totals, time_parts, kernel_records, kernel_rows,
+    write_csv,
 )
 from llama_decode import (
     LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, flush_tokens, generate, prefill_caches,
@@ -258,6 +260,8 @@ def main():
         items.update({name.replace("_ms", "_pct"): 100 * value / ms for name, value in list(items.items())})
         rows.append({"step": index, "position": args.prompt_tokens + index, "step_ms": ms, "layers_ms": layers_ms,
                      **items, **{"detail_" + name: value for name, value in detail.items()},
+                     **{"part_" + name: value for name, value in
+                        time_parts(counter, run, detail["cpu_outside_layers_ms"] + detail["cpu_layers_ms"]).items()},
                      # detail_weight_upload_ms 안의 torch.cat 시간이라 detail 합에는 따로 더하지 않는다
                      "weight_concat_ms": counter["concat_ms"],
                      # detail_weight_upload_ms를 pack(기다린 시간 포함)과 push로 나눈 값, 그중 group이 하나인
