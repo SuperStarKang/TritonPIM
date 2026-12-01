@@ -29,7 +29,7 @@ key/value 전송 대기열)은 [Model Runtime 설계 "모델 실행"](ModelRunti
 | head packing | 컴파일러가 결정 (`--qk-heads 1 --pv-heads 1` 기본) | `torch_backend/fx_packing.py` 규칙 (1)(3), decode는 (4)(5) |
 | KV 공유 | `--kv share` (query head h가 KV head h // group을 읽음) | `llama_workloads.py` |
 | autotune | kernel class마다 최대 `--max-benchmarks`(50)회, 실행마다 `--cache`. config 선택은 prefill을 요청당 3회(`repeats={"prefill": 3}`), decode를 생성 token 수 − 1회 실행하는 것으로 본다 | `experiment_common.compile_session`, `benchmark_decode.main`, `scripts/experiments/*.sh` |
-| CPU thread | 측정 프로세스는 `torch.set_num_threads(8)`. `run_silent_decode.sh`만 `OMP_NUM_THREADS=8`, `OMP_DYNAMIC=false`를 export한다 (autotune 측정 프로세스에 미치는 차이는 §7) | `benchmark_e2e.main`, `benchmark_decode.main`, `run_silent_prefill.sh`, `run_silent_decode.sh` |
+| CPU thread | 측정 프로세스는 `torch.set_num_threads(8)`. 두 스크립트 모두 `OMP_NUM_THREADS=8`, `OMP_DYNAMIC=false`를 export하므로 autotune 측정 프로세스(spawn)도 8 thread다 | `benchmark_e2e.main`, `benchmark_decode.main`, `run_silent_prefill.sh`, `run_silent_decode.sh` |
 | lm_head | 마지막 행만 CPU FP32 | `benchmark_e2e.py`, `benchmark_decode.py` |
 | prompt | `examples/upmem/e2e/prompt.txt` 앞에서 N token | 실험 스크립트 |
 
@@ -289,23 +289,40 @@ S off 구성의 `group0_load_ms`는 layer 0 하나의 업로드이므로, 구성
 
 ---
 
-## 6. 실행 순서 (FPGA 4/8장 서버)
+## 6. 실행 순서 (FPGA 8장 서버)
+
+코드는 `experiment` branch에 있다. 45abab2 뒤의 C++ 변경은 UPMEM 파일뿐이므로, 693248d(`h2d_const` 칸) 이후로 빌드한
+서버는 `git pull`만 하고 다시 빌드하지 않는다. 그보다 앞선 빌드라면 `3_build_triton.sh`로 다시 설치한다(`CC=gcc CXX=g++`,
+`llvm_toolchain` env는 zstd 경로만 쓴다). `scripts/env.sh`의 `AIMX_PIM_SW`는 그 서버의 pim_sw 경로여야 한다.
+2026-12-01 전의 autotune cache는 `weight_push` 기록이 없어 쓸 수 없으므로 실행마다 새 `--tag`를 준다.
+모든 실행은 `--keep-packed`로 weight group을 요청 전에 pack해 둔다(선택 수식의 U는 push만이다). 같은 FPGA를 쓰고
+CPU 경합이 측정을 바꾸므로 한 번에 하나씩, 위에서부터 차례로 실행한다. 스크립트는 실패하면 멈추므로(`set -e`) FPGA 개수마다
+나눠 실행한다.
 
 ```bash
-# 1) 코드: 실험 코드는 decode branch에 있다 (origin/experiment는 decode보다 뒤, 2026-11-11 기준 29 commit)
-cd <ROOT>/triton_shared && git checkout decode && git pull origin decode
-# 2) scripts/env.sh의 AIMX_PIM_SW를 그 서버의 pim_sw 경로로 설정한다 (주석 처리돼 있으면 AiMX build가 멈춘다)
-# 3) Triton + triton_shared + pim_backend 다시 설치 (시스템 gcc, pim_triton env)
-cd <ROOT> && ./triton_shared/scripts/3_build_triton.sh
-# 4) 이전 결과와 autotune cache 삭제 (남아 있으면 탐색 없이 재사용)
-rm -rf results/prefill results/decode
-# 5) 실행 (같은 FPGA를 쓰므로 순서대로)
-./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
-./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 4,8 --seq 128,256,512,1024
+# 0) 확인: merge 뒤 코드(Qwen3, load_inclusive, h2d_const, part_* 열)를 짧게 돌린다
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 2 --seq 128 --models qwen3 --repeat 1 --keep-packed --rule load_inclusive --tag smoke
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 2 --seq 128 --models qwen3 --new-tokens 17 --steps 2 --keep-packed --rule load_inclusive --tag smoke
+# 1) scalability: FPGA 1·2·4·8 × 3모델 × 4규칙, prefill 1024, decode 1024 + 128
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 1 --models llama2,llama3,qwen3 --keep-packed --rule optimal,fastest,smallest,load_inclusive --tag rules
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 2 --models llama2,llama3,qwen3 --keep-packed --rule optimal,fastest,smallest,load_inclusive --tag rules
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 4 --models llama2,llama3,qwen3 --keep-packed --rule optimal,fastest,smallest,load_inclusive --tag rules
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 8 --models llama2,llama3,qwen3 --keep-packed --rule optimal,fastest,smallest,load_inclusive --tag rules
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 1 --models llama2,llama3,qwen3 --new-tokens 128 --keep-packed --rule optimal --tag rules
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 1 --models llama2,llama3,qwen3 --new-tokens 128 --steps 33 --keep-packed --rule fastest,smallest,load_inclusive --tag rules
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 2 --models llama2,llama3,qwen3 --new-tokens 128 --keep-packed --rule optimal,fastest,smallest,load_inclusive --tag rules
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 4 --models llama2,llama3,qwen3 --new-tokens 128 --keep-packed --rule optimal,fastest,smallest,load_inclusive --tag rules
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 8 --models llama2,llama3,qwen3 --new-tokens 128 --keep-packed --rule optimal,fastest,smallest,load_inclusive --tag rules
+# 2) 길이: FPGA 8, optimal. 입력 sweep(prefill), 문맥 sweep(decode, 출력 128), 출력 sweep(입력 1024, 출력 2048의
+#    앞 n step 합). 입력 1024의 prefill과 (1024, 128) decode는 1)의 f8 optimal을 쓴다
+./triton_shared/scripts/experiments/run_silent_prefill.sh --fpgas 8 --models llama2,llama3,qwen3 --seq 128,256,512,2048 --keep-packed --tag length
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 8 --models llama2,llama3,qwen3 --seq 128,256,512,2048 --new-tokens 128 --keep-packed --tag out128
+./triton_shared/scripts/experiments/run_silent_decode.sh --fpgas 8 --models llama2,llama3,qwen3 --seq 1024 --new-tokens 2048 --keep-packed --tag out2048
 ```
 
-`3_build_triton.sh`는 `CC=gcc CXX=g++`로 빌드한다. `llvm_toolchain` env는 LLVM 빌드(`2_build_llvm.sh`)에만
-쓰고, Triton 빌드에서는 zstd 경로(`CMAKE_PREFIX_PATH`)만 쓴다.
+f1 decode는 step 하나가 약 9 s라 optimal만 127 step을 모두 돌리고 나머지 규칙은 33 step(UPMEM decode 규칙 실험과 같다)으로
+돌린다. optimal run의 "step 0 + 126 × (step 1~32 평균)"과 실제 합을 비교해 외삽 오차를 본다. 결과 폴더 이름에는 생성
+token 수가 없으므로 출력 128과 2048은 `--tag`로 나눈다.
 
 ---
 
@@ -317,8 +334,8 @@ rm -rf results/prefill results/decode
 | 호스트 RAM | groups > 1이면 group 하나의 weight 전체를 host에서 pack한다. prefetch가 켜져 있으면 실행 중인 group과 다음 group의 image를 함께 가질 수 있다. checkpoint(약 13 GB)에 group image가 더해진다. phase의 유일한 group이 region 여러 개에 걸치면 region 하나씩 pack한다 | `runtime.GroupLoader`, `PIMSession._pack_group`, `AiMXDevice.pack` |
 | decode의 groups | slot을 공유하지 않는 것은 cache를 읽는 kernel의 state(context, descriptor chain)뿐이다. layer마다 따로 두고, weight는 다른 kernel처럼 group으로 나눌 수 있다. 32 layer weight가 다 들어가지 않으면 매 step 모든 group을 다시 올린다. f1에서의 실제 실행은 미확인 | `residency._plan_phase`(`kv_kernel_state_bytes`), `AiMXDevice.bind` |
 | 장치 할당 한도 | FPGA당 runtime heap `0x1FEE00000` (8 GB − 18 MB) | [Silent-PIM 설계](Silent-PIM_Design.md) §1 |
-| prefill config 선택 | `compile_session`이 `repeats={"prefill": 3}`을 주므로 resident 계획 = 3 × 실행 + 업로드, reloaded 계획 = 3 × (실행 + 업로드)로 둘이 다르다. resident는 시간이 더 작고 모든 layer가 한 FPGA에 들어갈 때만 고른다 | `experiment_common.compile_session`, `model_compile.select_configs` |
-| CPU thread | `run_silent_prefill.sh`는 `OMP_NUM_THREADS`를 export하지 않는다. 측정 프로세스는 `torch.set_num_threads(8)`이지만, autotune 측정 프로세스는 spawn으로 시작해 이 호출을 물려받지 않는다. `run_silent_decode.sh`에서는 환경변수로 8을 받고, `run_silent_prefill.sh`에서는 torch 기본값을 쓴다(값과 측정 시간에 미치는 영향은 미확인) | `run_silent_prefill.sh`, `run_silent_decode.sh`, `model_compile.KernelMeasurer` |
+| prefill config 선택 | `--prefill-repeats`(기본 1)가 R이다. T = R·L·E(group 하나) 또는 R·L·(E + U)(group 여럿)라 R은 선택을 바꾸지 않고 T̂의 크기만 바꾼다. phase 진입 push는 setup이라 T에 없다 | `experiment_common.compile_session`, `model_compile.select_configs` |
+| CPU thread | 두 스크립트 모두 `OMP_NUM_THREADS=8`을 export한다. autotune 측정 프로세스는 spawn으로 시작해 `torch.set_num_threads(8)`을 물려받지 않으므로 이 환경변수로 맞춘다. 2026-12-02 전의 `run_silent_prefill.sh` 결과는 측정 프로세스가 torch 기본 thread 수였다 | `run_silent_prefill.sh`, `run_silent_decode.sh`, `model_compile.KernelMeasurer` |
 | 주석과 동작 | `benchmark_decode.py`의 docstring과 주석은 첫 step에 cache 배치 대조가 있다고 적지만 그 동작은 95f0bc9에서 제거됐다 | `benchmark_decode.main` |
 | 정확도 | prefill `logits_cosine`, decode `rel_l2`. 짧은 seq(128)는 처음 실행할 때 확인 | `log.txt` |
 | 재실행 | 같은 결과 폴더면 cache 재사용. 새로 튜닝하려면 폴더 삭제 | `--cache $out/autotune_cache.json` |

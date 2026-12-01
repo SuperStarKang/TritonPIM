@@ -62,6 +62,10 @@ done
 [ -n "$fpgas_list" ] || usage
 source "$(dirname "$0")/../env.sh"
 EXAMPLES=$ROOT/triton_shared/pim_backend/torch_backend/examples
+# torch CPU thread와 OpenMP pool 크기를 고정한다. autotune 측정 프로세스(spawn)도 같은 값을 쓰므로, stub의
+# OpenMP layout이 측정(E)과 실행에서 같은 thread 수로 돈다 (run_silent_decode.sh, run_upmem_prefill.sh와 같다).
+export OMP_NUM_THREADS=8
+export OMP_DYNAMIC=false
 # 종료 시 segfault가 나면 그 순간의 Python stack을 남긴다.
 export PYTHONFAULTHANDLER=1
 
