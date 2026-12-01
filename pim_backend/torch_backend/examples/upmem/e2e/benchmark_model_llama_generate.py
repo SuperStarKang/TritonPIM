@@ -14,7 +14,9 @@ before the first cache kernel of the next step runs, the queued positions go out
 from the host cache: one row of every cache matrix to every DPU per tail positions, at the
 same offset on every DPU (design/KVCache_Common.md §7). The cache scales stay on the host.
 The first decode step includes the decode weight upload, which overwrites the prefill
-weights, and the prefill cache transfer. Every decode step is split like a run_upmem.py request
+weights, and the prefill cache transfer. phase_entry_ms keeps, for each phase, the pack and
+push of its weights when it is entered and its layers form one group (the setup that the
+config selection leaves out); with more groups every step pushes them. Every decode step is split like a run_upmem.py request
 (upmem_workloads.PartitionTimer): CPU, weight upload, program load, cache push, the native
 stages of every PIM call (h2d, kernel, d2h, reduction, host layout), the rest of the
 invoke, and other; the report keeps the first step and the mean of the others, and
@@ -270,6 +272,9 @@ def main():
         breakdown["kv_push_ms_per_flush"] = statistics.mean(decode_kv_push_ms[first_flush_step::tail])
         breakdown["kv_queue_ms_per_store"] = statistics.mean(
             ms for start, ms in kv_writes if start >= prefill_flushed)
+    # group이 하나인 phase에 들어갈 때 weight를 올린 시간 (GroupLoader entry_*). config 선택은 이 시간을 setup으로
+    # 빼므로 따로 남긴다. decode는 decode step들의 합이고, prefill은 요청 전체에서 그 합을 뺀 값이다.
+    decode_entry = {name: sum(totals[name] for totals in decode_totals) for name in ("entry_pack_ms", "entry_upload_ms")}
     report = {
         "status": "execution_complete", "runtime": "model_compile",
         "checkpoint": str(args.checkpoint.resolve()),
@@ -292,6 +297,8 @@ def main():
         "device_kv_bytes": memory.kv_bytes,
         "first_step_kv_push_ms": decode_kv_push_ms[0],
         "prefill_groups": prefill.groups, "decode_groups": decode.groups,
+        "phase_entry_ms": {"prefill": {name: transfers[name] - decode_entry[name] for name in decode_entry},
+                           "decode": decode_entry},
         "cpu_threads": torch.get_num_threads(), "omp_num_threads": os.getenv("OMP_NUM_THREADS", ""),
         "versions": {"torch": torch.__version__, "triton": triton.__version__},
         "target": asdict(session.spec),

@@ -187,7 +187,7 @@ def create_device(spec, session) -> Device:
 
 # GroupLoader가 누적하는 통계 이름. session이 통계를 합칠 때도 같은 이름을 쓴다.
 GROUP_LOAD_STATS = ("weight_uploads", "pack_wall_ms", "background_pack_ms", "upload_wall_ms",
-                    "group0_pack_ms", "group0_upload_ms")
+                    "group0_pack_ms", "group0_upload_ms", "entry_pack_ms", "entry_upload_ms")
 
 
 def group_order(memory):
@@ -214,7 +214,10 @@ class GroupLoader:
     overwrites the previous phase. The last phase runs again and again (one decode step per
     generated token), so its last group is followed by its own first group. The first key
     has nothing to hide behind, so its pack and push are also accumulated apart (group0_*),
-    to be subtracted from a request time. prefetch False packs every group when it is
+    to be subtracted from a request time. A phase with one group is pushed only when it is
+    entered (the first request, or after another phase overwrote it) and then stays; its pack
+    and push are also accumulated apart (entry_*), the setup that the selection leaves out
+    (model_compile.select_configs). prefetch False packs every group when it is
     entered, with nothing in the background. keep holds every host copy instead of releasing
     it, so a group entered again is only pushed; its host copies stay until close (the
     phase's weight bytes). record(lane, start_ns, end_ns, **fields) takes the start and end
@@ -228,6 +231,7 @@ class GroupLoader:
         self.order = order
         # 마지막 phase의 첫 group. 마지막 phase의 마지막 group 다음에 다시 들어간다.
         self.repeat_from = next(key for key in order if key[0] == order[-1][0])
+        self.single_group_phases = {phase for phase, _ in order if (phase, 1) not in order}
         self.pack = pack
         self.push = push
         self.release = release
@@ -300,6 +304,9 @@ class GroupLoader:
         if key == self.order[0]:
             self.totals["group0_pack_ms"] += pack_ms
             self.totals["group0_upload_ms"] += upload_ms
+        if key[0] in self.single_group_phases:
+            self.totals["entry_pack_ms"] += pack_ms
+            self.totals["entry_upload_ms"] += upload_ms
         if not self.prefetch_next:
             return
         # 이 group이 실행되는 동안 실행 순서의 다음 group을 host에서 미리 pack한다.
