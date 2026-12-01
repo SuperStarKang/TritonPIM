@@ -10,9 +10,11 @@
 #   --repeat R           첫 요청 뒤 요청 수 (3). 0이면 첫 요청만 잰다
 #   --variant V[,V...]   상주(S)·FX packing(P) 구성 base, S, P, all (all, experiment_common.VARIANTS)
 #   --no-prefetch        다음 weight group을 앞 group(또는 앞 phase) 실행 중에 미리 pack하지 않고, 들어갈 때 pack한다
+#   --prefill-repeats R  config 선택에서 weight 업로드 한 번을 나눠 쓰는 prefill 실행 수 (1, run_upmem_prefill.sh와 같다)
+#   --keep-packed        모든 weight group을 첫 요청 전에 pack해 host에 두고, 요청은 push만 한다
 #   --tag T              결과 폴더 이름 끝에 붙인다
-# 결과: $ROOT/results/prefill/<model>/f<N>[_fpga<B>][_<variant>][_noprefetch][_<tag>]/s<seq>/
-#       base-fpga 0과 variant all은 이름에 넣지 않는다.
+# 결과: $ROOT/results/prefill/<model>/f<N>[_fpga<B>][_<variant>][_r<R>][_keep][_noprefetch][_<tag>]/s<seq>/
+#       base-fpga 0, variant all, prefill-repeats 1은 이름에 넣지 않는다.
 #   report.json, forward_breakdown.csv, gemm.csv, attention.csv, autotune_cache.json, log.txt
 # 예:
 #   run_silent_prefill.sh --fpgas 4,8 --seq 128,256,512,1024
@@ -21,7 +23,7 @@
 set -eo pipefail
 usage() {
   echo "usage: $0 --fpgas N[,N...] [--seq S[,S...]] [--models M[,M...]] [--base-fpga B] [--repeat R]" \
-       "[--variant V[,V...]] [--no-prefetch] [--tag T]" >&2
+       "[--variant V[,V...]] [--no-prefetch] [--prefill-repeats R] [--keep-packed] [--tag T]" >&2
   exit 1
 }
 fpgas_list=
@@ -31,10 +33,14 @@ base_fpga=0
 repeat=3
 variants=all
 no_prefetch=
+prefill_repeats=1
+keep_packed=
 tag=
 while [ $# -gt 0 ]; do
   case $1 in
     --no-prefetch) no_prefetch=$1; shift; continue ;;
+    --keep-packed) keep_packed=$1; shift; continue ;;
+    --prefill-repeats) prefill_repeats=${2:?$1 needs a value} ;;
     --fpgas) fpgas_list=${2:?$1 needs a value} ;;
     --seq) seqs=${2:?$1 needs a value} ;;
     --models) models=${2:?$1 needs a value} ;;
@@ -64,12 +70,15 @@ for fpgas in ${fpgas_list//,/ }; do
         name=f$fpgas
         [ $base_fpga = 0 ] || name=${name}_fpga$base_fpga
         [ $variant = all ] || name=${name}_$variant
+        [ $prefill_repeats = 1 ] || name=${name}_r$prefill_repeats
+        [ -z "$keep_packed" ] || name=${name}_keep
         [ -z "$no_prefetch" ] || name=${name}_noprefetch
         [ -z "$tag" ] || name=${name}_$tag
         out=$ROOT/results/prefill/$model/$name/s$seq
         mkdir -p $out
         python $EXAMPLES/aimx/e2e/benchmark_e2e.py --fpgas $fpgas --base-fpga $base_fpga \
-          --layers 32 --seq $seq --repeat $repeat --variant $variant $no_prefetch \
+          --layers 32 --seq $seq --repeat $repeat --variant $variant $no_prefetch $keep_packed \
+          --prefill-repeats $prefill_repeats \
           --checkpoint $MODELS_DIR/$checkpoint --prompt-file $EXAMPLES/upmem/e2e/prompt.txt \
           --cache $out/autotune_cache.json --report-dir $out 2>&1 | tee $out/log.txt
       done

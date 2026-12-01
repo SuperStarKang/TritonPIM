@@ -42,7 +42,8 @@ place, and a kernel operand reading a region starts shift_bytes after the area s
 The table also has a host column (MemoryTable.hosts): for an entry whose bytes are on the
 host, the address of those bytes on every unit. Units that receive the same bytes share
 one address. A transfer is a run of entries (or part of one) read with their host column
-(PIMSession._push, pim_device.h).
+(PIMSession._push, pim_device.h). Only the table writes the column: weights and state from a
+host copy (finish_pack), cache rows from the device's prepare_kv (point).
 
 Every runtime state of the model's data lives in the table, so the session, the layer-group
 loader, its background pack thread and the device never keep their own copy of it: every row
@@ -326,6 +327,18 @@ class MemoryTable:
             unused = [copy for copy in copies if not any(other is copy for other in self.copies.values())]
         for copy in unused:
             copy.free(copy.handle)
+
+    def point(self, columns):
+        """Host columns of rows whose host bytes the table does not hold: key/value cache rows, which
+        point at the host cache (UPMEM) or at the region host shadow (AiMX)."""
+        with self.lock:
+            self.hosts.update(columns)
+
+    def host_bytes(self, sizes):
+        """Host bytes of every host copy: sizes[row] once per distinct host address of the row (units
+        that receive the same bytes share one address)."""
+        with self.lock:
+            return sum(sizes[row] * len(set(self.hosts[row].tolist()) - {0}) for row in self.copies)
 
     def enter_phase(self, phase):
         """The phase writes its area from offset 0: rows of other phases there leave the device."""

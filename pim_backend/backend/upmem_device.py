@@ -127,8 +127,6 @@ class UPMEMDevice:
         # key/value cache 배치 (kv_rows): flush 위치 수(head 하나의 DPU 수)와 DPU당 줄 수
         self.kv_flush_positions = None
         self.kv_device_rows = None
-        # cache kernel -> (host cache 주소, 줄마다 DPU별 host 주소 [줄, DPU]). 요청마다 cache가 바뀌면 다시 채운다.
-        self.kv_hosts = {}
 
     def link(self, kernel, bundle, entry, launcher, arguments, physical_inputs):
         kernel.bundle = bundle
@@ -285,16 +283,17 @@ class UPMEMDevice:
         self.library.upmem_model_arguments(kernel.handle, kernel.arguments, int(upload_weights))
         kernel.function(kernel.handle, *kernel.scalar_arguments)
 
-    def _kv_hosts(self, kernel, cache):
-        """Point the host column of every row entry of the kernel's cache at the host cache: on
-        DPU d, row j holds position j × devices + (its device) of its instance's KV head."""
+    def prepare_kv(self, kernel, cache, start, stop):
+        """Host columns of the rows that hold positions [start, stop), whole flushes: on DPU d, row j
+        holds position j × devices + (its device) of its instance's KV head, so every DPU points
+        straight at the host cache and nothing is copied."""
         import torch
 
         memory = self.session.memory
         positions, head_dim = cache.shape[1:]
         if not cache.is_contiguous():
             raise ValueError(f"{kernel.name}: the cache rows point into the host cache, which must be contiguous")
-        if any(stop - start != head_dim for start, stop in kernel.kv_windows):
+        if any(window_stop - window_start != head_dim for window_start, window_stop in kernel.kv_windows):
             raise ValueError(f"{kernel.name}: a cache kernel instance reads one KV head; "
                              f"windows {kernel.kv_windows}")
         row_bytes = head_dim * cache.element_size()
@@ -307,21 +306,11 @@ class UPMEMDevice:
         active = mapping != 0xFFFFFFFF
         # 논리 DPU 번호 = instance × devices + device (upmem_bind_instances). 쓰지 않는 DPU는 0을 가리킨다.
         logical = torch.where(active, mapping, 0)
-        heads = torch.tensor([start // head_dim for start, _ in kernel.kv_windows], dtype=torch.int64)
+        heads = torch.tensor([window_start // head_dim for window_start, _ in kernel.kv_windows], dtype=torch.int64)
         first = cache.data_ptr() + (heads[logical // devices] * positions + logical % devices) * row_bytes
-        rows = torch.arange(self.kv_device_rows, dtype=torch.int64)
+        rows = torch.arange(start // devices, stop // devices, dtype=torch.int64)
         columns = torch.where(active, first + rows[:, None] * devices * row_bytes, 0)
-        for row in range(self.kv_device_rows):
-            memory.hosts[memory.entries[("kv_row", entry.layer, kernel.kv[1], row)]] = columns[row]
-        self.kv_hosts[kernel] = (cache.data_ptr(), columns)
-
-    def prepare_kv(self, kernel, cache, start, stop):
-        """The rows of positions [start, stop), whole flushes; their host column points at the
-        host cache, so nothing is copied."""
-        if kernel not in self.kv_hosts or self.kv_hosts[kernel][0] != cache.data_ptr():
-            self._kv_hosts(kernel, cache)
-        devices = self.kv_flush_positions
-        return range(start // devices, stop // devices)
+        return dict(zip(rows.tolist(), columns))
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()
@@ -349,7 +338,6 @@ class UPMEMDevice:
         self.phase_bodies.clear()
         self.phase_tasklets.clear()
         self.programs.clear()
-        self.kv_hosts.clear()
 
     def stats(self, native=True):
         # program_loads는 native 계수가 아니라 Python 계수(실제로 적재한 횟수)를 쓴다.

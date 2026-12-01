@@ -121,7 +121,7 @@ def main():
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
     parser.add_argument("--keep-packed", action="store_true",
-                        help="pack every weight group once and keep it; a group entered again is only pushed")
+                        help="pack every weight group before the request and keep it; entering a group only pushes it")
     parser.add_argument("--decode-rule", choices=("optimal", "fastest", "smallest"), default="optimal",
                         help="how the decode configs are picked; the prefill keeps the default selection")
     parser.add_argument("--even-groups", action="store_true",
@@ -189,6 +189,10 @@ def main():
               f"bytes_per_unit={memory.bytes_per_unit} capacity={memory.capacity_bytes}", flush=True)
 
         with compiled.session as session:
+            if args.keep_packed:
+                session.prepack()
+                print(f"prepack_ms={session.totals['prepack_ms']:.1f} "
+                      f"prepack_host_bytes={session.totals['prepack_host_bytes']}", flush=True)
             prefill_launches = sum(plan_launches(plan) for plan in session.plans["prefill"])
             decode_launches = sum(plan_launches(plan) for plan in session.plans["decode"])
             input_ids = tokenizer(prompt, return_tensors="pt", truncation=True,
@@ -299,6 +303,8 @@ def main():
         "prefill_groups": prefill.groups, "decode_groups": decode.groups,
         "phase_entry_ms": {"prefill": {name: transfers[name] - decode_entry[name] for name in decode_entry},
                            "decode": decode_entry},
+        "keep_packed": args.keep_packed,
+        "prepack_ms": session.totals["prepack_ms"], "prepack_host_bytes": session.totals["prepack_host_bytes"],
         "cpu_threads": torch.get_num_threads(), "omp_num_threads": os.getenv("OMP_NUM_THREADS", ""),
         "versions": {"torch": torch.__version__, "triton": triton.__version__},
         "target": asdict(session.spec),

@@ -21,8 +21,8 @@ shortest-execution measured config of every class, --smallest-only the one with 
 weight bytes, --fully-resident the configs with the shortest execution time that keep every
 layer resident in one DPU, --layers-per-group bounds the layers of one weight group,
 --even-groups gives every weight group the same number of layers, --weight-upload kernel uploads every
-kernel's weights right before it runs, and --keep-packed packs every weight group once (in the cold request)
-and keeps it, so a warm request only pushes the groups. timeline.json holds every request's events (CPU and PIM calls, weight pack and upload)
+kernel's weights right before it runs, and --keep-packed packs every weight group once before the first request
+and keeps it (PIMSession.prepack, its time and host bytes in the report), so a request only pushes the groups. timeline.json holds every request's events (CPU and PIM calls, weight pack and upload)
 with their start and end on one clock.
 """
 
@@ -295,6 +295,10 @@ def run_llama(args, inductor_overrides, runtime_options):
 
     prompt = args.prompt_file.read_text(encoding="utf-8")
     with compiled.session as session:
+        if args.keep_packed:
+            session.prepack()
+            print(f"prepack_ms={session.totals['prepack_ms']:.3f} "
+                  f"prepack_host_bytes={session.totals['prepack_host_bytes']}", flush=True)
         plans = session.plans["prefill"]
         timer = PartitionTimer(plans)
         requests = []
@@ -353,6 +357,7 @@ def run_llama(args, inductor_overrides, runtime_options):
             "model_compile": compiled.report,
         },
         "resource_open_ms": session.open_ms, "resource_close_ms": session.close_ms,
+        "prepack_ms": session.totals["prepack_ms"], "prepack_host_bytes": session.totals["prepack_host_bytes"],
         "cold_ttft_ms": requests[0]["ttft_ms"],
         "warm_ttft_ms": {"mean": sum(warm_ms) / len(warm_ms), "min": min(warm_ms), "max": max(warm_ms)},
         "requests": requests,
@@ -411,7 +416,7 @@ def main(description, inductor_overrides, runtime_options):
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
     parser.add_argument("--keep-packed", action="store_true",
-                        help="pack every weight group once (cold request) and keep it; warm requests only push")
+                        help="pack every weight group before the first request and keep it; requests only push")
     parser.add_argument("--fastest-only", action="store_true",
                         help="select only the shortest-execution measured config of every kernel class")
     parser.add_argument("--smallest-only", action="store_true",

@@ -44,15 +44,18 @@ def analytical_config(problem, spec, space):
     raise ValueError(f"({problem.M},{problem.N},{problem.K}): no heuristic seed passes the constraints")
 
 
-def compile_session(layers, example_inputs, args, *, stationary=True, packing=True, prefetch=True):
-    """compile_model on the experiment's FPGAs: the unopened session and its config report."""
+def compile_session(layers, example_inputs, args, *, stationary=True, packing=True, prefetch=True,
+                    keep_packed=False, prefill_repeats=3):
+    """compile_model on the experiment's FPGAs: the unopened session and its config report.
+
+    prefill_repeats is R of the selection (select_configs): the prefill runs that share one weight upload.
+    keep_packed keeps every weight group's host copy (PIMSession.prepack packs them before the requests)."""
     compiled = compile_model(
         {"prefill": (layers, example_inputs)}, target="aimx", units=args.fpgas,
-        # config 선택에서 prefill을 3회 실행하는 것으로 보고 E와 U의 비중을 정한다
-        repeats={"prefill": 3},
+        repeats={"prefill": prefill_repeats},
         runtime_options={"base_fpga": args.base_fpga},
         cache_path=args.cache, max_benchmarks=args.max_benchmarks,
-        stationary=stationary, packing=packing, prefetch=prefetch,
+        stationary=stationary, packing=packing, prefetch=prefetch, keep_packed=keep_packed,
     )
     return compiled.session, compiled.report
 
@@ -136,7 +139,8 @@ def request_breakdown(before, after, weight_kernels, layers_ms):
     }
     return {
         **{name: after[name] - before[name]
-           for name in ("weight_uploads", "weight_bytes", "invocations", "background_pack_ms")},
+           for name in ("weight_uploads", "weight_bytes", "invocations", "background_pack_ms",
+                        "entry_pack_ms", "entry_upload_ms")},
         # 이번 요청이 group 0을 올렸다면 그 pack + push 시간. 요청 시간에서 빼면 group 0이 미리
         # 상주한 경우의 시간이 된다.
         "group0_load_ms": (after["group0_pack_ms"] - before["group0_pack_ms"]

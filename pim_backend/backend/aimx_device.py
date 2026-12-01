@@ -37,7 +37,7 @@ import threading
 import time
 
 from .compiler import _run_translate
-from .residency import KEY, VALUE, WEIGHT, KVPlacement
+from .residency import KEY, VALUE, WEIGHT, HostCopy, KVPlacement
 from .runtime import kernel_operands
 
 # operand 시작 주소 정렬. data buffer는 16 KB 정렬이 필요하고(8 KB면 결과가 틀린다, batch 8 실측),
@@ -235,20 +235,6 @@ class AiMXDevice:
         entries = kernel.entries
         kernel.offsets = tuple(entry.offset for entry in entries)
         kernel.kv_entry = None if kernel.kv is None else entries[kernel.kv_slot]
-        if kernel.kv is not None:
-            # cache 줄의 host 열: 이 kernel의 FPGA마다 그 region host shadow 안의 줄 자리
-            import torch
-
-            memory = self.session.memory
-            layer, kind = kernel.kv_entry.layer, kernel.kv_entry.kind
-            first = torch.zeros(self.num_units, dtype=torch.int64)
-            for fpga in range(self.base_fpga, self.base_fpga + jobs):
-                first[fpga - self.base_fpga] = self._address(memory.entries[("kv", layer, kind)], fpga, "host")
-            row_bytes = memory.entries[("kv_row", layer, kind, 0)].bytes
-            rows = torch.arange(kernel.kv_entry.bytes // row_bytes, dtype=torch.int64)
-            columns = torch.where(first != 0, first + rows[:, None] * row_bytes, 0)
-            for row in rows.tolist():
-                memory.hosts[memory.entries[("kv_row", layer, kind, row)]] = columns[row]
         if slot_kernel is kernel:
             kernel.fpgas = (ctypes.c_int * jobs)(*(self.base_fpga + job for job in range(jobs)))
             kernel.contexts = (ctypes.c_void_p * jobs)(*(
@@ -282,28 +268,36 @@ class AiMXDevice:
             "calls": 0, "jobs": jobs, "wall_ms": 0.0, **dict.fromkeys(kernel.timing_names, 0.0)})
 
     def enter_phase(self, phase, send):
-        """For each context of the phase: build its descriptor chains in the region host shadows,
-        fill the host column of their entries, send(entries), then give their host pages back, so
-        the host holds the chains of one kernel at a time (no PIM operation runs). Chains whose
-        records are patched again keep their pages (the stub decides)."""
+        """For each context of the phase: build its descriptor chains in the region host shadows and
+        hand them to the session as one host copy, send(entries, {entry: host column}, copy); the
+        memory table sends them and then gives the copy back, which returns their host pages
+        (_release_chains), so the host holds the chains of one kernel at a time (no PIM operation
+        runs). Chains whose records are patched again keep their pages (the stub decides)."""
         import torch
 
-        hosts = self.session.memory.hosts
         for kernel in self.phase_kernels.get(phase, ()):
             start = time.perf_counter_ns()
             with kernel.library_lock:
                 self._call(kernel, None, None, upload=3)
             # operand 표 state 1: stub이 host에 배치하는 chain. 2(PMM)는 장치에만 있다.
             chains = [entry for entry, state in zip(kernel.entries, kernel.state_kinds) if state == 1]
+            columns = {}
             for entry in chains:
                 column = torch.zeros(self.num_units, dtype=torch.int64)
                 for fpga in kernel.fpgas:
                     column[fpga - self.base_fpga] = self._address(entry, fpga, "host")
-                hosts[entry] = column
+                columns[entry] = column
             self.totals["chain_build_ms"] += (time.perf_counter_ns() - start) / 1e6
-            send(chains)
-            with kernel.library_lock:
-                self._call(kernel, None, None, upload=4)
+            # 보낼 chain이 없으면 table을 거칠 행이 없으므로 page만 돌려준다.
+            if chains:
+                send(chains, columns, HostCopy(kernel, self._release_chains))
+            else:
+                self._release_chains(kernel)
+
+    def _release_chains(self, kernel):
+        """Give the host pages of a kernel's descriptor chains back (stub upload 4)."""
+        with kernel.library_lock:
+            self._call(kernel, None, None, upload=4)
 
     def _call(self, kernel, matrices, output, upload):
         """One stub call; upload 0 runs the kernel, 2 packs its weights into kernel.pack_hosts,
@@ -399,7 +393,8 @@ class AiMXDevice:
 
     def prepare_kv(self, kernel, cache, start, stop):
         """Write tokens [start, stop) of the host cache into the region host shadows with the
-        stub's own pack; returns the B rows that hold them. Tokens are rows of V. In K^T they are
+        stub's own pack; returns {B row: host column} of the rows that hold them, each FPGA of the
+        kernel pointing at the row in its region's shadow. Tokens are rows of V. In K^T they are
         columns, and every Group that holds one is written whole: its other values are the same."""
         import torch
 
@@ -434,9 +429,17 @@ class AiMXDevice:
         with kernel.library_lock:
             self._call(kernel, matrices, kernel.preparation_output, upload=2)
         call.kv_lo = call.kv_hi = call.kv_col_lo = call.kv_col_hi = 0
+        memory = self.session.memory
+        area = memory.entries[("kv", entry.layer, entry.kind)]
+        row_bytes = memory.entries[("kv_row", entry.layer, entry.kind, 0)].bytes
+        # FPGA마다 cache 영역이 시작하는 region host shadow 주소. 이 kernel이 쓰지 않는 FPGA는 0이다.
+        first = torch.zeros(self.num_units, dtype=torch.int64)
+        for fpga in kernel.fpgas:
+            first[fpga - self.base_fpga] = self._address(area, fpga, "host")
         # stub의 panel 순서: (행 Group, 열 Group)마다 group_rows행 (AiMXToRuntimeStub.cpp의 stage)
-        return [(row // useful_rows * col_groups + column // useful_cols) * group_rows + row % useful_rows
-                for column in columns for row in rows]
+        numbers = sorted({(row // useful_rows * col_groups + column // useful_cols) * group_rows + row % useful_rows
+                          for column in columns for row in rows})
+        return {number: torch.where(first != 0, first + number * row_bytes, 0) for number in numbers}
 
     def run(self, kernel, matrices, output):
         start = time.perf_counter_ns()

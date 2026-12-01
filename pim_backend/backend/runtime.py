@@ -71,8 +71,9 @@ class Device(Protocol):
                                    kv_placements), else None
       enter_phase(phase, send)     entering a phase: what the target does before the phase runs
                                    (UPMEM loads the phase program; AiMX, kernel by kernel, builds
-                                   its descriptor chains on the host, fills their host column,
-                                   calls send(entries) and gives their host pages back)
+                                   its descriptor chains on the host and calls send(entries,
+                                   {entry: host column}, HostCopy); the memory table sends them and
+                                   gives the copy back, which returns their host pages)
       scratch_bytes()              open, after bind: bytes of the host scratch that every kernel
                                    lays its inputs out in and gathers its outputs into (0 if the
                                    target has none); the session keeps it in the memory table
@@ -83,9 +84,9 @@ class Device(Protocol):
       drop(handle)                 free the host memory of one pack; only the memory table calls
                                    it, when no row points into that memory any more
       prepare_kv(kernel, cache, start, stop)
-                                   make the host column of the kv_row entries that hold cache
-                                   positions [start, stop) point at those bytes; returns the
-                                   row numbers, which the session sends
+                                   {row number: host column} of the kv_row entries that hold cache
+                                   positions [start, stop); the session puts the columns in the
+                                   memory table (MemoryTable.point) and sends those rows
       run(kernel, ...)             one kernel call; returns its times in ms
       free()                       release the bound kernels, keep the units
       stats(native)                counters; native=False reads Python counters only
@@ -220,7 +221,9 @@ class GroupLoader:
     (model_compile.select_configs). prefetch False packs every group when it is
     entered, with nothing in the background. keep holds every host copy instead of releasing
     it, so a group entered again is only pushed; its host copies stay until close (the
-    phase's weight bytes). record(lane, start_ns, end_ns, **fields) takes the start and end
+    phase's weight bytes). A model of one phase and one group is the exception: its weights
+    stay on the device once pushed, so its copy is released even with keep. record(lane,
+    start_ns, end_ns, **fields) takes the start and end
     (perf_counter_ns) of every pack and push for the timeline (PIMSession.record).
     """
 
@@ -295,8 +298,9 @@ class GroupLoader:
         self.record("pack_main", start, packed_at, phase=key[0], group=key[1],
                     waited_background=waited_background)
         self.record("upload", packed_at, pushed_at, phase=key[0], group=key[1])
-        if not self.keep:
-            # host 사본은 해제한다. 같은 group에 다시 들어가면 다시 pack한다.
+        # host 사본은 해제한다. 같은 group에 다시 들어가면 다시 pack한다. key가 하나뿐이면 그 weight는 close까지
+        # 장치에 남아 다시 올릴 일이 없으므로 keep이어도 놓는다.
+        if not self.keep or len(self.order) == 1:
             self.release(key)
         self.totals["pack_wall_ms"] += pack_ms
         self.totals["upload_wall_ms"] += upload_ms
@@ -413,9 +417,11 @@ class PIMSession:
         self.timeline = []
         # release한 모델까지 합친 통계. kv_push_ms는 대기 위치를 반영하고 보낸 시간이다.
         # weight_bytes와 kv_bytes는 pim_device_push가 보낸 bytes(unit 합), weight_pushes는 group 업로드
-        # 수, resource_opens/closes는 장치를 열고 닫은 수다.
+        # 수, resource_opens/closes는 장치를 열고 닫은 수다. prepack_ms는 요청 전에 모든 group을 pack한 시간,
+        # prepack_host_bytes는 그때 host 사본이 차지한 bytes다 (MemoryTable.host_bytes).
         self.totals = {"kv_push_ms": 0.0, "weight_bytes": 0, "kv_bytes": 0, "state_bytes": 0, "weight_pushes": 0,
-                       "resource_opens": 0, "resource_closes": 0, **dict.fromkeys(GROUP_LOAD_STATS, 0)}
+                       "resource_opens": 0, "resource_closes": 0, "prepack_ms": 0.0, "prepack_host_bytes": 0,
+                       **dict.fromkeys(GROUP_LOAD_STATS, 0)}
         self.kv_table = {}
 
     def _all_plans(self):
@@ -668,10 +674,15 @@ class PIMSession:
         self.record("program_load", start, time.perf_counter_ns(), phase=phase)
         self.loaded_phase = phase
 
-    def _push_state(self, entries):
-        self.memory.begin_push(entries)
-        self.totals["state_bytes"] += self._push([(entry, 0, entry.bytes) for entry in entries])
-        self.memory.finish_push(entries)
+    def _push_state(self, rows, columns, copy):
+        """Send state rows that the device laid out on the host (AiMX descriptor chains) as one host
+        copy: the table holds their host column until the push ends, then gives the copy back."""
+        self.memory.begin_pack(rows)
+        self.memory.finish_pack(rows, columns, copy)
+        self.memory.begin_push(rows)
+        self.totals["state_bytes"] += self._push([(row, 0, row.bytes) for row in rows])
+        self.memory.finish_push(rows)
+        self.memory.release(rows)
 
     def run_model(self, phase, *inputs, after_layer=None):
         """Chain the prepared blocks of one phase; tuple outputs become the next block's inputs.
@@ -697,6 +708,25 @@ class PIMSession:
         With weight_upload "kernel" nothing is uploaded here; run_kernel uploads every kernel's weights."""
         if self.weight_upload == "group":
             self.loader.enter((plan.phase, self.memory.phases[plan.phase].group_of_layer[plan.index]))
+
+    def prepack(self):
+        """Before the first request: lay every layer group's weights out on the host and keep them, so
+        entering a group only pushes it, as compile_model's U assumes. Needs keep_packed and group
+        uploads; the copies stay until release or close (a model of one group gives its copy back
+        once pushed, GroupLoader)."""
+        self._check_owner()
+        if not self.loader.keep or self.weight_upload != "group":
+            raise RuntimeError("prepack keeps every group's host copy: compile with keep_packed=True "
+                               "and weight_upload='group'")
+        start = time.perf_counter_ns()
+        for key in group_order(self.memory):
+            for piece in self._pieces(key):
+                packing_at = time.perf_counter_ns()
+                self.memory.begin_pack(piece)
+                self._pack(key, piece)
+                self.record("prepack", packing_at, time.perf_counter_ns(), phase=key[0], group=key[1])
+        self.totals["prepack_ms"] += (time.perf_counter_ns() - start) / 1e6
+        self.totals["prepack_host_bytes"] = self.memory.host_bytes(self.operand_bytes)
 
     def record(self, lane, start_ns, end_ns, **fields):
         """One timeline event: start and end in perf_counter_ns (CLOCK_MONOTONIC on Linux, the same
@@ -754,6 +784,14 @@ class PIMSession:
             return []
         return rows
 
+    def _pieces(self, key):
+        """The weight rows of a group as one pack lays them out: the whole group (_packable), or, for a
+        phase's only group that spans regions, its rows in every region."""
+        rows = self._packable(key)
+        if rows:
+            return [rows]
+        return [piece for start, size in self.chunks if (piece := self._weight_entries(key, start, start + size))]
+
     def _pack(self, key, rows):
         """GroupLoader pack: lay rows that the table marks packing out on the host, then give the
         table their host column and the host memory that holds them (the table frees it).
@@ -769,14 +807,14 @@ class PIMSession:
         if rows:
             self._push_weights(rows)
         else:
-            # 유일한 group: region마다 pack → push → 해제. weight 항목은 region을 넘지 않는다.
-            for chunk_start, size in self.chunks:
-                piece = self._weight_entries(key, chunk_start, chunk_start + size)
-                if not piece:
+            # 유일한 group이 region 여럿에 걸친다. prepack한 조각은 보내기만 하고, 아니면 region마다
+            # pack → push → 해제해 host에 region 하나만 둔다. weight 항목은 region을 넘지 않는다.
+            for piece in self._pieces(key):
+                if self.memory.packed(piece):
+                    self._push_weights(piece)
                     continue
                 self.memory.begin_pack(piece)
-                handle, columns = self.device.pack(key, chunk_start, chunk_start + size)
-                self.memory.finish_pack(piece, columns, HostCopy(handle, self.device.drop))
+                self._pack(key, piece)
                 self._push_weights(piece)
                 self.memory.release(piece)
         self.totals["weight_pushes"] += 1
@@ -788,9 +826,9 @@ class PIMSession:
 
     def _release_group(self, key):
         """GroupLoader release: free the host copy of a group (pushed, kept or prefetched and unused)."""
-        rows = self._packable(key)
-        if rows and self.memory.packed(rows):
-            self.memory.release(rows)
+        for piece in self._pieces(key):
+            if self.memory.packed(piece):
+                self.memory.release(piece)
 
     def _push(self, rows):
         """Send rows (entry, start, bytes): bytes [start, start + bytes) of a memory-table entry on
@@ -853,16 +891,17 @@ class PIMSession:
             # cache를 읽는 kernel이 처음 돌기 전에, 모든 layer의 대기 위치를 담은 줄을 그 host 열에서 보낸다.
             # 영역을 공유하는 layer들의 줄은 offset이 같으므로 한 번만 보낸다.
             start = time.perf_counter_ns()
-            rows = {}
+            columns = {}
             for pending, writes in self.kv_pending.items():
                 layer = pending.entries[0].layer
                 for cache, write_start, write_stop in writes:
-                    for row in self.device.prepare_kv(pending, cache, write_start, write_stop):
+                    for row, column in self.device.prepare_kv(pending, cache, write_start, write_stop).items():
                         entry = self.memory.entries[("kv_row", layer, pending.kv[1], row)]
-                        rows[entry.offset] = entry
+                        columns[entry.offset] = (entry, column)
             self.kv_pending.clear()
-            self.totals["kv_bytes"] += self._push([(entry, 0, entry.bytes)
-                                                   for _, entry in sorted(rows.items(), key=lambda row: row[0])])
+            rows = [columns[offset] for offset in sorted(columns)]
+            self.memory.point(dict(rows))
+            self.totals["kv_bytes"] += self._push([(entry, 0, entry.bytes) for entry, _ in rows])
             push_ms = (time.perf_counter_ns() - start) / 1e6
             self.totals["kv_push_ms"] += push_ms
             times["kv_push_ms"] += push_ms
