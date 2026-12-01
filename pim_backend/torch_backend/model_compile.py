@@ -2,8 +2,8 @@
 
 compile_model analyzes the first layer into kernel classes (after GEMM packing),
 measures each class with its weights (or the key/value cache it reads) already
-resident, chooses the packing and one measured config per class together
-(select_configs), and compiles every layer with those configs without allocating
+resident, chooses the packing, one measured config per class and the layer groups
+together (select_configs), and compiles every layer with those configs without allocating
 the device. plan_memory then fits as many layer slots as one unit holds: every layer
 keeps its own slot if all fit; otherwise layer i takes slot i mod slots and the
 layers of one group are uploaded together, overwriting only the weights. The
@@ -106,8 +106,12 @@ def kernel_inputs(key):
 
 
 def measure_kernel(key, weights, session, config, *, warmup, repeat):
-    """E with the weights (or the key/value cache) already resident, U of one weight upload,
+    """E with the weights (or the key/value cache) already resident, U of one weight push,
     and measured footprint.
+
+    U is the push alone: the pack (host layout of the weights) depends only on the weights
+    and the config, so it is done once before the requests (keep_packed). The timings keep
+    weight_pack and weight_push apart, and weight_upload is the whole enter_layer as before.
 
     session is open; the prepared kernel is released afterwards and the units stay allocated.
     The cache is not written: E does not depend on its values.
@@ -138,6 +142,8 @@ def measure_kernel(key, weights, session, config, *, warmup, repeat):
         start = time.perf_counter_ns()
         session.enter_layer(plan)
         upload_ms = (time.perf_counter_ns() - start) / 1e6
+        # loader가 enter_layer 안에서 pack과 push를 따로 잰 값. release가 loader를 지우므로 지금 읽는다.
+        pack_ms, push_ms = session.loader.totals["pack_wall_ms"], session.loader.totals["upload_wall_ms"]
         for _ in range(warmup):
             session.run_model("kernel", *inputs)
         # session은 kernel마다 device 호출 시간(UPMEM은 program 적재 제외)을 쌓는다. torch/Python 호출을
@@ -156,7 +162,7 @@ def measure_kernel(key, weights, session, config, *, warmup, repeat):
     return PIMBenchmarkResult(
         total_ms=total_ms,
         correctness=None,
-        timings=(("weight_upload", upload_ms),) + stage_ms,
+        timings=(("weight_upload", upload_ms), ("weight_pack", pack_ms), ("weight_push", push_ms)) + stage_ms,
         # cache class는 cache 영역 bytes를 다섯째로 더한다 (Footprint.kv).
         physical_allocations=((requirement.weight_bytes, requirement.state_bytes,
                                requirement.input_bytes, requirement.output_bytes)
@@ -238,64 +244,95 @@ def cache_version(key):
     return version
 
 
-def select_configs(classes, candidates, capacity_bytes, *, layers, repeats, stationary=True):
-    """One measured candidate per class with the smallest time of one layer in one request.
+def memory_layout(slot_bytes, pinned_bytes, scratch_bytes, capacity_bytes, *, layers, stationary, max_slots,
+                  even_groups):
+    """The slots and groups plan_memory gives one phase (_plan_phase), or None if one layer does not fit.
 
-    classes maps a kernel class key to its kernel count in the layer; one request runs
-    the phase repeats times (prefill once, decode once per generated token after the
-    first). Two memory plans give two times per layer:
-      reloaded  layer groups take turns in the slots, so every run uploads the weights
-                again: repeats * (E + U); one layer has to fit one unit with the scratch
-      resident  every layer keeps its own slot, so the weights are uploaded once:
-                repeats * E + U; all layers have to fit one unit with the scratch
-    With one run both times are E + U, and the reloaded plan, which fits more choices,
-    is kept. stationary False allows only the reloaded plan (one slot that every layer
-    takes in turn). The slot bytes add up over the kernels, the scratch is the largest input
-    plus the largest output, so the search keeps every partial choice that no other
-    choice beats in slot bytes, input, output and time together (multiple-choice knapsack).
-    Every plan prints its frontier size, how many choices fit and the best that fits.
-    Returns (time_ms, slot_bytes, scratch_bytes, {key: candidate}, plan) or None.
+    slot_bytes is what one layer puts in a slot (weight + state of the kernels that do not read the
+    key/value cache), pinned_bytes the state of its cache kernels, which every layer keeps outside
+    the slots, and scratch_bytes the largest input plus the largest output.
     """
-    best = None
-    best_plan = None
-    # (plan, unit 하나에 함께 놓이는 layer 수, upload 횟수): reloaded, resident 순서
-    plans = (("reloaded", 1, repeats), ("resident", layers, 1)) if stationary else (("reloaded", 1, repeats),)
-    for plan, resident_layers, uploads in plans:
-        # (slot bytes, 최대 input, 최대 output, 시간, 고른 후보)
-        frontier = [(0, 0, 0, 0.0, {})]
-        for key, count in classes.items():
-            extended = [(slot + count * (candidate.footprint.weight + candidate.footprint.state),
-                         max(largest_input, candidate.footprint.input),
-                         max(largest_output, candidate.footprint.output),
-                         elapsed + count * (repeats * candidate.execution_ms
-                                            + uploads * candidate.upload_ms),
-                         {**chosen, key: candidate})
-                        for slot, largest_input, largest_output, elapsed, chosen in frontier
-                        for candidate in candidates[key]]
-            extended.sort(key=lambda option: (option[3], option[0]))
-            frontier = []
-            for option in extended:
-                # 시간이 더 짧은 선택이 bytes도 모두 같거나 작으면 이 선택은 쓸 일이 없다.
-                if not any(all(kept[axis] <= option[axis] for axis in range(3)) for kept in frontier):
-                    frontier.append(option)
-        feasible = [option for option in frontier
-                    if resident_layers * option[0] + option[1] + option[2] <= capacity_bytes]
-        if feasible:
-            slot, largest_input, largest_output, elapsed, _ = feasible[0]
-            print(f"[model compile]   {plan}: frontier {len(frontier)}, feasible {len(feasible)}, "
-                  f"best {elapsed:.1f} ms, {resident_layers} x slot {slot} B + scratch "
-                  f"{largest_input + largest_output} B <= {capacity_bytes} B", flush=True)
-        else:
-            print(f"[model compile]   {plan}: frontier {len(frontier)}, feasible 0, smallest "
-                  f"{min(resident_layers * option[0] + option[1] + option[2] for option in frontier)} B "
-                  f"> {capacity_bytes} B", flush=True)
-        if feasible and (best is None or feasible[0][3] < best[3]):
-            best = feasible[0]
-            best_plan = plan
-    if best is None:
+    fixed = layers * pinned_bytes + scratch_bytes
+    if stationary and (max_slots is None or max_slots >= layers) and layers * slot_bytes + fixed <= capacity_bytes:
+        return layers, 1
+    if slot_bytes + fixed > capacity_bytes:
         return None
-    slot, largest_input, largest_output, elapsed, chosen = best
-    return elapsed, slot, largest_input + largest_output, chosen, best_plan
+    slots = (capacity_bytes - fixed) // slot_bytes
+    if max_slots is not None:
+        slots = min(slots, max_slots)
+    if even_groups:
+        slots = max(count for count in range(1, min(slots, layers) + 1) if layers % count == 0)
+    if not stationary:
+        slots = 1
+    return slots, -(-layers // slots)
+
+
+def select_configs(classes, candidates, capacity_bytes, *, layers, repeats, stationary=True, fully_resident=False,
+                   max_slots=None, even_groups=False):
+    """One measured candidate per class and the layer groups with the shortest time of the phase in one request.
+
+    classes maps a kernel class key to its kernel count in the layer; one request runs the phase
+    R = repeats times (prefill once, decode once per generated token after the first). A choice
+    x has, per layer, the execution time E with its weights resident, the push time U (unit
+    weight bytes x the push time per byte, tune_phase), the slot bytes, the cache-kernel state
+    and the scratch. When every layer fits the unit (one group, memory_layout), the weights stay
+    and no run pushes them: their push when the phase is entered is setup, which the runtime
+    records apart (GroupLoader entry_*). Otherwise plan_memory fills the unit with groups of
+    layers and every run pushes every group again. Over one request of the phase,
+
+        T(x) = R * L * E          one group
+             = R * L * (E + U)    more groups
+
+    stationary False puts every layer in one slot; fully_resident allows only one group: the
+    fastest choice that keeps every layer in the unit. T only grows with each of E, U, the slot
+    bytes, the cache-kernel state, the input and the output, so the search keeps every partial
+    choice that no other choice beats in all six together (multiple-choice knapsack) and
+    evaluates T on what is left.
+    Returns (T / L in ms, slot_bytes, scratch_bytes, {key: candidate}, slots, groups, n) or None,
+    n the pushes of every weight in one request (R with more groups, else 0).
+    """
+    # (E, U, slot bytes, cache kernel state, 최대 input, 최대 output, 고른 후보), 모두 layer 하나
+    frontier = [(0.0, 0.0, 0, 0, 0, 0, {})]
+    for key, count in classes.items():
+        extended = [(execution + count * candidate.execution_ms,
+                     upload + count * candidate.upload_ms,
+                     slot + count * (candidate.footprint.weight
+                                     + (0 if key.has_kv else candidate.footprint.state)),
+                     pinned + (count * candidate.footprint.state if key.has_kv else 0),
+                     max(largest_input, candidate.footprint.input),
+                     max(largest_output, candidate.footprint.output),
+                     {**chosen, key: candidate})
+                    for execution, upload, slot, pinned, largest_input, largest_output, chosen in frontier
+                    for candidate in candidates[key]]
+        extended.sort(key=lambda option: option[:6])
+        frontier = []
+        for option in extended:
+            # 여섯 축 모두 같거나 작은 선택이 이미 있으면 이 선택은 T도 더 작아질 수 없다.
+            if not any(all(kept[axis] <= option[axis] for axis in range(6)) for kept in frontier):
+                frontier.append(option)
+    best = None
+    feasible = 0
+    for execution, upload, slot, pinned, largest_input, largest_output, chosen in frontier:
+        layout = memory_layout(slot, pinned, largest_input + largest_output, capacity_bytes, layers=layers,
+                               stationary=stationary, max_slots=max_slots, even_groups=even_groups)
+        if layout is None or (fully_resident and layout[1] > 1):
+            continue
+        feasible += 1
+        slots, groups = layout
+        pushes = repeats * (groups > 1)
+        request_ms = repeats * layers * execution + pushes * layers * upload
+        if best is None or request_ms < best[0]:
+            best = (request_ms, slot, largest_input + largest_output, chosen, slots, groups, pushes)
+    if best is None:
+        print(f"[model compile]   frontier {len(frontier)}, feasible 0, smallest one-layer "
+              f"{min(option[2] + layers * option[3] + option[4] + option[5] for option in frontier)} B "
+              f"> {capacity_bytes} B", flush=True)
+        return None
+    request_ms, slot, scratch, chosen, slots, groups, pushes = best
+    print(f"[model compile]   frontier {len(frontier)}, feasible {feasible}, best {request_ms:.1f} ms "
+          f"({repeats} runs, {groups} groups of {slots} slots, {pushes} pushes of every weight), "
+          f"slot {slot} B + scratch {scratch} B, capacity {capacity_bytes} B", flush=True)
+    return request_ms / layers, slot, scratch, chosen, slots, groups, pushes
 
 
 def fitted_configs(key, spec, cache):
@@ -447,7 +484,9 @@ def tune_kernel_class(kernel_class, spec, *, cache_path, search_budget, warmup, 
             continue
         timings = dict(record["timings"])
         allocations = record["physical_allocations"][0]
-        candidates.append(Candidate(config, record["total_ms"], timings["weight_upload"],
+        # U는 push만이다 (tune_phase가 bytes에 비례하는 값으로 바꾼다). weight_push가 없는 예전 기록(U에
+        # pack이 든 weight_upload뿐)은 KeyError로 멈춘다.
+        candidates.append(Candidate(config, record["total_ms"], timings["weight_push"],
                                     Footprint(*allocations) if key.has_kv else Footprint(*allocations, kv=0)))
     if not candidates:
         raise ValueError(f"{key.label()}: no measured config satisfies the model-kernel constraints")
@@ -474,14 +513,20 @@ def tune_phase(phase, layers, example_inputs, spec, kv, *, cache_path, search_bu
 
     start = time.perf_counter_ns()
     candidates = {}
+    # tune한 class (member 포함), tune한 순서
+    tuned = []
+
+    def measure_class(kernel_class):
+        candidates[kernel_class.key] = tune_kernel_class(
+            kernel_class, spec, cache_path=cache_path, search_budget=search_budget,
+            warmup=warmup, repeat=repeat, seed=seed,
+            # cache kernel의 config는 target의 cache 규칙이 정한다(resident_operand_config).
+            fixed=None if configs is None or kernel_class.key.has_kv else configs[kernel_class.key.label()])
 
     def tune_once(kernel_class):
         if kernel_class.key not in candidates:
-            candidates[kernel_class.key] = tune_kernel_class(
-                kernel_class, spec, cache_path=cache_path, search_budget=search_budget,
-                warmup=warmup, repeat=repeat, seed=seed,
-                # cache kernel의 config는 target의 cache 규칙이 정한다(resident_operand_config).
-                fixed=None if configs is None or kernel_class.key.has_kv else configs[kernel_class.key.label()])
+            tuned.append(kernel_class)
+            measure_class(kernel_class)
 
     members = {}
     for kernel_class in classes:
@@ -491,6 +536,32 @@ def tune_phase(phase, layers, example_inputs, spec, kv, *, cache_path, search_bu
             for member in members[kernel_class.key][0]:
                 tune_once(member)
         tune_once(kernel_class)
+    # 뒤에 tune한 class의 결과는 앞 class의 initial 후보(fitted_configs, widened_configs)가 된다. 후보 수가
+    # 더 늘지 않을 때까지 다시 돈다(cache hit이라 탐색 없이 새 initial 후보만 잰다). 그래야 어느 규칙으로
+    # 실행해도, 몇 번째 실행이든 같은 후보에서 고른다.
+    while configs is None:
+        counts = [len(candidates[kernel_class.key]) for kernel_class in tuned]
+        for kernel_class in tuned:
+            measure_class(kernel_class)
+        if [len(candidates[kernel_class.key]) for kernel_class in tuned] == counts:
+            break
+    # U를 "unit당 weight bytes × bytes당 push 시간"으로 바꾼다. 측정한 U는 kernel 하나를 따로 보낸 시간이라 push
+    # 한 번의 고정 시간이 들어 있고, 실행은 layer group의 weight를 한 번에 보내므로 kernel마다 더하면 그 시간을 여러
+    # 번 센다. bytes당 시간은 이 phase의 weight 후보 전체에서 맞춘 기울기다: class마다 고정 시간이 달라 class
+    # 평균을 빼고 맞춘다. 고정 시간은 group 하나를 보내는 시간에 비해 작아 선택에 넣지 않는다.
+    # config가 정해져 있으면 class마다 후보가 하나라 맞출 수 없어 측정한 U를 그대로 둔다.
+    if configs is None:
+        points = [(candidate.footprint.weight - sum(c.footprint.weight for c in group) / len(group),
+                   candidate.upload_ms - sum(c.upload_ms for c in group) / len(group))
+                  for key, group in candidates.items() if key.has_weights for candidate in group]
+        if points:
+            ms_per_byte = sum(x * y for x, y in points) / sum(x * x for x, _ in points)
+            print(f"[model compile] {phase}: weight push {ms_per_byte * 1e6:.3f} ms per MB per unit "
+                  f"({len(points)} candidates)", flush=True)
+            for key, group in candidates.items():
+                if key.has_weights:
+                    candidates[key] = [replace(candidate, upload_ms=candidate.footprint.weight * ms_per_byte)
+                                       for candidate in group]
     return {"classes": classes, "assignment": assignment, "members": members, "candidates": candidates,
             "analysis_ms": analysis_ms, "tuning_ms": (time.perf_counter_ns() - start) / 1e6}
 
@@ -509,35 +580,44 @@ def kv_bytes_bound(tuned, layers, spec):
         for kernel_class in tuned["classes"] if kernel_class.key.has_kv)
 
 
-def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, *, layers, repeats):
+def print_selection(phase, classes, candidates, selected, capacity_bytes, *, layers, repeats, slots, groups,
+                    pushes):
     """Print the fastest measured candidate of every class next to the selected one.
 
     When they differ, the last line puts the fastest in place of the selected one and gives
-    the unit bytes and the time per layer it would change: since the selection is the
-    fastest choice that fits, the fastest either overflows the unit or costs more time
-    over the request (its upload), or both.
+    the unit bytes at the selected slot count and the time per layer it would change: since
+    the selection is the fastest choice that fits, the fastest either overflows the unit or
+    costs more time over the request (its pushes), or both.
     """
-    # select_configs와 같은 규칙: (unit 하나에 함께 놓이는 layer 수, upload 횟수)
-    resident_layers, uploads = (layers, 1) if plan == "resident" else (1, repeats)
 
     def slot(candidate):
         return candidate.footprint.weight + candidate.footprint.state
 
     def request_ms(candidate):
-        return repeats * candidate.execution_ms + uploads * candidate.upload_ms
+        return repeats * candidate.execution_ms + pushes * candidate.upload_ms
 
     def describe(candidate):
         config = candidate.config
         return (f"E {candidate.execution_ms:9.3f} ms U {candidate.upload_ms:8.3f} ms "
-                f"{repeats}E+{uploads}U {request_ms(candidate):9.2f} ms slot {slot(candidate)} B "
+                f"{repeats}E+{pushes}U {request_ms(candidate):9.2f} ms slot {slot(candidate)} B "
                 f"in {candidate.footprint.input} B out {candidate.footprint.output} B "
                 f"G=({config.group_m},{config.group_n},{config.group_k}) "
                 f"T=({config.tile_m},{config.tile_n},{config.tile_k}) "
                 f"P=({config.p_m},{config.p_n},{config.p_k})")
 
-    total_slot = sum(kernel_class.count * slot(selected[kernel_class.key]) for kernel_class in classes)
-    print(f"[model compile] {phase}: {plan} plan, {repeats} runs, {resident_layers} x slot {total_slot} B "
-          f"+ scratch <= {capacity_bytes} B", flush=True)
+    def unit_bytes(chosen):
+        # memory_layout과 같은 배치: slot마다 cache를 읽지 않는 kernel, layer마다 cache kernel의 state, scratch 하나
+        return (slots * sum(kernel_class.count * (chosen[kernel_class.key].footprint.weight
+                                                  + (0 if kernel_class.key.has_kv
+                                                     else chosen[kernel_class.key].footprint.state))
+                            for kernel_class in classes)
+                + layers * sum(kernel_class.count * chosen[kernel_class.key].footprint.state
+                               for kernel_class in classes if kernel_class.key.has_kv)
+                + max(candidate.footprint.input for candidate in chosen.values())
+                + max(candidate.footprint.output for candidate in chosen.values()))
+
+    print(f"[model compile] {phase}: {groups} groups of {slots} slots, {repeats} runs, {pushes} pushes of every "
+          f"weight, {unit_bytes(selected)} B <= {capacity_bytes} B", flush=True)
     for kernel_class in classes:
         key = kernel_class.key
         chosen = selected[key]
@@ -553,37 +633,41 @@ def print_selection(phase, plan, classes, candidates, selected, capacity_bytes, 
         print(f"[model compile]     selected {describe(chosen)}", flush=True)
         if fastest is chosen:
             continue
-        # 고른 후보 자리에 가장 빠른 후보를 넣었을 때 unit 하나에 필요한 bytes
-        placed = [selected[other.key] for other in classes if other.key != key] + [fastest]
-        swapped = (resident_layers * (total_slot + kernel_class.count * (slot(fastest) - slot(chosen)))
-                   + max(candidate.footprint.input for candidate in placed)
-                   + max(candidate.footprint.output for candidate in placed))
+        # 고른 후보 자리에 가장 빠른 후보를 넣었을 때, 같은 slot 수에서 unit 하나에 필요한 bytes
+        swapped = unit_bytes({**selected, key: fastest})
         print(f"[model compile]     fastest instead: {swapped} B "
               f"{'<=' if swapped <= capacity_bytes else '>'} {capacity_bytes} B, "
               f"{kernel_class.count * (request_ms(fastest) - request_ms(chosen)):+.2f} ms per layer", flush=True)
 
 
-def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, concat, fastest_only,
-                 smallest_only):
-    """Packing and one config per class for the layers of one phase.
+def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, concat,
+                 fastest_only, smallest_only, load_inclusive_only, fully_resident, max_slots, even_groups):
+    """Packing, one config per class and the layer groups for the layers of one phase.
 
     capacity_bytes is what one unit has for the phase area (below the key/value cache
-    once a phase reads it);
-    one request runs the phase repeats times. concat False keeps every class of
+    once a phase reads it); one request runs the phase repeats times (select_configs).
+    max_slots and even_groups are plan_memory's (memory_layout). concat False keeps every class of
     concatenated weights (fx_packing rule (2)) separated. fastest_only keeps, for every
     class, only the measured candidate with the shortest execution time (the report's
     fastest), so the selection decides only the packing and the memory plan. smallest_only
     keeps the measured candidate with the fewest weight and state bytes (then the fewest
-    input and output bytes, then the shortest execution time).
+    input and output bytes, then the shortest execution time). load_inclusive_only keeps the
+    measured candidate with the smallest execution time plus push time, E + U. fully_resident
+    keeps every candidate and selects the shortest execution time that keeps all layers in
+    the unit (select_configs).
     """
-    if fastest_only and smallest_only:
-        raise ValueError("fastest_only and smallest_only each keep one candidate per class; pass one")
+    if fastest_only + smallest_only + load_inclusive_only + fully_resident > 1:
+        raise ValueError("fastest_only, smallest_only, load_inclusive_only and fully_resident each select "
+                         "another way; pass one")
     start = time.perf_counter_ns()
     classes = tuned["classes"]
     members = tuned["members"]
     candidates = tuned["candidates"]
     if fastest_only:
         selectable = {key: [min(measured, key=lambda candidate: candidate.execution_ms)]
+                      for key, measured in candidates.items()}
+    elif load_inclusive_only:
+        selectable = {key: [min(measured, key=lambda candidate: candidate.execution_ms + candidate.upload_ms)]
                       for key, measured in candidates.items()}
     elif smallest_only:
         selectable = {key: [min(measured, key=lambda candidate: (
@@ -609,23 +693,26 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
                          else [kernel_class]):
                 parts.setdefault(part.key, []).append(part)
         counts = {key: sum(part.count for part in group) for key, group in parts.items()}
-        selection = select_configs(counts, selectable, capacity_bytes,
-                                   layers=layers, repeats=repeats, stationary=stationary)
+        selection = select_configs(counts, selectable, capacity_bytes, layers=layers, repeats=repeats,
+                                   stationary=stationary, fully_resident=fully_resident, max_slots=max_slots,
+                                   even_groups=even_groups)
         packing.append({"separated": [key.label() for key in separated],
                         "layer_ms": None if selection is None else selection[0],
                         "slot_bytes": None if selection is None else selection[1],
                         "scratch_bytes": None if selection is None else selection[2],
-                        "plan": None if selection is None else selection[4]})
+                        "slots": None if selection is None else selection[4],
+                        "groups": None if selection is None else selection[5]})
         print(f"[model compile] {phase}: separate={[key.label() for key in separated]} -> "
               + ("no layer fits one unit" if selection is None else
-                 f"{repeats} runs {selection[0]:.1f} ms/layer ({selection[4]}), slot {selection[1]} B, "
-                 f"scratch {selection[2]} B"),
+                 f"{repeats} runs {selection[0]:.1f} ms/layer ({selection[5]} groups of {selection[4]} slots), "
+                 f"slot {selection[1]} B, scratch {selection[2]} B"),
               flush=True)
         if selection is not None and (best is None or selection[0] < best[0][0]):
             best = (selection, separated, parts)
     if best is None:
-        raise ValueError(f"{phase}: no choice of measured configs fits one layer in {capacity_bytes} bytes")
-    (_, _, _, selected, plan), separated_keys, parts = best
+        fitted = f"all {layers} layers" if fully_resident else "one layer"
+        raise ValueError(f"{phase}: no choice of measured configs fits {fitted} in {capacity_bytes} bytes")
+    (_, _, _, selected, slots, groups, pushes), separated_keys, parts = best
     separate = set()
     for key in separated_keys:
         member_assignment = members[key][1]
@@ -634,8 +721,12 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
     classes = [KernelClass(key, sum(part.count for part in group), group[0].weights, group[0].origin,
                           [sources for part in group for sources in part.kernel_sources])
                for key, group in parts.items()]
-    print_selection(phase, plan, classes, candidates, selected, capacity_bytes, layers=layers, repeats=repeats)
-    return {"selected": selected, "assignment": assignment, "separate": separate, "plan": plan,
+    print_selection(phase, classes, candidates, selected, capacity_bytes, layers=layers, repeats=repeats,
+                    slots=slots, groups=groups, pushes=pushes)
+    # resident: 모든 layer가 자기 slot에 남는다 (group 하나). reloaded: group들이 slot을 번갈아 쓴다.
+    return {"selected": selected, "assignment": assignment, "separate": separate,
+            "plan": "resident" if groups == 1 else "reloaded", "slots": slots, "groups": groups,
+            "pushes": pushes, "layer_ms": best[0][0],
             "classes": classes, "candidates": candidates, "packing": packing, "repeats": repeats,
             "analysis_ms": tuned["analysis_ms"], "tuning_ms": tuned["tuning_ms"],
             "selection_ms": (time.perf_counter_ns() - start) / 1e6}
@@ -645,7 +736,8 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
                   cache_path=DEFAULT_CACHE_PATH, max_benchmarks=20, max_generations=10,
                   warmup=1, repeat=3, seed=0, packing=True, stationary=True, concat=True,
                   keep_packed=False, prefetch=True, configs=None, fastest_only=False, smallest_only=False,
-                  rule_phases=None, max_slots=None, even_groups=False, weight_upload="group"):
+                  load_inclusive_only=False, fully_resident=False, rule_phases=None, max_slots=None,
+                  even_groups=False, weight_upload="group"):
     """Compile time of a model whose layers share one structure in every phase; the session runs it.
 
     phases maps each phase name, in execution order, to (layers, example_inputs). kv_inputs
@@ -662,8 +754,9 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
        its members
     3. reserve the cache under the largest measured cache candidates (kv_bytes_bound)
     4. for every pack/separate choice of the packed classes, select_configs picks one
-       candidate per class; the choice with the smallest time of one layer in one
-       request wins (E and U weighed by the repeats)
+       candidate per class and the layer groups plan_memory gives it; the choice with the
+       smallest time of the phase in one request wins (E, and U when the layers need more
+       groups than one, weighed by the repeats; the push when a phase is entered is setup)
     5. compile every layer of every phase with those configs; plan_memory places them
     packing False compiles every GEMM as its own kernel (PIMSession.compile). stationary False
     uploads every layer's weights each time it runs (one shared slot, reloaded plan only) and
@@ -677,14 +770,18 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     kernel class label (KernelKey.label) to the config of that class: step 2 then measures
     that config once instead of tuning, and a class missing from it raises KeyError.
     fastest_only gives step 4 only the shortest-execution candidate of every class, smallest_only
-    only the candidate with the fewest weight bytes (select_phase); rule_phases, if given, names the
-    phases they apply to (the others keep every candidate). max_slots bounds the slots of
-    every phase, the layers of one group, and even_groups gives every group the same number of
-    layers (plan_memory). weight_upload "kernel" (stationary False only) uploads every kernel's
+    only the candidate with the fewest weight bytes, load_inclusive_only only the candidate with
+    the smallest E + U, fully_resident the shortest execution time that keeps every layer of the
+    phase resident in one unit, without weighing the upload
+    (select_phase); rule_phases, if given, names the phases they apply to (the others keep the
+    default selection). max_slots bounds the slots of every phase, the layers of one group,
+    and even_groups gives every group the same number of layers (plan_memory). weight_upload "kernel" (stationary False only) uploads every kernel's
     weights right before it runs instead of a group at layer entry (PIMSession.compile).
     """
     if not stationary and kv_inputs is not None:
         raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
+    if not stationary and fully_resident:
+        raise ValueError("fully_resident keeps every layer's weights resident; it needs stationary=True")
     spec = target_spec(target, num_units=units, **(runtime_options or {}))
     print(f"[model compile] target={target} units={units} phases={list(phases)}", flush=True)
     search_budget = SearchBudget(max_generations=max_generations, max_benchmarks=max_benchmarks)
@@ -709,7 +806,10 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     choices = {phase: select_phase(phase, tuned[phase], capacity_bytes[phase], layers=len(tuple(layers)),
                                    repeats=1 if repeats is None else repeats[phase], stationary=stationary,
                                    concat=concat, fastest_only=fastest_only and phase in ruled,
-                                   smallest_only=smallest_only and phase in ruled)
+                                   smallest_only=smallest_only and phase in ruled,
+                                   load_inclusive_only=load_inclusive_only and phase in ruled,
+                                   fully_resident=fully_resident and phase in ruled,
+                                   max_slots=max_slots, even_groups=even_groups)
                for phase, (layers, _) in phases.items()}
 
     def configure_with(choice):
@@ -759,11 +859,15 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
 
         def candidate_report(candidate):
             return {"config": asdict(candidate.config), "execution_ms": candidate.execution_ms,
-                    # 격리 측정의 첫 업로드. group 진입 때 pack과 전송이 함께 일어나므로 둘 다 들어간다.
+                    # 선택이 쓴 U: unit당 weight bytes × bytes당 push 시간 (tune_phase). pack은 빠진다.
                     "first_upload_ms": candidate.upload_ms, "footprint": asdict(candidate.footprint)}
 
         return {
             "layers": len(layers), "repeats": choice["repeats"], "plan": choice["plan"],
+            # select_configs가 본 배치와 시간: group 수, slot 수, 요청 하나에서 weight 전체를 보내는 횟수 n,
+            # 요청 하나의 예측 시간 T (phase 진입 push와 CPU 시간 제외)
+            "slots": choice["slots"], "groups": choice["groups"], "pushes": choice["pushes"],
+            "estimated_request_ms": len(layers) * choice["layer_ms"],
             # 한 번 실행할 때 weight 상주 실행 시간만 더한 값. weight 업로드와 CPU 시간은 들어가지 않는다.
             "estimated_execution_ms": len(layers) * sum(
                 kernel_class.count * selected[kernel_class.key].execution_ms
@@ -790,7 +894,8 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
         "packing": packing, "stationary": stationary, "concat": concat, "keep_packed": keep_packed,
         "prefetch": prefetch,
         "fixed_configs": configs is not None,
-        "fastest_only": fastest_only, "smallest_only": smallest_only,
+        "fastest_only": fastest_only, "smallest_only": smallest_only, "load_inclusive_only": load_inclusive_only,
+        "fully_resident": fully_resident,
         "rule_phases": None if rule_phases is None else list(rule_phases), "max_slots": max_slots,
         "even_groups": even_groups, "weight_upload": weight_upload,
         "memory": {"kv_bytes": memory.kv_bytes, "kv_base": memory.kv_base, "kv_bytes_bound": kv_bytes,

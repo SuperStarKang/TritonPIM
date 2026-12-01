@@ -9,8 +9,10 @@ CPU, so the GEMM shapes do not depend on them:
               before they are quantized per row, so one scale per row remains
 Norms, RoPE, softmax, SwiGLU and residuals stay FP32. No calibration is performed.
 
-Sizes come from the checkpoint config, so MHA (Llama-2-7b) and GQA (Llama-3-8B) layers
-share this code. kv selects how a prefill query head reads its KV head:
+Sizes come from the checkpoint config, so MHA (Llama-2-7b) and GQA (Llama-3-8B, Qwen3-8B)
+layers share this code. Qwen3 adds an RMSNorm over head_dim to every query and key head
+before RoPE (q_norm, k_norm); on Llama they are identities. kv selects how a prefill query
+head reads its KV head:
   share   head h reads KV head h // group, so heads of one group read the same tensor
   repeat  the KV heads are copied to every query head first (Hugging Face repeat_kv)
 A decode layer always reads KV head h // group; both modes compute the same values.
@@ -61,8 +63,8 @@ class CheckpointInt8Linear(torch.nn.Module):
 class LlamaPrefillLayer(torch.nn.Module):
     def __init__(self, layer, config, cosine, sine, causal_mask, kv="share"):
         super().__init__()
-        if config.model_type != "llama" or config.num_attention_heads % config.num_key_value_heads:
-            raise ValueError(f"this experiment requires a Llama-family checkpoint with grouped KV heads; "
+        if config.model_type not in ("llama", "qwen3") or config.num_attention_heads % config.num_key_value_heads:
+            raise ValueError(f"this experiment requires a Llama or Qwen3 checkpoint with grouped KV heads; "
                              f"got {config.model_type} with {config.num_attention_heads} query and "
                              f"{config.num_key_value_heads} KV heads")
         if kv not in KV_MODES:
@@ -76,6 +78,13 @@ class LlamaPrefillLayer(torch.nn.Module):
         self.gate_proj = CheckpointInt8Linear(layer.mlp.gate_proj, pad_to=1024)
         self.up_proj = CheckpointInt8Linear(layer.mlp.up_proj, pad_to=1024)
         self.down_proj = CheckpointInt8Linear(layer.mlp.down_proj)
+        # Qwen3는 RoPE 전에 query와 key를 head마다 head_dim 축으로 RMSNorm한다
+        if config.model_type == "qwen3":
+            self.q_norm = layer.self_attn.q_norm
+            self.k_norm = layer.self_attn.k_norm
+        else:
+            self.q_norm = torch.nn.Identity()
+            self.k_norm = torch.nn.Identity()
         self.heads = config.num_attention_heads
         self.kv_heads = config.num_key_value_heads
         self.group = self.heads // self.kv_heads
@@ -89,12 +98,12 @@ class LlamaPrefillLayer(torch.nn.Module):
     def forward(self, activation):
         sequence = activation.shape[1]
         normalized, normalized_scale = quantize_rows(self.input_layernorm(activation))
-        query = self.q_proj(normalized, normalized_scale).reshape(
+        query = self.q_norm(self.q_proj(normalized, normalized_scale).reshape(
             sequence, self.heads, self.head_dim,
-        ).transpose(0, 1)
-        key = self.k_proj(normalized, normalized_scale).reshape(
+        )).transpose(0, 1)
+        key = self.k_norm(self.k_proj(normalized, normalized_scale).reshape(
             sequence, self.kv_heads, self.head_dim,
-        ).transpose(0, 1)
+        )).transpose(0, 1)
         value = self.v_proj(normalized, normalized_scale).reshape(
             sequence, self.kv_heads, self.head_dim,
         ).transpose(0, 1)
@@ -151,7 +160,7 @@ class LlamaDecodeLayer(torch.nn.Module):
     def __init__(self, prefill, index):
         super().__init__()
         for name in ("input_layernorm", "post_attention_layernorm", "q_proj", "k_proj", "v_proj",
-                     "o_proj", "gate_proj", "up_proj", "down_proj"):
+                     "o_proj", "gate_proj", "up_proj", "down_proj", "q_norm", "k_norm"):
             setattr(self, name, getattr(prefill, name))
         self.index = index
         self.heads = prefill.heads
@@ -168,8 +177,8 @@ class LlamaDecodeLayer(torch.nn.Module):
         key_cache, key_cache_scale, value_cache, value_cache_scale = caches[self.index]
         capacity = key_cache.shape[1]
         normalized, normalized_scale = quantize_rows(self.input_layernorm(activation))
-        query = self.q_proj(normalized, normalized_scale).reshape(self.heads, 1, self.head_dim)
-        key = self.k_proj(normalized, normalized_scale).reshape(self.kv_heads, 1, self.head_dim)
+        query = self.q_norm(self.q_proj(normalized, normalized_scale).reshape(self.heads, 1, self.head_dim))
+        key = self.k_norm(self.k_proj(normalized, normalized_scale).reshape(self.kv_heads, 1, self.head_dim))
         value = self.v_proj(normalized, normalized_scale).reshape(self.kv_heads, 1, self.head_dim)
         query, query_scale = quantize_rows(query * cosine + rotate_half(query) * sine)
         key, key_scale = quantize_rows(key * cosine + rotate_half(key) * sine)

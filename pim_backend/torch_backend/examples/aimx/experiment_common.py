@@ -35,8 +35,9 @@ SLOT_GROUPS = {
 #   packing     FX packing (①②③)과 같은 모양 GEMM의 instance 묶음
 VARIANTS = {"base": (False, False), "S": (True, False), "P": (False, True), "all": (True, True)}
 # config 선택 규칙 (compile_model). optimal은 기본 선택(capacity 안에서 E와 weight upload를 함께 본 최소 시간),
-# fastest는 kernel class마다 실행 시간이 가장 짧은 config, smallest는 weight + state bytes가 가장 작은 config만 둔다.
-RULES = ("optimal", "fastest", "smallest")
+# fastest는 kernel class마다 실행 시간 E가 가장 짧은 config, smallest는 weight + state bytes가 가장 작은 config,
+# load_inclusive는 E + U(weight push)가 가장 작은 config만 둔다.
+RULES = ("optimal", "fastest", "smallest", "load_inclusive")
 
 
 def analytical_config(problem, spec, space):
@@ -47,18 +48,21 @@ def analytical_config(problem, spec, space):
     raise ValueError(f"({problem.M},{problem.N},{problem.K}): no heuristic seed passes the constraints")
 
 
-def compile_session(layers, example_inputs, args, *, stationary=True, packing=True, prefetch=True, rule="optimal"):
+def compile_session(layers, example_inputs, args, *, stationary=True, packing=True, prefetch=True,
+                    keep_packed=False, prefill_repeats=3, rule="optimal"):
     """compile_model on the experiment's FPGAs: the unopened session and its config report.
 
+    prefill_repeats is R of the selection (select_configs): the prefill runs that share one weight upload.
+    keep_packed keeps every weight group's host copy (PIMSession.prepack packs them before the requests).
     rule is one of RULES."""
     compiled = compile_model(
         {"prefill": (layers, example_inputs)}, target="aimx", units=args.fpgas,
-        # config 선택에서 prefill을 3회 실행하는 것으로 보고 E와 U의 비중을 정한다
-        repeats={"prefill": 3},
+        repeats={"prefill": prefill_repeats},
         runtime_options={"base_fpga": args.base_fpga},
         cache_path=args.cache, max_benchmarks=args.max_benchmarks,
-        stationary=stationary, packing=packing, prefetch=prefetch,
+        stationary=stationary, packing=packing, prefetch=prefetch, keep_packed=keep_packed,
         fastest_only=rule == "fastest", smallest_only=rule == "smallest",
+        load_inclusive_only=rule == "load_inclusive",
     )
     return compiled.session, compiled.report
 
@@ -142,7 +146,8 @@ def request_breakdown(before, after, weight_kernels, layers_ms):
     }
     return {
         **{name: after[name] - before[name]
-           for name in ("weight_uploads", "weight_bytes", "invocations", "background_pack_ms")},
+           for name in ("weight_uploads", "weight_bytes", "invocations", "background_pack_ms",
+                        "entry_pack_ms", "entry_upload_ms")},
         # 이번 요청이 group 0을 올렸다면 그 pack + push 시간. 요청 시간에서 빼면 group 0이 미리
         # 상주한 경우의 시간이 된다.
         "group0_load_ms": (after["group0_pack_ms"] - before["group0_pack_ms"]

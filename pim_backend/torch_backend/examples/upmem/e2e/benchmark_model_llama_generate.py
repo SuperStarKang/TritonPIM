@@ -14,7 +14,9 @@ before the first cache kernel of the next step runs, the queued positions go out
 from the host cache: one row of every cache matrix to every DPU per tail positions, at the
 same offset on every DPU (design/KVCache_Common.md §7). The cache scales stay on the host.
 The first decode step includes the decode weight upload, which overwrites the prefill
-weights, and the prefill cache transfer. Every decode step is split like a run_upmem.py request
+weights, and the prefill cache transfer. phase_entry_ms keeps, for each phase, the pack and
+push of its weights when it is entered and its layers form one group (the setup that the
+config selection leaves out); with more groups every step pushes them. Every decode step is split like a run_upmem.py request
 (upmem_workloads.PartitionTimer): CPU, weight upload, program load, cache push, the native
 stages of every PIM call (h2d, kernel, d2h, reduction, host layout), the rest of the
 invoke, and other; the report keeps the first step and the mean of the others, and
@@ -26,6 +28,11 @@ Compile and resource open/close are excluded. --units sets the DPU count (2048 a
 (upmem_workloads.VARIANTS); without S the cache stays on the host and every decode step
 sends it as an operand, and all keeps both, as without it. --config-source analytical gives
 every kernel class the config of analytical_configs.py, measured once instead of tuned.
+--decode-rule picks the decode configs only (the prefill keeps the default selection): optimal
+is the default selection, fastest the shortest-execution measured config of every decode class,
+smallest the one with the fewest weight bytes, load_inclusive the one with the smallest E + U.
+--even-groups gives every weight group of a
+phase the same number of layers.
 
   ../cmd.sh benchmark_model_llama_generate.py --checkpoint <dir> --prompt-file prompt.txt \\
       --report-dir <dir> --local-capacity-limit-bytes <bytes>
@@ -114,6 +121,13 @@ def main():
                         help="autotune: measured search per kernel class; analytical: analytical_configs.py")
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
+    parser.add_argument("--keep-packed", action="store_true",
+                        help="pack every weight group before the request and keep it; entering a group only pushes it")
+    parser.add_argument("--decode-rule", choices=("optimal", "fastest", "smallest", "load_inclusive"), default="optimal",
+                        help="how the decode configs are picked; the prefill keeps the default selection")
+    parser.add_argument("--even-groups", action="store_true",
+                        help="lower the layers of one weight group to the largest divisor of the layer count "
+                             "that fits, so every group holds as many layers")
     args = parser.parse_args()
     stationary, packing = VARIANTS[args.variant]
     logging.basicConfig(level=logging.INFO)
@@ -156,8 +170,11 @@ def main():
             runtime_options=runtime_options,
             cache_path=args.cache,
             max_benchmarks=args.max_benchmarks, max_generations=args.max_generations,
-            stationary=stationary, packing=packing, prefetch=not args.no_prefetch,
+            stationary=stationary, packing=packing, prefetch=not args.no_prefetch, keep_packed=args.keep_packed,
             configs=ANALYTICAL_CONFIGS if args.config_source == "analytical" else None,
+            fastest_only=args.decode_rule == "fastest", smallest_only=args.decode_rule == "smallest",
+            load_inclusive_only=args.decode_rule == "load_inclusive",
+            rule_phases=("decode",), even_groups=args.even_groups,
         )
         compile_report = compiled.report
         memory = compiled.session.memory
@@ -174,6 +191,10 @@ def main():
               f"bytes_per_unit={memory.bytes_per_unit} capacity={memory.capacity_bytes}", flush=True)
 
         with compiled.session as session:
+            if args.keep_packed:
+                session.prepack()
+                print(f"prepack_ms={session.totals['prepack_ms']:.1f} "
+                      f"prepack_host_bytes={session.totals['prepack_host_bytes']}", flush=True)
             prefill_launches = sum(plan_launches(plan) for plan in session.plans["prefill"])
             decode_launches = sum(plan_launches(plan) for plan in session.plans["decode"])
             input_ids = tokenizer(prompt, return_tensors="pt", truncation=True,
@@ -257,6 +278,9 @@ def main():
         breakdown["kv_push_ms_per_flush"] = statistics.mean(decode_kv_push_ms[first_flush_step::tail])
         breakdown["kv_queue_ms_per_store"] = statistics.mean(
             ms for start, ms in kv_writes if start >= prefill_flushed)
+    # group이 하나인 phase에 들어갈 때 weight를 올린 시간 (GroupLoader entry_*). config 선택은 이 시간을 setup으로
+    # 빼므로 따로 남긴다. decode는 decode step들의 합이고, prefill은 요청 전체에서 그 합을 뺀 값이다.
+    decode_entry = {name: sum(totals[name] for totals in decode_totals) for name in ("entry_pack_ms", "entry_upload_ms")}
     report = {
         "status": "execution_complete", "runtime": "model_compile",
         "checkpoint": str(args.checkpoint.resolve()),
@@ -274,11 +298,15 @@ def main():
         "kv": args.kv, "prompt_tokens": args.prompt_tokens, "max_new_tokens": args.max_new_tokens,
         "run_steps": run_steps, "cache_positions": capacity, "kv_tail": tail,
         "units": args.units, "variant": args.variant, "stationary": stationary, "packing": packing,
-        "config_source": args.config_source,
+        "config_source": args.config_source, "decode_rule": args.decode_rule, "even_groups": args.even_groups,
         "kv_cache_location": "device (scales on the host)" if stationary else "host", "kv_cache_dtype": "int8",
         "device_kv_bytes": memory.kv_bytes,
         "first_step_kv_push_ms": decode_kv_push_ms[0],
         "prefill_groups": prefill.groups, "decode_groups": decode.groups,
+        "phase_entry_ms": {"prefill": {name: transfers[name] - decode_entry[name] for name in decode_entry},
+                           "decode": decode_entry},
+        "keep_packed": args.keep_packed,
+        "prepack_ms": session.totals["prepack_ms"], "prepack_host_bytes": session.totals["prepack_host_bytes"],
         "cpu_threads": torch.get_num_threads(), "omp_num_threads": os.getenv("OMP_NUM_THREADS", ""),
         "versions": {"torch": torch.__version__, "triton": triton.__version__},
         "target": asdict(session.spec),

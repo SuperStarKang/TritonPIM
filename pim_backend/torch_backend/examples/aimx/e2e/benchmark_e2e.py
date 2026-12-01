@@ -7,7 +7,10 @@ fits, otherwise the first slots keep one layer each and the rest share the last 
 --qk-heads/--pv-heads/--kv as
 layer/benchmark_layer.py. --seq is the prompt length in tokens. --variant turns weight
 residency and FX packing on or off (experiment_common.VARIANTS; all = both on). --rule picks the
-config selection (experiment_common.RULES): optimal (default), fastest or smallest per kernel class.
+config selection (experiment_common.RULES): optimal (default), or per kernel class only the fastest (E),
+the smallest or the one with the smallest E + U. --prefill-repeats is R of the config selection, as in
+UPMEM run_upmem.py. --keep-packed packs every weight group before the first request and keeps it
+(PIMSession.prepack, prepack_ms and prepack_host_bytes in the report), so a request only pushes the groups.
 
 Besides report.json, <report-dir>/forward_breakdown.csv has one row per request (iter 0 is the
 first request), warm_mean and warm_median (per column) of the later requests, with
@@ -60,11 +63,15 @@ def main():
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
                         help="base | S (weights resident) | P (FX packing) | all")
     parser.add_argument("--rule", choices=RULES, default="optimal",
-                        help="config selection: optimal | fastest | smallest (per kernel class)")
+                        help="config selection: optimal | fastest | smallest | load_inclusive (per kernel class)")
     parser.add_argument("--repeat", type=int, default=3, help="requests after the first")
     parser.add_argument("--report-dir", type=Path, default=None)
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
+    # config 선택에서 한 번 올린 weight를 쓰는 prefill 실행 횟수 (UPMEM upmem_workloads.py와 같은 인자, 기본값)
+    parser.add_argument("--prefill-repeats", type=int, default=1)
+    parser.add_argument("--keep-packed", action="store_true",
+                        help="pack every weight group before the first request and keep it; requests only push")
     args = parser.parse_args()
     report_dir = args.report_dir or Path(__file__).resolve().with_name(
         f"report_{args.checkpoint.name}_l{args.layers}_s{args.seq}_{args.kv}"
@@ -101,7 +108,8 @@ def main():
         stationary, packing = VARIANTS[args.variant]
         session, config_report = compile_session(
             blocks, (torch.zeros(1, args.seq, model.config.hidden_size),), args,
-            stationary=stationary, packing=packing, prefetch=not args.no_prefetch, rule=args.rule)
+            stationary=stationary, packing=packing, prefetch=not args.no_prefetch,
+            keep_packed=args.keep_packed, prefill_repeats=args.prefill_repeats, rule=args.rule)
         compile_ms = (time.perf_counter_ns() - start) / 1e6
         # plan이 필요한 weight를 직접 참조한다. packing으로 대체된 원본(q/k/v, gate/up)을 해제한다.
         del blocks
@@ -116,9 +124,13 @@ def main():
 
         calls = []
         with session:
+            if args.keep_packed:
+                session.prepack()
             # session open이 slot마다 descriptor chain을 만들어 올린다 (요청 밖의 준비 비용).
             chain_build_ms = session.stats()["chain_build_ms"]
-            print(f"session_open_ms={session.open_ms:.1f} chain_build_ms={chain_build_ms:.1f}", flush=True)
+            print(f"session_open_ms={session.open_ms:.1f} chain_build_ms={chain_build_ms:.1f} "
+                  f"prepack_ms={session.totals['prepack_ms']:.1f} "
+                  f"prepack_host_bytes={session.totals['prepack_host_bytes']}", flush=True)
             for phase, count in (("first", 1), ("sample", args.repeat)):
                 for step in range(count):
                     before = session.stats()
@@ -168,11 +180,13 @@ def main():
     first = next(call for call in calls if call["phase"] == "first")
     summary["first"] = {name: first[name] for name in
                         ("ttft_ms", "group0_load_ms", "ttft_without_group0_load_ms", "layers_ms",
-                         "pack_wall_ms", "background_pack_ms", "upload_wall_ms", "weight_uploads")}
+                         "pack_wall_ms", "background_pack_ms", "upload_wall_ms", "weight_uploads",
+                         "entry_pack_ms", "entry_upload_ms")}
     print(f"first ttft_ms={first['ttft_ms']:.1f} group0_load_ms={first['group0_load_ms']:.1f} "
           f"ttft_without_group0_load_ms={first['ttft_without_group0_load_ms']:.1f} "
           f"pack_wall_ms={first['pack_wall_ms']:.1f} background_pack_ms={first['background_pack_ms']:.1f} "
           f"upload_wall_ms={first['upload_wall_ms']:.1f} weight_uploads={first['weight_uploads']} "
+          f"entry_pack_ms={first['entry_pack_ms']:.1f} entry_upload_ms={first['entry_upload_ms']:.1f} "
           f"slots={prefill.slots} groups={prefill.groups}", flush=True)
 
     report = {
@@ -180,9 +194,11 @@ def main():
         "base_fpga": args.base_fpga, "sequence": args.seq, "config_source": "autotune",
         "qk_heads": args.qk_heads, "pv_heads": args.pv_heads, "kv": args.kv,
         "variant": args.variant, "stationary": stationary, "packing": packing,
+        "prefill_repeats": args.prefill_repeats, "keep_packed": args.keep_packed,
         "reference": {"token": reference_token, "token_text": tokenizer.decode([reference_token])},
         "compile_ms": compile_ms, "session_open_ms": session.open_ms, "session_close_ms": session.close_ms,
         "chain_build_ms": chain_build_ms,
+        "prepack_ms": session.totals["prepack_ms"], "prepack_host_bytes": session.totals["prepack_host_bytes"],
         "memory": memory_record(memory),
         "config_report": config_report, "memory_table": memory_table, "kernels": kernels,
         "calls": calls, "summary": summary,

@@ -73,14 +73,16 @@ FPGA 개수 × 모델 × 길이 × 구성을 차례로 돈다. 옵션 전체와 
 | `--repeat R` (첫 요청 뒤 요청 수) | 3 | O | |
 | `--new-tokens T` (prefill token 포함) | 128 | | O |
 | `--steps N` (처음 N step만, 0은 전부) | 0 | | O |
-| `--keep-packed`, `--no-concat` | 끔 | | O |
+| `--prefill-repeats R` (config 선택의 R, UPMEM과 같음) | 1 | O | |
+| `--keep-packed` (모든 weight group을 첫 요청·step 전에 pack해 두고 push만 함) | 끔 | O | O |
+| `--no-concat` | 끔 | | O |
 | `--no-prefetch` (다음 weight group을 미리 pack하지 않음) | 끔 | O | O |
-| `--rule R[,R...]` (config 선택 규칙 `optimal`, `fastest`, `smallest`) | (`optimal`) | O | O |
+| `--rule R[,R...]` (config 선택 규칙 `optimal`, `fastest`, `smallest`, `load_inclusive`) | (`optimal`) | O | O |
 
 결과는 `results/<phase>/<model>/<이름>/s<seq>/`이다. 이름은 `f<N>` 뒤에 옵션이 붙는다:
-`_fpga<B>`(base-fpga가 0이 아닐 때), `_<variant>`(all이 아닐 때), decode의 `_keep`, `_noconcat`, `_noprefetch`,
-마지막에 `_<tag>`. `--rule`을 주면 결과는 규칙마다 `s<seq>/<rule>/`에 있고, 규칙들이 `s<seq>/autotune_cache.json`을
-함께 읽는다.
+`_fpga<B>`(base-fpga가 0이 아닐 때), `_<variant>`(all이 아닐 때), prefill의 `_r<R>`(1이 아닐 때), `_keep`,
+decode의 `_noconcat`, `_noprefetch`, 마지막에 `_<tag>`. `--rule`을 주면 결과는 규칙마다 `s<seq>/<rule>/`에 있고,
+규칙들이 `s<seq>/autotune_cache.json`을 함께 읽는다.
 
 ```bash
 # 5, 6, 7

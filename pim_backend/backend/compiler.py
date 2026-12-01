@@ -8,8 +8,6 @@
 # import하면 서브클래스가 2개로 세어져 discovery가 실패한다. 그래서 CPU 쪽 코드는
 # 모듈(cpu_compiler)로만 참조하고, 클래스 이름을 이 네임스페이스로 끌어오지 않는다.
 #
-# 현재 lowering은 CPU lowering 4-stage를 그대로 재사용한다 (device="pim" 라우팅 검증용).
-#
 # TTShared 생성부(_ttir_to_ttsharedir)를 복사하지 않고 import하는 이유:
 # CPU·PIM·hybrid가 동일한 TTSharedIR을 만들어야 하며(특히 hybrid는 같은 IR을 grid 분할해
 # 나눠 실행), 복사본은 시간이 지나며 CPU 쪽과 drift날 수 있다. import는 단일 소스를 보장한다.
@@ -155,13 +153,13 @@ def _ttsharedir_to_pim_common(ttshared: str, options) -> str:
     spec = _TARGET_SPEC[options.pim_target](options)
     profile = _profile_pass(spec.common_profile)
     map_devices = ("--pim-map-devices="
-                   f"p-m={options.p_m} p-n={options.p_n} p-k={options.p_k}")
-    bg = _axis_options("group", options.group_m, options.group_n, options.group_k)
+                   f"p-m={options.p_m} p-n={options.p_n} p-k={options.p_k}")        # device partition
+    bg = _axis_options("group", options.group_m, options.group_n, options.group_k)  # block group
     form_block_groups = "--pim-form-block-groups" + (f"={bg}" if bg else "")
     # Common pass의 tile-m/n/k는 Execution Tile에 묶는 Block Group 개수다.
     # lowering은 이 값을 그대로 materialize하고 비용식이나 용량 최대화를 하지 않는다.
     et = _axis_options("tile", options.tile_m, options.tile_n, options.tile_k)
-    form_execution_tiles = "--pim-form-execution-tiles" + (f"={et}" if et else "")
+    form_execution_tiles = "--pim-form-execution-tiles" + (f"={et}" if et else "")  # execution tile
     passes = [p.format(profile=profile,
                        form_block_groups=form_block_groups,
                        map_devices=map_devices,

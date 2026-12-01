@@ -135,14 +135,40 @@ struct HostEmitter {
 
     if (model) {
       SmallVector<int64_t> poolBytes;
+      // pool마다 그 pool을 쓰는 binding 번호: stage한 buffer를 보내는 MRAM, 또는 gather가 읽는 MRAM.
+      // runtime이 weight pool과 입력·출력 pool을 가려 따로 관리한다 (upmem_model_pools_acquire).
+      SmallVector<unsigned> poolBindings;
+      bool unbound = false;
       host.walk([&](memref::AllocOp alloc) {
         poolIndices[alloc.getResult()] = poolBytes.size();
         poolBytes.push_back(elementCount(alloc.getType()) *
                             elementBytes(alloc.getType().getElementType()));
+        for (Operation *user : alloc.getResult().getUsers()) {
+          if (auto st = dyn_cast<upmem::StageOp>(user)) {
+            if (st.getDst() != alloc.getResult())
+              continue;
+            auto to = dyn_cast<upmem::ToMRAMOp>(*st.getResult().getUsers().begin());
+            if (!to)
+              continue;
+            poolBindings.push_back(bindingIndices.lookup(to.getDst()));
+            return;
+          }
+          if (auto g = dyn_cast<upmem::GatherOp>(user)) {
+            if (g.getDst() != alloc.getResult())
+              continue;
+            poolBindings.push_back(bindingIndices.lookup(g.getSrc()));
+            return;
+          }
+        }
+        unbound = true;
       });
+      if (unbound)
+        return host.emitError("model host pool serves no MRAM binding");
       os() << "extern \"C\" {\nuint32_t pim_model_pool_count = "
            << poolBytes.size() << ";\nuint64_t pim_model_pool_bytes[] = {";
       llvm::interleaveComma(poolBytes, os());
+      os() << "};\nuint32_t pim_model_pool_bindings[] = {";
+      llvm::interleaveComma(poolBindings, os());
       os() << "};\nuint32_t pim_model_metadata_bytes = " << metadata.bytes << ";\n";
       auto bindings = host.getBody().front().getOps<upmem::BindDevicesOp>();
       if (bindings.empty())

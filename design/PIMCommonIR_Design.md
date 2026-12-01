@@ -196,9 +196,13 @@ loop의 역할은 속성으로 명시하고 뒤 pass는 이 속성만 읽는다.
 
 **근거**
 
-- AiMX target에서는 `--pim-reuse-execution-tile-inputs`를 제거하고 마지막
-  `-canonicalize`를 붙이지 않는다. AiMX `pim.load`는 상주 panel의 view이고, SCF
-  canonicalize가 단일 반복 loop와 축 속성을 지울 수 있기 때문이다(`compiler.py` 주석).
+- `_ttsharedir_to_pim_common`이 `{profile}`, `{form_block_groups}`, `{form_execution_tiles}`,
+  `{map_devices}` 자리에 target profile과 config 값(group/tile/p)을 채운다.
+- AiMX target에서는 `--pim-reuse-execution-tile-inputs`만 목록에서 지우고(바로 뒤의
+  `--pim-verify`는 남는다) 마지막 `-canonicalize`를 붙이지 않는다. UPMEM은 둘 다 실행한다.
+  AiMX `pim.load`는 상주 panel의 view라 load를 옮겨도 이득이 없고 vACC는 K Group 안의 A/B
+  load를 요구한다. SCF canonicalize는 단일 반복 loop와 축 속성을 지울 수 있다(`compiler.py`
+  주석).
 
 **예시**
 
@@ -214,7 +218,7 @@ TTShared IR
   pim-form-execution-tiles    (tile-m/n/k)
   pim-map-devices             (p-m/p-n/p-k)
   pim-place-data → pim-verify
-  pim-reuse-execution-tile-inputs (UPMEM만) → pim-verify
+  pim-reuse-execution-tile-inputs (UPMEM만) → pim-verify (두 target 모두)
   pim-form-host-plan → pim-verify → cse → canonicalize(UPMEM만)
 Target lowering
 ```
@@ -578,16 +582,44 @@ pim.device {                      pim.partition {
   바이트 ≤ unit 용량, 최종 출력의 K 독립성, K partial은 `pim.combine`만 사용.
 - scheduling 산술 전체가 7.3절 식과 같은지 증명하지는 않는다. 그 식은 생성 pass가
   보장한다.
+- GEMV 정규화: [PIMFormComputePass.cpp](../lib/Conversion/TTSharedToPIM/PIMFormComputePass.cpp)
+  `formMatvec`, `stripExtension`(5.2절).
+- Target의 vecmat 수용: [PIMToUPMEMPass.cpp](../lib/Conversion/PIMToUPMEM/PIMToUPMEMPass.cpp)는
+  fill, matmul, matvec, vecmat, reduce, identity pointwise generic만 받는다. tasklet이 나눠 맡는 출력
+  축은 matvec 행렬에서 축 0, vecmat 행렬 `[k, m]`에서 축 1이다. [UPMEMToDevice.cpp](../lib/Target/UPMEM/UPMEMToDevice.cpp) `emitVecmat`는 정적
+  shape의 rank-2 행렬과 rank-1 WRAM vector, 연속 행(열 stride 1)과 정적 행 stride를 요구한다.
+  [PIMToAiMXPass.cpp](../lib/Conversion/PIMToAiMX/PIMToAiMXPass.cpp)는 matvec(`yᵀ = xᵀ·Wᵀ`, W를 전치해 B로
+  둠)과 vecmat(`yᵀ = xᵀ·W`, W를 그대로 B로 둠)을 batch 1로 실행하며, vecmat 행렬이 전치 matvec layout과
+  operand를 공유하면 진단한다.
 
 **예시**
 
 | 경우 | 상태 |
 |---|---|
-| named `linalg.matmul`, `linalg.matvec` | 지원 |
-| 5.2절 GEMV 패턴(곱셈 전 sign extension 포함) | `linalg.matvec`로 정규화 |
+| named `linalg.matmul`, `linalg.matvec`, `linalg.vecmat` | 지원 (UPMEM, AiMX 모두) |
+| 5.2절 GEMV 패턴(곱셈 전 INT8 `extsi`, BF16/F16 `extf` 포함) | 축소 축이 연속인 행렬 `[M, K]`는 `linalg.matvec`, 출력 축이 연속인 행렬 `[K, M]`는 `linalg.vecmat`로 정규화. 확장은 벗겨 내고 좁은 원래 값을 입력으로 쓴다 |
 | 곱셈 후 INT32 확장하는 GEMV | 정규화 대상 아님 |
 | identity/all-parallel elementwise | Target scalar emitter 범위에서 지원 |
 | 임의 broadcast/transpose generic | 미지원 |
 | K-only `linalg.reduce` | Common 지원, UPMEM은 tasklet 1개 요구 |
 | reduction 결과 앞의 epilogue | 진단 (float 변환 하나는 5.3절로 흡수) |
 | wrap-around load, 불규칙 gather/scatter | 진단 |
+
+## 11. 미구현과 알려진 결함
+
+**내용**
+
+Common 단계에 있으나 한 target만 쓰는 최적화가 하나 있다. Common 계약 자체와 코드가 어긋나는 곳은
+확인하지 못했다.
+
+**근거**
+
+- [compiler.py](../pim_backend/backend/compiler.py) `_ttsharedir_to_pim_common`의 TODO 주석:
+  `pim-reuse-execution-tile-inputs`는 MRAM→WRAM 재읽기를 줄이는 UPMEM 최적화이므로 Common에서 UPMEM
+  lowering으로 옮길 대상이다. 지금은 Common pass 목록에 있고 AiMX에서만 목록에서 지운다(4절).
+
+**예시**
+
+| 항목 | 현재 동작 | 설계 의도 |
+|---|---|---|
+| Execution Tile 입력 load 이동 | Common pass(`PIM_COMMON_PASSES`)로 UPMEM에서만 실행 | UPMEM lowering 안으로 이동 (TODO, 미구현) |

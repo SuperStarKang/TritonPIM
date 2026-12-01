@@ -13,7 +13,7 @@
 #   --keep-packed        pack한 weight group image를 host에 보관해 첫 step만 pack한다 (weight group이 둘 이상일 때)
 #   --no-concat          weight를 이어 붙이지 않는다 (FX packing 규칙 ②)
 #   --no-prefetch        다음 weight group을 앞 group(또는 앞 phase) 실행 중에 미리 pack하지 않고, 들어갈 때 pack한다
-#   --rule R[,R...]      config 선택 규칙 optimal, fastest, smallest (experiment_common.RULES). 주면 규칙마다
+#   --rule R[,R...]      config 선택 규칙 optimal, fastest, smallest, load_inclusive (experiment_common.RULES). 주면 규칙마다
 #                        s<seq>/<rule>/에 결과를 두고, 모든 규칙이 s<seq>/autotune_cache.json 하나를 함께 읽는다
 #                        (첫 규칙이 튜닝해 채운 측정값에서 나머지 규칙이 고른다). 없으면 optimal 하나를 s<seq>/에 둔다
 #   --tag T              결과 폴더 이름 끝에 붙인다

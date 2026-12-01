@@ -42,10 +42,20 @@ place, and a kernel operand reading a region starts shift_bytes after the area s
 The table also has a host column (MemoryTable.hosts): for an entry whose bytes are on the
 host, the address of those bytes on every unit. Units that receive the same bytes share
 one address. A transfer is a run of entries (or part of one) read with their host column
-(PIMSession._push, pim_device.h).
+(PIMSession._push, pim_device.h). Only the table writes the column: weights and state from a
+host copy (finish_pack), cache rows from the device's prepare_kv (point).
+
+Every runtime state of the model's data lives in the table, so the session, the layer-group
+loader, its background pack thread and the device never keep their own copy of it: every row
+has a host state (its host copy is being laid out, laid out, or being sent) and a device state
+(being sent, on the device), and the host memory that holds a row's host copy (HostCopy). The
+table frees that memory itself when the last row that points into it releases its copy. The
+shared host scratch of kernel inputs and outputs and the kernel that uses it are table fields.
+One lock guards every state; a thread that waits for a state waits on the table.
 """
 
 from dataclasses import dataclass, field
+from threading import Condition
 
 
 WEIGHT = "weight"
@@ -59,6 +69,14 @@ VALUE = "value"
 # cache 영역의 한 줄 항목 ("kv_row", layer, kind, row): 모든 unit에서 같은 offset. unit마다 어느
 # 위치의 줄인지는 target이 정하고 host 열이 가리킨다.
 KV_ROW = "kv_row"
+
+# host 상태 열 (MemoryTable.host_states). 행이 없으면 host 사본이 없다.
+PACKING = "packing"
+PACKED = "packed"
+SENDING = "sending"
+# 장치 상태 열 (MemoryTable.device_states). 행이 없으면 장치에 없다 (보내지 않았거나 덮어썼다).
+LOADING = "loading"
+LOADED = "loaded"
 
 
 def token_rows(cache, positions, start, stop):
@@ -193,7 +211,15 @@ class PhaseLayout:
     bytes: int
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
+class HostCopy:
+    """Host memory that one pack laid rows out in; free(handle) gives it back."""
+
+    handle: object
+    free: object
+
+
+@dataclass(eq=False)
 class MemoryTable:
     units: int
     capacity_bytes: int
@@ -208,10 +234,137 @@ class MemoryTable:
     entries: dict
     # True면 모든 layer가 slot 하나를 나눠 쓰고 layer에 들어갈 때마다 weight를 올린다 (상주 없음).
     shared_slot: bool = False
+    # 위 열들은 compile 때 정해진다. 아래 열과 칸은 실행 중에 바뀌고 lock 안에서만 읽고 쓴다.
     # host 열: MemoryEntry -> unit별 host 주소 (int64 tensor [units], 0이면 그 unit은 항목을 쓰지 않는다).
-    # 위 열들은 compile 때 정해지고, 이 열만 실행 중에 채운다. weight는 pack이 채우고 전송 뒤 비우며,
-    # key/value cache와 state는 host 사본이 있는 동안 남는다. 장치로 보내는 내용은 이 열이 가리킨다.
+    # weight는 pack이 채우고 해제할 때 비우며, key/value cache와 state는 host 사본이 있는 동안 남는다.
+    # 장치로 보내는 내용은 이 열이 가리킨다.
     hosts: dict = field(default_factory=dict)
+    # host 상태 열: MemoryEntry -> PACKING / PACKED / SENDING (pack이 배치 중 / 배치됨 / 보내는 중)
+    host_states: dict = field(default_factory=dict)
+    # 장치 상태 열: MemoryEntry -> LOADING / LOADED (보내는 중 / 장치에 있음)
+    device_states: dict = field(default_factory=dict)
+    # host 버퍼 열: MemoryEntry -> 그 행의 host 사본을 담은 HostCopy. 한 pack의 행들은 같은 HostCopy를 가리킨다.
+    copies: dict = field(default_factory=dict)
+    # 모든 kernel이 입력 배치와 출력 회수에 함께 쓰는 host 버퍼 (주소, bytes). target이 쓰지 않으면 None이다.
+    scratch: tuple | None = None
+    # 장치의 입력·출력 영역과 scratch를 지금 쓰는 kernel 이름 (None이면 아무도 쓰지 않는다)
+    scratch_user: str | None = None
+    lock: Condition = field(default_factory=Condition)
+
+    def packed(self, rows):
+        """True if every row's host copy is laid out and not being sent."""
+        with self.lock:
+            return all(self.host_states.get(row) == PACKED for row in rows)
+
+    def on_device(self, rows):
+        """True if every row is on the device."""
+        with self.lock:
+            return all(self.device_states.get(row) == LOADED for row in rows)
+
+    def begin_pack(self, rows):
+        """Mark rows packing before their pack starts, so no one else packs them."""
+        with self.lock:
+            held = [row for row in rows if row in self.host_states]
+            if held:
+                raise RuntimeError(f"{len(held)} rows already have a host copy, first {held[0]}")
+            self.host_states.update(dict.fromkeys(rows, PACKING))
+
+    def finish_pack(self, rows, columns, copy):
+        """The pack laid rows out: their host column and the HostCopy that holds them."""
+        with self.lock:
+            if set(columns) != set(rows):
+                raise RuntimeError(f"a pack of {len(rows)} rows returned host columns of {len(columns)} rows")
+            if any(self.host_states.get(row) != PACKING for row in rows):
+                raise RuntimeError("a pack finished rows that were not marked packing")
+            for row in rows:
+                self.hosts[row] = columns[row]
+                self.copies[row] = copy
+                self.host_states[row] = PACKED
+            self.lock.notify_all()
+
+    def wait_packed(self, rows, alive):
+        """Wait until every row is packed; alive() is False once the thread that packs them ended."""
+        with self.lock:
+            while not all(self.host_states.get(row) == PACKED for row in rows):
+                if not alive():
+                    raise RuntimeError(f"the pack of {len(rows)} rows ended before it laid them out")
+                # pack thread가 예외로 끝나면 알림이 없으므로 기다리는 중에도 살아 있는지 다시 본다
+                self.lock.wait(0.1)
+
+    def begin_push(self, rows):
+        """Rows are being sent from their host column: a host copy stays until the push ends, and
+        every other row whose device bytes they overwrite leaves the device."""
+        with self.lock:
+            for row in rows:
+                if row not in self.hosts:
+                    raise RuntimeError(f"{row} has no host column to send")
+                if row in self.host_states:
+                    if self.host_states[row] != PACKED:
+                        raise RuntimeError(f"{row} is {self.host_states[row]}, not packed")
+                    self.host_states[row] = SENDING
+            self._overwrite(rows)
+            self.device_states.update(dict.fromkeys(rows, LOADING))
+
+    def finish_push(self, rows):
+        with self.lock:
+            for row in rows:
+                if self.host_states.get(row) == SENDING:
+                    self.host_states[row] = PACKED
+                self.device_states[row] = LOADED
+            self.lock.notify_all()
+
+    def release(self, rows):
+        """Free the host copies of packed rows. A HostCopy that no row points at any more is given
+        back after the lock is released (freeing a large mapping takes time)."""
+        with self.lock:
+            copies = set()
+            for row in rows:
+                if self.host_states.get(row) != PACKED:
+                    raise RuntimeError(f"{row} is {self.host_states.get(row)}, not packed")
+                del self.host_states[row]
+                del self.hosts[row]
+                copies.add(self.copies.pop(row))
+            unused = [copy for copy in copies if not any(other is copy for other in self.copies.values())]
+        for copy in unused:
+            copy.free(copy.handle)
+
+    def point(self, columns):
+        """Host columns of rows whose host bytes the table does not hold: key/value cache rows, which
+        point at the host cache (UPMEM) or at the region host shadow (AiMX)."""
+        with self.lock:
+            self.hosts.update(columns)
+
+    def host_bytes(self, sizes):
+        """Host bytes of every host copy: sizes[row] once per distinct host address of the row (units
+        that receive the same bytes share one address)."""
+        with self.lock:
+            return sum(sizes[row] * len(set(self.hosts[row].tolist()) - {0}) for row in self.copies)
+
+    def enter_phase(self, phase):
+        """The phase writes its area from offset 0: rows of other phases there leave the device."""
+        with self.lock:
+            end = self.phases[phase].bytes
+            for row in [row for row in self.device_states if row.phase != phase and row.offset < end]:
+                del self.device_states[row]
+
+    def use_scratch(self, kernel):
+        """kernel takes the device input/output area and the host scratch for one run."""
+        with self.lock:
+            if self.scratch_user is not None:
+                raise RuntimeError(f"{kernel}: the input/output area is in use by {self.scratch_user}")
+            self.scratch_user = kernel
+
+    def leave_scratch(self):
+        with self.lock:
+            self.scratch_user = None
+
+    def _overwrite(self, rows):
+        # 보내는 행과 장치 bytes가 겹치는 다른 행은 덮어써진다. 호출자가 lock을 쥐고 있다.
+        sent = set(rows)
+        spans = [(row.offset, row.offset + row.bytes) for row in rows]
+        for row in [row for row in self.device_states if row not in sent
+                    and any(row.offset < stop and start < row.offset + row.bytes for start, stop in spans)]:
+            del self.device_states[row]
 
 
 def _plan_phase(phase, requirements, base, capacity_bytes, entries, shared_slot, kv_placements, max_slots,

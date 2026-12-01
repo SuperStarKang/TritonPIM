@@ -19,16 +19,17 @@ same compiled session.
 and gate/up, stay separate GEMMs. When the weights do not fit one unit every step uploads them
 again, and concatenated weights would be rebuilt with torch.cat at every upload.
 
---keep-packed keeps the host image of every weight group once packed (the first step packs
-them), so later steps only upload them: no pack, no pack wait and no torch.cat per step. The
-host then holds all the decode weights in AiMX layout besides the checkpoint.
+--keep-packed packs every weight group before the first step and keeps its host image
+(PIMSession.prepack; prepack_ms and prepack_host_bytes are printed), so every step only uploads
+them: no pack, no pack wait and no torch.cat per step. The host then holds all the decode weights
+in AiMX layout besides the checkpoint; with one weight group the image is given back once uploaded.
 
 --variant turns residency and FX packing on or off (experiment_common.VARIANTS). Without
 residency (base, P) every layer uploads its weights at every step and the cache stays on the
 host, sent with the GEMMs that read it.
 
 --rule picks the config selection (experiment_common.RULES): optimal (default), or only the
-fastest or the smallest (weight + state bytes) measured config of every kernel class.
+fastest (E), the smallest (weight + state bytes) or the smallest E + U measured config of every kernel class.
 
 Every step of the free run is split as a UPMEM benchmark_model_llama_generate.py step into
 <report-dir>/step_breakdown.csv: one row per step and mean_after_first (the first step also
@@ -36,9 +37,11 @@ sends the prompt cache and checks the cache layout once), step_ms in PIM-LLM's i
 (weight pack + push, runs waiting for a background pack, desc_h2d, h2d, h2d_const), pim (invoke), d2h and
 cpu (the rest, the cache push included as on UPMEM), their shares, then every breakdown item as detail_* (they add up to
 step_ms), then the parts of detail_weight_upload_ms outside that sum: weight_concat_ms (torch.cat),
-weight_pack_ms (packing or waiting for a background pack) and weight_push_ms (uploading).
-gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have one row per PIM kernel,
-summed over the layers and averaged over the steps after the first.
+weight_pack_ms (packing or waiting for a background pack), weight_push_ms (uploading) and
+entry_pack_ms, entry_upload_ms (the upload of a single weight group, the setup that the config
+selection leaves out). gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have
+one row per PIM kernel, summed over the layers and averaged over the steps after the first.
+compile_report.json is compile_model's report: the selected configs and the estimated request time.
 
   python benchmark_decode.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
       --prompt-tokens 1024 --new-tokens 33 --layers 4 --report-dir decode_report
@@ -46,6 +49,7 @@ summed over the layers and averaged over the steps after the first.
 
 import argparse
 import copy
+import json
 import math
 from pathlib import Path
 import statistics
@@ -90,13 +94,13 @@ def main():
                         help="never concatenate weights (FX packing rule 2); with more weight groups than "
                              "one every step would rebuild them with torch.cat")
     parser.add_argument("--keep-packed", action="store_true",
-                        help="keep every weight group's host image once packed; later steps only upload")
+                        help="pack every weight group before the first step and keep it; steps only upload")
     parser.add_argument("--layers", type=int, default=0, help="first decoder layers to run (0: all)")
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="all",
                         help="base | S (weights and key/value cache resident) | P (FX packing) | all")
     parser.add_argument("--rule", choices=RULES, default="optimal",
-                        help="config selection: optimal | fastest | smallest (per kernel class)")
+                        help="config selection: optimal | fastest | smallest | load_inclusive (per kernel class)")
     parser.add_argument("--no-prefetch", action="store_true",
                         help="pack every weight group when it is entered, not while the previous group computes")
     args = parser.parse_args()
@@ -151,7 +155,10 @@ def main():
         stationary=stationary, packing=packing, concat=not args.no_concat, keep_packed=args.keep_packed,
         prefetch=not args.no_prefetch,
         fastest_only=args.rule == "fastest", smallest_only=args.rule == "smallest",
+        load_inclusive_only=args.rule == "load_inclusive",
     )
+    (args.report_dir / "compile_report.json").write_text(json.dumps(compiled.report, indent=2) + "\n",
+                                                          encoding="utf-8")
     memory = compiled.session.memory
     print(f"kv_bytes_per_fpga={memory.kv_bytes} bytes_per_fpga={memory.bytes_per_unit} "
           f"capacity={memory.capacity_bytes}", flush=True)
@@ -160,6 +167,10 @@ def main():
               f"p_b={kernel.p_b} rounds={kernel.batch_rounds} config={kernel.config.key()}", flush=True)
 
     with compiled.session as session:
+        if args.keep_packed:
+            session.prepack()
+            print(f"prepack_ms={session.totals['prepack_ms']:.1f} "
+                  f"prepack_host_bytes={session.totals['prepack_host_bytes']}", flush=True)
         if stationary:
             for layer, (key_cache, value_cache) in enumerate(caches):
                 session.write_kv(layer, KEY, key_cache, 0, args.prompt_tokens)
@@ -188,7 +199,7 @@ def main():
             step_counters.append({
                 **{name: after[name] - before[name]
                    for name in ("pack_wall_ms", "upload_wall_ms", "pack_wait_ms", "kv_push_ms", "run_wall_ms",
-                                "concat_ms")},
+                                "concat_ms", "entry_pack_ms", "entry_upload_ms")},
                 "breakdown": {key: {field: value - before["breakdown"][key][field]
                                     for field, value in record.items() if field != "jobs"}
                               for key, record in after["breakdown"].items()},
@@ -249,9 +260,10 @@ def main():
                      **items, **{"detail_" + name: value for name, value in detail.items()},
                      # detail_weight_upload_ms 안의 torch.cat 시간이라 detail 합에는 따로 더하지 않는다
                      "weight_concat_ms": counter["concat_ms"],
-                     # detail_weight_upload_ms를 pack(기다린 시간 포함)과 push로 나눈 값이라 detail 합에는 더하지 않는다
-                     "weight_pack_ms": counter["pack_wall_ms"],
-                     "weight_push_ms": counter["upload_wall_ms"]})
+                     # detail_weight_upload_ms를 pack(기다린 시간 포함)과 push로 나눈 값, 그중 group이 하나인
+                     # phase에 들어갈 때의 값이라 detail 합에는 더하지 않는다
+                     "weight_pack_ms": counter["pack_wall_ms"], "weight_push_ms": counter["upload_wall_ms"],
+                     "entry_pack_ms": counter["entry_pack_ms"], "entry_upload_ms": counter["entry_upload_ms"]})
     names = [name for name in rows[0] if name not in ("step", "position")]
     rows.append({"step": "mean_after_first", "position": "",
                  **{name: statistics.mean(row[name] for row in rows[1:]) for name in names}})

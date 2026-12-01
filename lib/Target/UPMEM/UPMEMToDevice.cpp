@@ -27,7 +27,8 @@ namespace {
 // model 모드(--upmem-to-model-device)는 main 대신 phase program에 들어갈 body 하나를 낸다.
 // 이름은 모두 program이 정하는 PIM_BODY(name) 매크로를 거치고, MRAM binding은 symbol이 아니라
 // metadata 머리의 MRAM offset(pim_mram_<binding>)으로 읽는다. 그래서 config가 같은 kernel은 layer가 달라도
-// body가 같다. WRAM 버퍼는 struct PIM_BODY(wram) 하나에 모아, program이 body들의 것을 union으로 겹친다.
+// body가 같다. WRAM 버퍼는 struct PIM_BODY(wram) 하나에 적어 program이 body들의 것을 union으로 겹치고,
+// 계산은 버퍼마다의 전역 이름 PIM_BODY(w<i>)로 한다(program이 link 때 union 안 자리에 놓는다).
 struct DeviceEmitter {
   CEmitter e;
   MetadataLayout metadata;
@@ -86,10 +87,14 @@ struct DeviceEmitter {
     os() << "\n";
 
     // WRAM 타일 버퍼는 전역으로 뺀다. device 메모리가 작아 스택에 둘 수 없고, 반복마다
-    // 새로 잡는 것이 아니라 하나를 돌려쓴다. model body는 struct PIM_BODY(wram)의 field로 둔다.
+    // 새로 잡는 것이 아니라 하나를 돌려쓴다. model body는 버퍼를 struct PIM_BODY(wram)의 field로 적어
+    // program이 body들의 것을 union으로 겹치게 하고, 계산은 버퍼마다의 전역 이름 PIM_BODY(w<i>)로 한다.
+    // program이 link 때 그 이름을 union 안 field 자리에 놓는다(upmem_artifact._build_phase_program).
+    // struct 포인터로 읽고 쓰면 compiler가 버퍼끼리 겹칠 수 있다고 보고 MAC loop마다 A를 다시 읽는다.
     if (model)
       os() << "struct PIM_BODY(wram) {\n";
     unsigned n = 0;
+    std::string externs;
     WalkResult bad = dev.walk([&](memref::AllocOp alloc) {
       auto t = alloc.getType();
       std::string ct = CEmitter::scalarType(t.getElementType(), false);
@@ -98,17 +103,19 @@ struct DeviceEmitter {
         return WalkResult::interrupt();
       }
       std::string nm = "w" + std::to_string(n++);
-      e.bind(alloc.getResult(), model ? "pim_wram->" + nm : nm);
-      os() << (model ? "  " : "") << "__dma_aligned " << ct << " " << nm << "["
-           << elementCount(t) << "];\n";
+      std::string count = std::to_string(elementCount(t));
+      e.bind(alloc.getResult(), model ? "PIM_BODY(" + nm + ")" : nm);
+      os() << (model ? "  " : "") << "__dma_aligned " << ct << " " << nm << "[" << count << "];\n";
+      if (model)
+        externs += "extern __dma_aligned " + ct + " PIM_BODY(" + nm + ")[" + count + "];\n";
       return WalkResult::advance();
     });
     if (bad.wasInterrupted())
       return failure();
 
     if (model) {
-      os() << "};\n\nstatic int PIM_BODY(run)(struct PIM_BODY(wram) *pim_wram, "
-              "const struct PIM_BODY(metadata) *pim_metadata) {\n";
+      os() << "};\n\n" << externs
+           << "\nstatic int PIM_BODY(run)(const struct PIM_BODY(metadata) *pim_metadata) {\n";
       for (auto [index, mram] : llvm::enumerate(mrams)) {
         std::string ct = CEmitter::scalarType(cast<MemRefType>(mram.getType()).getElementType(), false);
         os() << "  __mram_ptr " << ct << " *pim_mram_" << index << " = (__mram_ptr " << ct
@@ -430,10 +437,8 @@ struct DeviceEmitter {
     // K 는 tile 의 BK 라 컴파일 시점 상수다. clang 은 BK 가 16 을 넘으면 이 loop 를 스스로
     // 펼치지 않는데, 남겨 두면 곱셈 하나당 명령 수가 두 배가 된다. IRAM 이 넘지 않을
     // 범위에서만 펼치라고 적는다.
-    if (K <= 64) {
-      e.indent(depth + 2);
-      os() << "#pragma unroll\n";
-    }
+    e.indent(depth + 2);
+    os() << "#pragma unroll 64\n";
     e.indent(depth + 2);
     os() << "for (int32_t _k = 0; _k < " << K << "; ++_k)\n";
     e.indent(depth + 3);
