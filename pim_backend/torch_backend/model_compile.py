@@ -105,6 +105,13 @@ def kernel_inputs(key):
     return tuple(operand for _ in range(key.instances) for operand in (tensor(m, k), tensor(k, n)))
 
 
+# 한 후보의 warm-up과 측정이 각각 적어도 도는 시간(ms). kernel의 처음 호출은 전송이 느려서, 1 ms 안팎의 짧은
+# kernel은 warm-up 1번이면 E가 모델 안 시간보다 크다(2026-12-03 AiMX f2 decode cache kernel 1.6~1.9배).
+# 수십 ms인 kernel은 warm-up 1번으로 충분해 횟수만 돈다.
+MIN_WARMUP_MS = 20.0
+MIN_MEASURE_MS = 20.0
+
+
 def measure_kernel(key, weights, session, config, *, warmup, repeat):
     """E with the weights (or the key/value cache) already resident, U of one weight push,
     and measured footprint.
@@ -112,6 +119,10 @@ def measure_kernel(key, weights, session, config, *, warmup, repeat):
     U is the push alone: the pack (host layout of the weights) depends only on the weights
     and the config, so it is done once before the requests (keep_packed). The timings keep
     weight_pack and weight_push apart, and weight_upload is the whole enter_layer as before.
+
+    E is the wall of the median call after the warm-up. Both the warm-up and the measured calls run
+    at least warmup and repeat times and at least MIN_WARMUP_MS and MIN_MEASURE_MS, so a short kernel
+    runs more calls and a long one only warmup and repeat.
 
     session is open; the prepared kernel is released afterwards and the units stay allocated.
     The cache is not written: E does not depend on its values.
@@ -144,13 +155,18 @@ def measure_kernel(key, weights, session, config, *, warmup, repeat):
         upload_ms = (time.perf_counter_ns() - start) / 1e6
         # loader가 enter_layer 안에서 pack과 push를 따로 잰 값. release가 loader를 지우므로 지금 읽는다.
         pack_ms, push_ms = session.loader.totals["pack_wall_ms"], session.loader.totals["upload_wall_ms"]
-        for _ in range(warmup):
+        warmed_ms = 0.0
+        calls = 0
+        while calls < warmup or warmed_ms < MIN_WARMUP_MS:
+            start = time.perf_counter_ns()
             session.run_model("kernel", *inputs)
+            warmed_ms += (time.perf_counter_ns() - start) / 1e6
+            calls += 1
         # session은 kernel마다 device 호출 시간(UPMEM은 program 적재 제외)을 쌓는다. torch/Python 호출을
         # 뺀 이 구간을 total과 따로 남긴다 (ATiM time evaluator가 재는 함수 호출 구간).
         kernel_times = session.kernel_times[kernel.name, tuple(kernel.shape)]
         samples = []
-        for _ in range(repeat):
+        while len(samples) < repeat or sum(wall_ms for wall_ms, _ in samples) < MIN_MEASURE_MS:
             invoked = kernel_times["invoke_ms"]
             start = time.perf_counter_ns()
             session.run_model("kernel", *inputs)
@@ -734,7 +750,7 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
 
 def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtime_options=None,
                   cache_path=DEFAULT_CACHE_PATH, max_benchmarks=20, max_generations=10,
-                  warmup=10, repeat=10, seed=0, packing=True, stationary=True, concat=True,
+                  warmup=1, repeat=3, seed=0, packing=True, stationary=True, concat=True,
                   keep_packed=False, prefetch=True, configs=None, fastest_only=False, smallest_only=False,
                   load_inclusive_only=False, fully_resident=False, rule_phases=None, max_slots=None,
                   even_groups=False, weight_upload="group"):
@@ -777,9 +793,8 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     default selection). max_slots bounds the slots of every phase, the layers of one group,
     and even_groups gives every group the same number of layers (plan_memory). weight_upload "kernel" (stationary False only) uploads every kernel's
     weights right before it runs instead of a group at layer entry (PIMSession.compile).
-    Step 2 measures a candidate after warmup calls and takes the call with the median wall of
-    repeat calls as E (measure_kernel). The first calls of a kernel move data more slowly: after one
-    warm-up and three calls, the E of AiMX decode cache kernels was 1.6-1.9x their time in the model.
+    Step 2 measures a candidate after at least warmup calls and MIN_WARMUP_MS and takes the call with
+    the median wall of at least repeat calls and MIN_MEASURE_MS as E (measure_kernel).
     """
     if not stationary and kv_inputs is not None:
         raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")

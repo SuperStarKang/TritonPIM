@@ -722,7 +722,7 @@ cache 영역을 예약하고(`kv_bytes_bound`), packing과 class별 config를 �
 ```text
 compile_model(phases, target, units, kv_inputs, repeats, configs, stationary, concat, packing,
               fastest_only, max_slots, weight_upload, cache_path, max_benchmarks(20), max_generations(10),
-              warmup(10), repeat(10), seed(0), ...)
+              warmup(1), repeat(3), seed(0), ...)
  0 stationary=False인데 kv_inputs가 있으면 ValueError
    spec = target_spec(target, num_units=units, **runtime_options)
  1 tune_phase           phase마다 첫 layer만: analyze_layer → class 목록
@@ -803,9 +803,10 @@ class 하나의 측정 후보를 모은다. fixed config가 있으면 그것 하
   `correctness=False`, `timings=(("exit_code", 코드),)`로 기록하고 다음 후보는 새 프로세스에서 잰다.
 - `measure_kernel`: dynamo reset → `session.prepare`로 그 config 하나를 compile → kernel의
   (shape, instance 수)가 key와 다르면 `ValueError` → `enter_layer` 시간이 U → warmup회 실행 →
-  repeat회 wall time, 그 중앙값이 E. cache는 쓰지 않는다(E가 값에 의존하지 않음). 기본 warm-up 10회,
-  반복 10회다: kernel의 처음 몇 호출은 전송이 느려서(2026-12-03 AiMX f2 decode cache kernel, warm-up 1회·반복
-  3회의 E가 모델 안 호출의 1.6~1.9배) warm-up 1회로는 E가 모델 안 시간보다 크게 나온다
+  repeat회 wall time, 그 중앙값이 E. cache는 쓰지 않는다(E가 값에 의존하지 않음). warm-up과 측정은 각각
+  warmup(기본 1)·repeat(기본 3)회 이상, 그리고 `MIN_WARMUP_MS`·`MIN_MEASURE_MS`(20 ms) 이상 돈다: kernel의 처음
+  몇 호출은 전송이 느려서(2026-12-03 AiMX f2 decode cache kernel, warm-up 1회·반복 3회의 E가 모델 안 호출의
+  1.6~1.9배) 1 ms 안팎의 kernel은 수십 번 돌고, 수십 ms인 kernel은 횟수만 돈다
   (`scripts/experiments/diagnose_silent_isolation.py`).
 
 **예시**
