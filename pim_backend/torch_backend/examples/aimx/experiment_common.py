@@ -8,15 +8,18 @@ resident and every layer uses those configs. A GEMM alone (gemm/) chooses its co
 
 import csv
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 import statistics
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from torch_backend import compile_model
 from torch_backend._autotuner import ConstraintEngine, heuristic_seeds
+from torch_backend.model import PIMKernel
 from triton.backends.pim.driver import _STAGE_NAMES
 
 
@@ -92,9 +95,51 @@ def kernel_records(plan):
     } for kernel in plan.kernels]
 
 
-def kernel_rows(kernels, kind, breakdowns):
+class PartitionTimer:
+    """Wall time of every top-level partition of the layers, as UPMEM's upmem_workloads.PartitionTimer.
+
+    A PIM partition is one kernel call with the Python around the stub (its inputs made contiguous,
+    its outputs allocated): the range that compile_model's E measures. A CPU partition is the CPU ops
+    between kernels. Partitions keep their submodule name, which is the same in every layer, so the
+    totals sum over the layers. reset() before every request or decode step."""
+
+    def __init__(self, plans):
+        self.partitions = {}
+        for plan in plans:
+            for name, module in plan.graph.named_children():
+                kernels = [child for child in module.modules() if isinstance(child, PIMKernel)]
+                if len(kernels) > 1:
+                    raise ValueError(f"layer {plan.index} {name} holds {len(kernels)} PIM kernels")
+                module.register_forward_pre_hook(self.start)
+                module.register_forward_hook(partial(self.stop, name, kernels[0].name if kernels else None))
+
+    def reset(self):
+        self.partitions = {}
+
+    def start(self, module, args):
+        self.started = time.perf_counter_ns()
+
+    def stop(self, name, kernel, module, args, output):
+        record = self.partitions.setdefault(name, {"kernel": kernel, "calls": 0, "wall_ms": 0.0})
+        record["calls"] += 1
+        record["wall_ms"] += (time.perf_counter_ns() - self.started) / 1e6
+
+    def record(self):
+        """Since reset: the PIM partition wall, the CPU partition wall and {kernel: partition wall}."""
+        kernel_walls = {}
+        for record in self.partitions.values():
+            if record["kernel"] is not None:
+                kernel_walls[record["kernel"]] = kernel_walls.get(record["kernel"], 0.0) + record["wall_ms"]
+        return {"pim_partition_ms": sum(kernel_walls.values()),
+                "cpu_partition_ms": sum(record["wall_ms"] for record in self.partitions.values()
+                                        if record["kernel"] is None),
+                "kernel_partition_ms": kernel_walls}
+
+
+def kernel_rows(kernels, kind, breakdowns, partitions):
     """One row per kernel of kind (kernel_records): the mean over breakdowns (each a request's or a
-    step's "run:<kernel>" records, summed over the layers) of its calls, wall time and native slots."""
+    step's "run:<kernel>" records, summed over the layers) of its calls, wall time and native slots,
+    and over partitions (PartitionTimer.record of the same requests or steps) of its partition wall."""
     rows = []
     for kernel in kernels:
         if kernel["kind"] != kind:
@@ -105,6 +150,9 @@ def kernel_rows(kernels, kind, breakdowns):
             row[field] = statistics.mean(breakdown["run:" + kernel["name"]][field] for breakdown in breakdowns)
         # native 칸 밖: ctypes 호출, lock, stub 안의 측정되지 않은 구간
         row["other_ms"] = row["wall_ms"] - sum(row[name] for name in SLOTS)
+        # stub 호출(wall_ms)에 앞뒤 Python 처리를 더한 kernel 호출 전체. compile_model의 E와 같은 범위다.
+        row["partition_wall_ms"] = statistics.mean(record["kernel_partition_ms"][kernel["name"]]
+                                                   for record in partitions)
         rows.append(row)
     return rows
 

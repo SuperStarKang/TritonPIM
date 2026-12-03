@@ -21,7 +21,10 @@ and cpu (the rest), their
 shares, then every breakdown item as detail_* (they add up to ttft_ms), then the paper's parts as
 part_* (experiment_common.time_parts, the same names as UPMEM's; they add up to ttft_ms). gemm.csv (weight GEMMs)
 and attention.csv (QK^T and PV) have one row per PIM kernel, summed over the layers and averaged
-over the later requests (the first request with --repeat 0): calls, wall time and its native slots.
+over the later requests (the first request with --repeat 0): calls, wall time and its native slots, and
+partition_wall_ms, the kernel call with the Python around the stub (PartitionTimer, the range of
+compile_model's E, as UPMEM's partition wall). forward_breakdown.csv also has pim_partition_ms and
+cpu_partition_ms, the PIM and CPU partitions of the layers.
 
   python benchmark_e2e.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
       --layers 4 --seq 512
@@ -38,7 +41,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
-    RULES, SLOTS, VARIANTS, add_device_arguments, compile_session, memory_record, print_request,
+    RULES, SLOTS, VARIANTS, PartitionTimer, add_device_arguments, compile_session, memory_record, print_request,
     request_breakdown, time_parts, kernel_records, kernel_rows, write_csv,
 )
 from llama_workloads import (
@@ -132,8 +135,10 @@ def main():
             print(f"session_open_ms={session.open_ms:.1f} chain_build_ms={chain_build_ms:.1f} "
                   f"prepack_ms={session.totals['prepack_ms']:.1f} "
                   f"prepack_host_bytes={session.totals['prepack_host_bytes']}", flush=True)
+            timer = PartitionTimer(session.plans["prefill"])
             for phase, count in (("first", 1), ("sample", args.repeat)):
                 for step in range(count):
+                    timer.reset()
                     before = session.stats()
                     start = time.perf_counter_ns()
                     input_ids = prompt_ids(tokenizer, prompt, args.seq)
@@ -155,6 +160,7 @@ def main():
                         "token": token, "token_matches_reference": token == reference_token,
                         "logits_cosine": torch.nn.functional.cosine_similarity(
                             logits.flatten().double(), reference_logits.flatten().double(), dim=0).item(),
+                        **timer.record(),
                     }
                     call["per_layer_ms"] = call["layers_ms"] / args.layers
                     call["parts"] = time_parts(call, call["phases"]["run"],
@@ -236,7 +242,9 @@ def main():
                      "ttft_without_group0_load_ms": call["ttft_without_group0_load_ms"],
                      "first_token_ms": first_token_ms, "layers_ms": call["layers_ms"], **items,
                      **{"detail_" + name: value for name, value in detail.items()},
-                     **{"part_" + name: value for name, value in call["parts"].items()}})
+                     **{"part_" + name: value for name, value in call["parts"].items()},
+                     # PIM과 CPU partition의 wall (PartitionTimer). layer 구간 안의 시간이라 위 합과 따로 둔다.
+                     "pim_partition_ms": call["pim_partition_ms"], "cpu_partition_ms": call["cpu_partition_ms"]})
     if samples:
         names = [name for name in rows[0] if name not in ("iter", "phase", "seq")]
         sample_rows = rows[1:]
@@ -248,8 +256,9 @@ def main():
     # weight GEMM(q/k/v/o, gate/up/down)과 attention의 activation GEMM(QK^T, PV)을 나눠 둔다.
     # 이후 요청이 없으면(--repeat 0) 첫 요청으로 쓴다.
     breakdowns = [call["breakdown"] for call in samples or calls]
-    write_csv(report_dir / "gemm.csv", kernel_rows(kernels, "weight", breakdowns))
-    write_csv(report_dir / "attention.csv", kernel_rows(kernels, "activation", breakdowns))
+    partitions = samples or calls
+    write_csv(report_dir / "gemm.csv", kernel_rows(kernels, "weight", breakdowns, partitions))
+    write_csv(report_dir / "attention.csv", kernel_rows(kernels, "activation", breakdowns, partitions))
     write_csv(report_dir / "forward_breakdown.csv", rows)
     print(f"report={report_dir / 'report.json'} (+ forward_breakdown.csv, gemm.csv, attention.csv)", flush=True)
 

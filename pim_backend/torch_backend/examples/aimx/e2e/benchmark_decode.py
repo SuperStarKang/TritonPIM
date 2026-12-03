@@ -41,7 +41,10 @@ weight_pack_ms (packing or waiting for a background pack), weight_push_ms (uploa
 entry_pack_ms, entry_upload_ms (the upload of a single weight group, the setup that the config
 selection leaves out), then the paper's parts as part_* (experiment_common.time_parts, the same
 names as UPMEM's; they add up to step_ms). gemm.csv (weight GEMVs) and attention.csv (QK and PV on the resident cache) have
-one row per PIM kernel, summed over the layers and averaged over the steps after the first.
+one row per PIM kernel, summed over the layers and averaged over the steps after the first, with
+partition_wall_ms, the kernel call with the Python around the stub (PartitionTimer, the range of
+compile_model's E, as UPMEM's partition wall). step_breakdown.csv also has pim_partition_ms and
+cpu_partition_ms, the PIM and CPU partitions of the decode layers.
 compile_report.json is compile_model's report: the selected configs and the estimated request time.
 
   python benchmark_decode.py --checkpoint ~/models/Llama-2-7b-hf --prompt-file ../../upmem/e2e/prompt.txt \
@@ -60,8 +63,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from experiment_common import (
-    RULES, SLOTS, VARIANTS, add_device_arguments, slot_totals, time_parts, kernel_records, kernel_rows,
-    write_csv,
+    RULES, SLOTS, VARIANTS, PartitionTimer, add_device_arguments, slot_totals, time_parts, kernel_records,
+    kernel_rows, write_csv,
 )
 from llama_decode import (
     LlamaAimxDecodeLayer, decode_inputs, decode_kv_inputs, flush_tokens, generate, prefill_caches,
@@ -191,7 +194,10 @@ def main():
             # Python dict만 읽으므로 step 시간에 native 호출을 더하지 않는다.
             return session.stats(native=False)
 
+        timer = PartitionTimer(session.plans["decode"])
+
         def run_decode(*inputs):
+            timer.reset()
             before = counters()
             start = time.perf_counter_ns()
             outputs = session.run_model("decode", *inputs)
@@ -205,6 +211,7 @@ def main():
                 "breakdown": {key: {field: value - before["breakdown"][key][field]
                                     for field, value in record.items() if field != "jobs"}
                               for key, record in after["breakdown"].items()},
+                **timer.record(),
             })
             return outputs
 
@@ -267,15 +274,17 @@ def main():
                      # detail_weight_upload_ms를 pack(기다린 시간 포함)과 push로 나눈 값, 그중 group이 하나인
                      # phase에 들어갈 때의 값이라 detail 합에는 더하지 않는다
                      "weight_pack_ms": counter["pack_wall_ms"], "weight_push_ms": counter["upload_wall_ms"],
-                     "entry_pack_ms": counter["entry_pack_ms"], "entry_upload_ms": counter["entry_upload_ms"]})
+                     "entry_pack_ms": counter["entry_pack_ms"], "entry_upload_ms": counter["entry_upload_ms"],
+                     # PIM과 CPU partition의 wall (PartitionTimer). layer 구간 안의 시간이라 위 합과 따로 둔다.
+                     "pim_partition_ms": counter["pim_partition_ms"], "cpu_partition_ms": counter["cpu_partition_ms"]})
     names = [name for name in rows[0] if name not in ("step", "position")]
     rows.append({"step": "mean_after_first", "position": "",
                  **{name: statistics.mean(row[name] for row in rows[1:]) for name in names}})
     write_csv(args.report_dir / "step_breakdown.csv", rows)
     # 첫 step은 prompt cache 전송과 배치 대조를 포함하므로 뺀 step 평균이다.
     breakdowns = [counter["breakdown"] for counter in step_counters[1:]]
-    write_csv(args.report_dir / "gemm.csv", kernel_rows(kernels, "weight", breakdowns))
-    write_csv(args.report_dir / "attention.csv", kernel_rows(kernels, "activation", breakdowns))
+    write_csv(args.report_dir / "gemm.csv", kernel_rows(kernels, "weight", breakdowns, step_counters[1:]))
+    write_csv(args.report_dir / "attention.csv", kernel_rows(kernels, "activation", breakdowns, step_counters[1:]))
     print(f"csv={args.report_dir} (step_breakdown.csv, gemm.csv, attention.csv)", flush=True)
 
 

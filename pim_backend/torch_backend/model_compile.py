@@ -734,7 +734,7 @@ def select_phase(phase, tuned, capacity_bytes, *, layers, repeats, stationary, c
 
 def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtime_options=None,
                   cache_path=DEFAULT_CACHE_PATH, max_benchmarks=20, max_generations=10,
-                  warmup=1, repeat=3, seed=0, packing=True, stationary=True, concat=True,
+                  warmup=10, repeat=10, seed=0, packing=True, stationary=True, concat=True,
                   keep_packed=False, prefetch=True, configs=None, fastest_only=False, smallest_only=False,
                   load_inclusive_only=False, fully_resident=False, rule_phases=None, max_slots=None,
                   even_groups=False, weight_upload="group"):
@@ -777,6 +777,9 @@ def compile_model(phases, *, target, units, kv_inputs=None, repeats=None, runtim
     default selection). max_slots bounds the slots of every phase, the layers of one group,
     and even_groups gives every group the same number of layers (plan_memory). weight_upload "kernel" (stationary False only) uploads every kernel's
     weights right before it runs instead of a group at layer entry (PIMSession.compile).
+    Step 2 measures a candidate after warmup calls and takes the call with the median wall of
+    repeat calls as E (measure_kernel). The first calls of a kernel move data more slowly: after one
+    warm-up and three calls, the E of AiMX decode cache kernels was 1.6-1.9x their time in the model.
     """
     if not stationary and kv_inputs is not None:
         raise ValueError("stationary=False keeps the key/value cache on the host; pass no kv_inputs")
